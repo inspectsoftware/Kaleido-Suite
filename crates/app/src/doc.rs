@@ -155,6 +155,9 @@ pub struct VideoClip {
     /// The sequence of the project this clip plays, for a nested clip.
     #[serde(default)]
     pub sequence: Option<u64>,
+    /// For a multicam clip, the one video track of its sequence it shows (its angle).
+    #[serde(default)]
+    pub angle: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -1510,6 +1513,7 @@ mod tests {
             lut: None,
             lut_strength: 1.0,
             sequence: None,
+            angle: None,
         }
     }
 

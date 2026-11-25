@@ -567,6 +567,9 @@ pub fn show(ui: &mut Ui, area: Rect, s: &mut State) {
         if hit(Command::Redo) {
             redo(s);
         }
+        if let Some(Command::Angle(n)) = hits.iter().copied().find(|c| matches!(c, Command::Angle(_))) {
+            s.suite.switch_angle(usize::from(n));
+        }
     }
 
     let tab_bar_h = 28.0;
@@ -1569,7 +1572,9 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     let mut want_detach = false;
     let mut want_lut = false;
     let mut want_freeze = false;
+    let mut want_angle = None;
     let mut paced = None;
+    let angles = s.suite.project().angles(id);
 
     let tab = s.suite.project().inspector_tab;
     let playhead = s.suite.project().playhead;
@@ -1579,6 +1584,18 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     child.spacing_mut().item_spacing.y = 4.0;
     let faded = ScrollArea::vertical().id_salt("suite-insp-scroll").auto_shrink(false).show(&mut child, |ui| {
         ui.set_max_width((body.width() - 12.0).max(120.0));
+        if let Some(shown) = clip.angle.filter(|_| !angles.is_empty()) {
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+            let name = angles.get(shown - 1).map_or("", String::as_str);
+            ui.painter().text(row.left_center(), Align2::LEFT_CENTER, format!("Angle {shown}: {name}"), f(12.0), DIM);
+            let numbers: Vec<String> = (1..=angles.len()).map(|n| n.to_string()).collect();
+            let options: Vec<&str> = numbers.iter().map(String::as_str).collect();
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+            if let Some(pick) = segmented(ui, row, "v-angle", &options, shown - 1) {
+                want_angle = Some(pick + 1);
+            }
+            ui.add_space(6.0);
+        }
         if tab == InspectorTab::Speed {
             if clip.is_photo {
                 let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
@@ -1737,6 +1754,11 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     }
     if let Some(pace) = paced {
         s.suite.set_pace(Selection::Video(id), pace);
+    }
+    if let Some(angle) = want_angle
+        && !s.suite.switch_angle(angle)
+    {
+        s.say("Move the playhead onto the multicam clip to cut there", true);
     }
     if want_freeze && !s.suite.freeze_frame() {
         s.say("Move the playhead onto the video clip to hold a frame of it", true);
@@ -1955,7 +1977,11 @@ fn clip_views(doc: &Doc, lane: TrackRef, missing: &HashSet<PathBuf>, waveforms: 
             .map(|c| ClipView {
                 sel: Selection::Video(c.id),
                 span: c.span(),
-                label: format!("{}{}{}{}", c.name, if c.sequence.is_some() { " · sequence" } else { "" }, pace_note(c.pace), if !c.is_photo && !c.audio_linked && !c.pace.frozen() { " · no sound" } else { "" }),
+                label: format!("{}{}{}{}", c.name, match (c.sequence, c.angle) {
+                    (Some(_), Some(angle)) => format!(" · angle {angle}"),
+                    (Some(_), None) => " · sequence".to_owned(),
+                    _ => String::new(),
+                }, pace_note(c.pace), if !c.is_photo && !c.audio_linked && !c.pace.frozen() { " · no sound" } else { "" }),
                 fill: if c.sequence.is_some() { Color32::from_rgb(66, 58, 80) } else if c.is_photo { Color32::from_rgb(52, 64, 82) } else { Color32::from_rgb(56, 56, 62) },
                 missing: missing.contains(&c.path),
                 keys: c.keys.iter().filter_map(|k| Some(c.timeline_start + c.pace.local(k.at - c.source_start, c.duration)?)).filter(|t| *t >= c.timeline_start && *t <= c.timeline_start + c.duration).collect(),
@@ -2048,7 +2074,7 @@ fn timeline_bar(ui: &mut Ui, bar: Rect, s: &mut State) {
     let sequences = s.suite.project().sequence_names();
     let open = s.suite.project().sequence;
     let mut names: Vec<String> = sequences.iter().map(|(_, n)| n.clone()).collect();
-    names.extend(["New sequence".to_owned(), "Nest selected clips".to_owned()]);
+    names.extend(["New sequence".to_owned(), "Nest selected clips".to_owned(), "Make multicam of selected".to_owned()]);
     let current = sequences.iter().position(|(id, _)| *id == open).unwrap_or(0);
     let seq_r = row.right(170.0);
     let options: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -2056,6 +2082,13 @@ fn timeline_bar(ui: &mut Ui, bar: Rect, s: &mut State) {
         match pick.checked_sub(sequences.len()) {
             None => s.suite.open_sequence(sequences[pick].0),
             Some(0) => s.suite.new_sequence(),
+            Some(2) => {
+                if s.suite.make_multicam() {
+                    s.say("Multicam made: press 1 to 9 while playing to cut between angles", false);
+                } else {
+                    s.say("Select two or more video clips to make a multicam", true);
+                }
+            }
             _ => {
                 if s.suite.nest_selection() {
                     s.say("Nested: double-click the clip to open its sequence", false);

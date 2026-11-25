@@ -36,6 +36,8 @@ Library, which gains an "Open in Kaleido Suite" button in its next release.
 - **Text.** Overlays with their own font, size, colour, weight, alignment, position,
   opacity, box, outline and shadow, coming on and going off with a fade, rise, pop or
   typewriter.
+- **Multicam.** Clips of one moment from several cameras line up by their sound; cut
+  between them with 1 to 9 as it plays.
 - **Your workspace.** Panels sized by dragging, and every shortcut can be changed.
 - **Sequences.** Several timelines a project, and clips nested into a sequence of
   their own that plays as one clip.

@@ -65,6 +65,7 @@ beside it.
 | Motion | `motion.rs` | Speed curves and `source_offset` (how far into its source a clip is at a time of it, at its speed, backwards or along its curve), keyframes (`Key`, `Ease`, `transform_at`, eased with smoothstep) and the transitions between two clips, each giving what it does to the outgoing and the incoming clip at a point of its progress (`Shape`: opacity, a move across, a crop). `TimelineSpec::drawn_at` puts both clips of a transition into the picture, held on their last and first frames past their ends. Text motions are `TextOverlay::at` in `fx.rs`, which also draws the outline (the letters' cover grown by a separable maximum) and the shadow (that blurred and moved). |
 | Compositor | `gpu.rs` | Direct3D 11, on the graphics card or, without one, on Windows' software renderer (WARP). Each layer is uploaded as a texture and drawn as a quad, fitted inside the canvas and then moved, scaled and turned, at its opacity, premultiplied, with one blend state per blend mode, inside its crop (a scissor rectangle, for wipes), its pixels graded, sharpened or blurred and looked up in its table on the way. A blurred background is the bottom picture drawn to cover an eighth-size target and blurred there in two directions, twice. The canvas is read back as RGBA. Shaders are compiled when it starts (`D3DCompile`). Tested on WARP. |
 | Beats | `beats.rs` | A song's beats: how much louder each hundredth of a second gets (low sound counted twice), the tempo as the shortest strong period of that between 60 and 180 beats a minute, and a grid at that tempo placed where the onsets line up best. Tested on a click track. |
+| Sync | `sync.rs` | How much later the same sound comes in one recording than another: the lag at which their loudness envelopes, each less its mean, agree the most. Tested on claps. |
 | Loudness | `loudness.rs` | ITU-R BS.1770 / EBU R128: K-weighting (two biquads at 48 kHz), 400 ms blocks a quarter apart, the absolute gate at -70 LUFS and the relative gate 10 LU down; the peak; and the gain that brings a mix to a target without passing -1 dBFS. Tested on a 1 kHz tone. |
 | Scopes | `scopes.rs` | A luma waveform (256 × 128), a vectorscope (Rec. 709 Cb and Cr, 128 × 128) and an RGB histogram, drawn from the preview picture on the worker when the scopes are open. |
 | Sound | `mix.rs` | The timeline's sound as voices: for each audible clip and sound track, its decoded sound (kept per file and track), where it starts, the part it plays, its gain (clip times track) and fades. Playback and the export mix the same voices, so what is heard is what is exported. Waveform peaks, a hundred a second. |
@@ -303,7 +304,13 @@ every codec.
    inspector over the timeline) with the sizes the user dragged, kept in the settings;
    moving panels to other places (docking) waits for a docking library that matches
    the egui release.
-23. **The installer has no `AppMutex`.** The updater runs the setup with
+23. **A multicam clip is a nested clip that shows one track.** Making one puts each
+   angle on a track of a new sequence, lined up by the cross-correlation of the
+   files' loudness envelopes (the waveforms the timeline already draws), and the clip
+   playing it keeps an `angle`: the one track the renderer and the mixer see. Cutting
+   to an angle is a split and a new `angle` on the piece after, so every multicam
+   edit is an ordinary cut that rolls, ripples and undoes like the rest.
+24. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

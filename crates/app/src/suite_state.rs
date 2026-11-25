@@ -312,7 +312,7 @@ pub struct History {
 
 const UNDO_STEPS: usize = 200;
 const PROJECT_FORMAT: &str = "kaleido-suite-project";
-const PROJECT_VERSION: u64 = 11;
+const PROJECT_VERSION: u64 = 12;
 
 /// One project: its media bin, timeline, playhead and export settings, in a tab of its
 /// own and kept in a file of its own.
@@ -959,6 +959,7 @@ impl SuiteProject {
             lut: None,
             lut_strength: 1.0,
             sequence: Some(child_id),
+            angle: None,
         };
         match lowest {
             Some(0) => self.doc.place_video(0, nested, start, true),
@@ -970,6 +971,116 @@ impl SuiteProject {
         }
         self.select(Selection::Video(id));
         Some(id)
+    }
+
+    /// Makes the selected video clips the angles of one multicam clip: each on a track of
+    /// a new sequence, lined up by their sound when `waveforms` has it for both (within a
+    /// minute), else by where they were. The multicam clip takes the first one's place
+    /// and shows it. Returns its id.
+    pub fn make_multicam(&mut self, name: String, waveforms: &HashMap<(PathBuf, usize), std::sync::Arc<[f32]>>) -> Option<u64> {
+        let angles: Vec<VideoClip> = self.selection.iter().filter_map(|s| match s {
+            Selection::Video(id) => self.doc.video_clips().find(|c| c.id == *id && !c.is_photo && c.sequence.is_none()).cloned(),
+            _ => None,
+        }).collect();
+        let first = angles.first()?.clone();
+        if angles.len() < 2 {
+            return None;
+        }
+        let sound = |c: &VideoClip| waveforms.get(&(c.path.clone(), 0));
+        let mut starts: Vec<Ticks> = angles
+            .iter()
+            .map(|c| {
+                let heard = match (sound(&first), sound(c)) {
+                    (Some(a), Some(b)) if c.id != first.id => kaleido_suite_media::sync::lag(a, b, 6000).map(|steps| ticks(steps as f64 / 100.0)),
+                    _ => None,
+                };
+                match heard {
+                    Some(later) => c.source_start - later - first.source_start,
+                    None => c.timeline_start - first.timeline_start,
+                }
+            })
+            .collect();
+        let shift = -starts.iter().copied().min().unwrap_or(0).min(0);
+        starts.iter_mut().for_each(|s| *s = self.doc.rate.snap(*s + shift));
+        let child_id = self.new_sequence(name.clone());
+        let child = &mut self.sequences.last_mut()?.doc;
+        for (i, (clip, start)) in angles.iter().zip(&starts).enumerate() {
+            while child.video.len() <= i + 1 {
+                child.add_track(TrackKind::Video);
+            }
+            child.video[i + 1].clips.push(VideoClip { timeline_start: *start, transition: None, ..clip.clone() });
+        }
+        child.next_id = child.next_id.max(self.doc.next_id);
+        let end = child.end();
+        let at = self.doc.track_of(Selection::Video(first.id))?;
+        let picked: Vec<Selection> = angles.iter().map(|c| Selection::Video(c.id)).collect();
+        self.doc.delete(&picked, false);
+        let id = self.doc.alloc_id();
+        let multicam = VideoClip {
+            id,
+            asset_id: 0,
+            path: PathBuf::new(),
+            name,
+            is_photo: false,
+            timeline_start: first.timeline_start,
+            source_start: starts[0],
+            duration: first.duration,
+            max_source_duration: end,
+            audio_linked: true,
+            volume: 1.0,
+            muted: false,
+            grade: ColorGrade::default(),
+            effects: Effects::default(),
+            transform: Transform::default(),
+            keys: Vec::new(),
+            transition: None,
+            pace: Pace::default(),
+            lut: None,
+            lut_strength: 1.0,
+            sequence: Some(child_id),
+            angle: Some(1),
+        };
+        self.doc.place_video(at.index, multicam, first.timeline_start, at.index == 0);
+        self.select(Selection::Video(id));
+        Some(id)
+    }
+
+    /// The names of multicam clip `id`'s angles, the first being angle 1; empty for any
+    /// other clip.
+    pub fn angles(&self, id: u64) -> Vec<String> {
+        let Some(clip) = self.doc.video_clips().find(|c| c.id == id && c.angle.is_some()) else { return Vec::new() };
+        let Some(inner) = clip.sequence.and_then(|s| self.sequence_doc(s)) else { return Vec::new() };
+        inner.video.iter().skip(1).map(|t| t.clips.first().map_or_else(|| "Empty".to_owned(), |c| c.name.clone())).collect()
+    }
+
+    /// Cuts to angle `angle` (from 1) at the playhead, in the selected multicam clip if
+    /// the playhead is on it, else the uppermost one there: the clip is split at the
+    /// playhead and what follows shows that angle.
+    pub fn switch_angle(&mut self, angle: usize) -> bool {
+        let t = self.doc.rate.snap(self.playhead);
+        let under = |c: &VideoClip| c.angle.is_some() && t >= c.timeline_start && t < c.timeline_start + c.duration;
+        let picked = match self.selected() {
+            Some(Selection::Video(id)) => self.doc.video_clips().find(|c| c.id == id && under(c)).map(|c| c.id),
+            _ => None,
+        };
+        let Some(id) = picked.or_else(|| self.doc.video.iter().rev().find_map(|track| track.clips.iter().find(|c| under(c))).map(|c| c.id)) else { return false };
+        if angle < 1 || angle > self.angles(id).len() {
+            return false;
+        }
+        let Some(span) = self.doc.span_of(Selection::Video(id)) else { return false };
+        let frame = self.frame();
+        let target = if t >= span.start + frame && t <= span.end() - frame {
+            let piece = self.doc.next_id;
+            self.doc.split(Selection::Video(id), t);
+            piece
+        } else {
+            id
+        };
+        if let Some(clip) = self.doc.video_clip_mut(target) {
+            clip.angle = Some(angle);
+        }
+        self.select(Selection::Video(target));
+        true
     }
 
     /// `doc` as the media code draws and mixes it, with the sequences its nested clips
@@ -1001,7 +1112,13 @@ impl SuiteProject {
                 audio_streams: doc.media.iter().find(|m| m.id == c.asset_id).map_or(1, |m| m.audio_tracks as usize),
                 speed: speed(c.pace),
                 proxy: None,
-                nested: c.sequence.filter(|_| depth < 8).and_then(|id| self.sequence_doc(id)).map(|inner| Box::new(self.spec_of(inner, depth + 1))),
+                nested: c.sequence.filter(|_| depth < 8).and_then(|id| self.sequence_doc(id)).map(|inner| {
+                    let mut spec = self.spec_of(inner, depth + 1);
+                    if let Some(angle) = c.angle {
+                        spec.video_clips.retain(|v| v.track == angle);
+                    }
+                    Box::new(spec)
+                }),
             })
             .collect();
         let audio_clips = doc
@@ -1058,6 +1175,7 @@ fn picture_of(asset: &MediaAsset, id: u64, source: Ticks, len: Ticks) -> VideoCl
         lut: None,
         lut_strength: 1.0,
         sequence: None,
+        angle: None,
     }
 }
 
@@ -1631,6 +1749,27 @@ impl SuiteState {
         self.open_sequence(id);
     }
 
+    /// Makes the selected video clips the angles of one multicam clip.
+    pub fn make_multicam(&mut self) -> bool {
+        let name = format!("Multicam {}", self.project().sequence_names().len());
+        let waveforms = std::mem::take(&mut self.waveforms);
+        let done = self.project_mut().make_multicam(name, &waveforms).is_some();
+        self.waveforms = waveforms;
+        if done {
+            self.mark_dirty();
+        }
+        done
+    }
+
+    /// Cuts to angle `angle` at the playhead.
+    pub fn switch_angle(&mut self, angle: usize) -> bool {
+        let done = self.project_mut().switch_angle(angle);
+        if done {
+            self.mark_dirty();
+        }
+        done
+    }
+
     /// Nests the selected clips into a sequence of their own.
     pub fn nest_selection(&mut self) -> bool {
         let name = format!("Nested {}", self.project().sequence_names().len());
@@ -1876,6 +2015,38 @@ mod tests {
         let spec = proj.to_timeline_spec();
         let inner = spec.video_clips[1].nested.as_ref().unwrap();
         assert_eq!(inner.video_clips.iter().map(|c| (c.timeline_start, c.track)).collect::<Vec<_>>(), [(0.0, 1), (1.0, 2)]);
+    }
+
+    #[test]
+    fn a_multicam_lines_its_angles_up_by_sound_and_cuts_between_them() {
+        let mut st = state();
+        let a = st.add_media(PathBuf::from("a.mp4"), Some(6.0), (1920, 1080), 30.0, true);
+        let b = st.add_media(PathBuf::from("b.mp4"), Some(6.0), (1920, 1080), 30.0, true);
+        st.add_asset_to_timeline(a, None);
+        st.add_track(TrackKind::Video);
+        st.add_asset(b, 1, Some(0));
+        let clap = |at: usize| (0..600).map(|i| if i == at { 1.0 } else { 0.02 }).collect::<Vec<f32>>().into();
+        st.waveforms.insert((PathBuf::from("a.mp4"), 0), clap(200));
+        st.waveforms.insert((PathBuf::from("b.mp4"), 0), clap(150));
+        let proj = st.project_mut();
+        proj.selection = vec![Selection::Video(proj.doc.video[0].clips[0].id), Selection::Video(proj.doc.video[1].clips[0].id)];
+        assert!(st.make_multicam());
+        let proj = st.project();
+        assert!(proj.doc.video[1].clips.is_empty());
+        let multicam = &proj.doc.video[0].clips[0];
+        assert_eq!((multicam.timeline_start, multicam.duration, multicam.angle), (0, s(6.0), Some(1)));
+        assert_eq!(proj.angles(multicam.id), ["a.mp4", "b.mp4"]);
+        let inner = proj.sequence_doc(multicam.sequence.unwrap()).unwrap();
+        assert_eq!(inner.video[2].clips[0].timeline_start, s(0.5), "b heard the clap half a second sooner, so it starts half a second later");
+        let shown = |st: &SuiteState, i: usize| st.to_timeline_spec().video_clips[i].nested.as_ref().unwrap().video_clips.iter().map(|c| c.track).collect::<Vec<_>>();
+        assert_eq!(shown(&st, 0), [1]);
+
+        st.project_mut().set_playhead(s(3.0));
+        assert!(!st.switch_angle(3), "there is no third angle");
+        assert!(st.switch_angle(2));
+        let main: Vec<_> = st.project().doc.video[0].clips.iter().map(|c| (c.timeline_start, c.duration, c.angle)).collect();
+        assert_eq!(main, [(0, s(3.0), Some(1)), (s(3.0), s(3.0), Some(2))]);
+        assert_eq!((shown(&st, 0), shown(&st, 1)), (vec![1], vec![2]));
     }
 
     #[test]
@@ -2147,7 +2318,7 @@ mod tests {
         assert_eq!(project.doc.video[0].clips[0].id, 2);
         assert_eq!(project.doc.audio.iter().map(|t| t.clips.len()).collect::<Vec<_>>(), [1, 1], "overlapping sounds get a track each");
         assert!(project.save(&folder).unwrap(), "it is written again in the new form");
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 11"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 12"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

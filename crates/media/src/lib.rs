@@ -7,3 +7,4 @@ pub mod mix;
 pub mod motion;
 pub mod play;
 pub mod scopes;
+pub mod sync;

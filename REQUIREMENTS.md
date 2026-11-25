@@ -120,7 +120,9 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [ ] ProRes and DNxHR (need FFmpeg)
 - [x] EDL (CMX 3600, the main track and the first audio track) and OpenTimelineIO
       (every video and audio track, with gaps and markers), for other editors
-- [ ] Multicam
+- [x] Multicam: selected video clips become the angles of one clip, lined up by their
+      sound (or by where they were when a file has none); 1 to 9 or the inspector cut
+      to an angle at the playhead, and the cuts can be trimmed like any others
 
 ## Preview
 

@@ -27,10 +27,11 @@ pub enum Command {
     Insert,
     Overwrite,
     CloseSource,
+    Angle(u8),
 }
 
 impl Command {
-    pub const ALL: [Command; 22] = [
+    pub const ALL: [Command; 31] = [
         Command::Play,
         Command::Split,
         Command::Delete,
@@ -53,10 +54,20 @@ impl Command {
         Command::Insert,
         Command::Overwrite,
         Command::CloseSource,
+        Command::Angle(1),
+        Command::Angle(2),
+        Command::Angle(3),
+        Command::Angle(4),
+        Command::Angle(5),
+        Command::Angle(6),
+        Command::Angle(7),
+        Command::Angle(8),
+        Command::Angle(9),
     ];
 
-    pub fn name(self) -> &'static str {
-        match self {
+    pub fn name(self) -> String {
+        let name = match self {
+            Command::Angle(n) => return format!("Multicam: cut to angle {n}"),
             Command::Play => "Play and pause",
             Command::Split => "Split at the playhead",
             Command::Delete => "Delete the selected clips",
@@ -79,11 +90,15 @@ impl Command {
             Command::Insert => "Source: insert at the playhead",
             Command::Overwrite => "Source: overwrite at the playhead",
             Command::CloseSource => "Source: back to the timeline",
-        }
+        };
+        name.to_owned()
     }
 
     fn setting(self) -> String {
-        format!("key.{self:?}")
+        match self {
+            Command::Angle(n) => format!("key.Angle{n}"),
+            _ => format!("key.{self:?}"),
+        }
     }
 
     fn defaults(self) -> Vec<Chord> {
@@ -113,6 +128,7 @@ impl Command {
             Command::Insert => vec![plain(Key::Comma)],
             Command::Overwrite => vec![plain(Key::Period)],
             Command::CloseSource => vec![plain(Key::Escape)],
+            Command::Angle(n) => [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9].get(usize::from(n).wrapping_sub(1)).map(|k| plain(*k)).into_iter().collect(),
         }
     }
 }
@@ -228,6 +244,9 @@ mod tests {
         assert_eq!(keys.chords(Command::Marker).iter().map(|c| c.text()).collect::<Vec<_>>(), ["S"]);
         keys.bind(Command::Undo, ctrl_k);
         assert!(keys.chords(Command::Split).is_empty(), "Ctrl+K moved to Undo");
+        assert_eq!(keys.chords(Command::Angle(3))[0].text(), "3");
+        keys.bind(Command::Angle(3), Chord::parse("F3").unwrap());
+        assert!(keys.lines().contains("key.Angle3=F3\n"));
 
         let back = Keymap::read(&keys.lines());
         assert_eq!(back, keys);
