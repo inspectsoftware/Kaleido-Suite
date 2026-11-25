@@ -61,9 +61,10 @@ beside it.
 
 | Part | File | Notes |
 |---|---|---|
-| Pictures and effects | `fx.rs` | Loads photos through Windows' imaging component (PNG, JPEG, BMP, the first frame of a GIF). Colour (brightness, contrast, saturation, temperature, exposure) and effects (grayscale, sepia, vignette, blur, sharpen, fades) on RGBA pixels, scaling, and text drawn with GDI in Segoe UI. The preview and the export both call it, so what is seen is what is exported. |
+| Pictures and effects | `fx.rs` | Loads photos through Windows' imaging component (PNG, JPEG, BMP, the first frame of a GIF). Colour (brightness, contrast, saturation, temperature, exposure) and effects (grayscale, sepia, vignette, blur, sharpen) on RGBA pixels, how much of a clip its fades show, a layer's `Transform` and `Blend`, the canvas `Background`, and text drawn with GDI in Segoe UI. |
+| Compositor | `gpu.rs` | Direct3D 11, on the graphics card or, without one, on Windows' software renderer (WARP). Each layer is uploaded as a texture and drawn as a quad, fitted inside the canvas and then moved, scaled and turned, at its opacity, premultiplied, with one blend state per blend mode. A blurred background is the bottom picture drawn to cover an eighth-size target and blurred there in two directions, twice. The canvas is read back as RGBA. Shaders are compiled when it starts (`D3DCompile`). Tested on WARP. |
 | Playback | `play.rs` | The timeline's sound through WASAPI in shared mode, on a thread of its own (`suite-audio`). The output stream stays open, paused, while Suite runs, so Play is heard at once without Windows' fade-in. `AudioClock` says what is being heard, and the preview's pictures follow it; each Play has a token, and an older one can never overwrite a newer one's state (unit tested). With nothing to hear, or no output device, the preview follows the wall clock. |
-| Export | `export.rs` | `TimelineSpec`, the plain description of a timeline, is mixed into one sound buffer and rendered picture by picture (`render_frame`), then written through `OfflineVideo`. Or one picture as PNG or JPEG, or the sound alone as a 48 kHz stereo WAV. Sizes are made even, the frame rate is held to 1 to 240, progress is reported, and a cancel deletes what was begun. |
+| Export | `export.rs` | `TimelineSpec`, the plain description of a timeline (its layers from the bottom up, sound and text, and the background), is mixed into one sound buffer and drawn picture by picture by a `Renderer` (decoders, photos and the compositor kept between pictures; the preview has one too, so what is seen is what is exported), then written through `OfflineVideo`. Or one picture as PNG or JPEG, or the sound alone as a 48 kHz stereo WAV. Sizes are made even, the frame rate is held to 1 to 240, progress is reported, and a cancel deletes what was begun. |
 
 ### app (`crates/app`, built)
 
@@ -155,7 +156,7 @@ The app's files:
   deletes a selection of two.
 - **Window**: `cargo test -p kaleido-suite` draws the real window from made-up
   projects, off screen, to `target/shots/suite.png`, the export dialog to
-  `suite-export.png`, the Projects window to `suite-projects.png`, the window at its design size to `suite-view.png`, and at that
+  `suite-export.png`, the Projects window to `suite-projects.png`, the Layer tab on a 9:16 canvas to `suite-layer.png`, the window at its design size to `suite-view.png`, and at that
   size with 0.6 pixels per point to `suite-zoom-small.png`. Look at them when the
   window changes.
 - **Export on real hardware**: `export_synthetic_mp4_succeeds`, marked ignored, writes
@@ -211,15 +212,28 @@ every codec.
    lists of clips) is turned into tracks when it is read (`migrate_v1`) and written
    back as version 2. Its main track becomes V2 over an empty main track when it had
    gaps, so nothing moves in time, and overlapping sounds get a track each.
-9. **The installer has no `AppMutex`.** The updater runs the setup with
+9. **Layers are composited on the graphics card from the start.** One compositor draws
+   both the preview and the export, through Direct3D 11 (the API the encoders use),
+   so a later release can hand decoded textures to it and its output to the encoder
+   without copying through the processor. A fade is the layer's opacity, so it shows
+   the track below (or the background), not black.
+10. **The project file went to version 3** when clips got a layer transform and the
+   doc a canvas. A version 2 file reads as is (no transform, the source's shape);
+   the version number keeps an older Suite from opening a layered project and
+   dropping what it does not know.
+11. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 
 ## Known limits
 
-- An overlay covers the whole picture: position, scale, opacity and blending come
-  with the GPU preview (0.4), and so does a fade that reveals the track below
-  instead of black.
+- Colour and effects are still worked out on the processor, one layer at a time,
+  before the layer goes to the graphics card; they move onto it with 0.6. The blur and
+  vignette work in the layer's own pixels, so they look slightly different at the
+  preview's size and the export's.
+- Each picture is read back from the graphics card, for the preview and for the
+  encoder alike.
+- Files are read by Windows' decoders, not FFmpeg yet.
 - Relinking finds a file the user points at; it does not search the disk.
 - Undo keeps the last 200 steps of each open project, in memory; closing a tab
   forgets them.

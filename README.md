@@ -25,6 +25,9 @@ Library, which gains an "Open in Kaleido Suite" button in its next release.
   snapping; select several (Ctrl+click), split at the playhead (S), detach a video's
   sound, delete (Del) or ripple delete (Shift+Del), and zoom. Files that moved are
   relinked from the media bin.
+- **Layers and canvases.** Video and photo clips are layers with a position, scale,
+  rotation, opacity and blend, drawn on the graphics card. The picture can be the
+  source's shape, 16:9, 9:16, 1:1 or 4:5, over black, white or a blurred background.
 - **Preview** with sound, played in step with the sound's own clock (Space plays and
   pauses). The frame under the playhead can be saved as a PNG.
 - **Colour.** Brightness, contrast, saturation, temperature and exposure for each

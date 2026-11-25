@@ -169,7 +169,7 @@ impl App {
                 }
                 Action::StartExport => {
                     let state = &mut self.state;
-                    let src_size = state.suite.source_size();
+                    let src_size = state.suite.canvas_size();
                     let config = state.suite.project().export.to_config(&state.codecs, src_size);
                     let timeline = state.suite.to_timeline_spec();
                     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -184,7 +184,7 @@ impl App {
                 }
                 Action::ExportFrame => {
                     let suite = &self.state.suite;
-                    let (width, height) = suite.project().export.resolved_size(suite.source_size());
+                    let (width, height) = suite.project().export.resolved_size(suite.canvas_size());
                     let stem = suite.project().export.name.trim();
                     let stem = if stem.is_empty() { "Frame" } else { stem };
                     let output = suite_state::free_path(&suite.project().export.folder.join(format!("{stem}_frame.png")));
@@ -397,5 +397,12 @@ mod shots {
             suite_state::SavedProject { file: PathBuf::from("D:\\Projects\\2.kproj"), name: "Ranked Highlights".to_owned(), clips: 1, modified: hours_ago(50) },
         ]);
         shot_at(vec2(1280.0, 800.0), 1.5, "suite-projects.png");
+        {
+            let suite = &mut state.borrow_mut().suite;
+            suite.projects_list = None;
+            suite.project_mut().inspector_tab = suite_state::InspectorTab::Layer;
+            suite.project_mut().doc.canvas.aspect = doc::Aspect::Tall;
+        }
+        shot_at(vec2(1280.0, 800.0), 1.5, "suite-layer.png");
     }
 }

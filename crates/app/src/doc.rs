@@ -2,7 +2,7 @@
 //! and the tracks of the timeline with the edits on them. Clips on a track never
 //! overlap, and the main track (V1) is magnetic: its clips follow one another from
 //! the start with no gaps.
-use kaleido_suite_media::fx::{ColorGrade, Effects, TextOverlay};
+use kaleido_suite_media::fx::{Background, ColorGrade, Effects, TextOverlay, Transform};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -115,6 +115,8 @@ pub struct VideoClip {
     pub muted: bool,
     pub grade: ColorGrade,
     pub effects: Effects,
+    #[serde(default)]
+    pub transform: Transform,
 }
 
 /// A sound clip on an audio track: an imported sound, or a video's detached sound.
@@ -140,6 +142,54 @@ pub struct TextClip {
     pub timeline_start: Ticks,
     pub duration: Ticks,
     pub overlay: TextOverlay,
+}
+
+/// The shape of the picture a timeline makes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Aspect {
+    /// The shape of the first video or photo.
+    #[default]
+    Source,
+    Wide,
+    Tall,
+    Square,
+    Portrait,
+}
+
+impl Aspect {
+    pub const ALL: [Aspect; 5] = [Aspect::Source, Aspect::Wide, Aspect::Tall, Aspect::Square, Aspect::Portrait];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Aspect::Source => "Source",
+            Aspect::Wide => "16:9",
+            Aspect::Tall => "9:16",
+            Aspect::Square => "1:1",
+            Aspect::Portrait => "4:5",
+        }
+    }
+
+    /// The canvas for a timeline whose first picture is `source`: that size, or this
+    /// shape with the source's short side.
+    pub fn size(self, source: (u32, u32)) -> (u32, u32) {
+        let short = source.0.min(source.1).max(2);
+        let (w, h) = match self {
+            Aspect::Source => return (source.0.max(2) & !1, source.1.max(2) & !1),
+            Aspect::Wide => (short * 16 / 9, short),
+            Aspect::Tall => (short, short * 16 / 9),
+            Aspect::Square => (short, short),
+            Aspect::Portrait => (short, short * 5 / 4),
+        };
+        (w & !1, h & !1)
+    }
+}
+
+/// The picture a timeline makes: its shape, and what shows where no layer covers it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Canvas {
+    pub aspect: Aspect,
+    pub background: Background,
 }
 
 /// Where a clip sits on the timeline and which part of its source it shows.
@@ -487,6 +537,8 @@ impl<C: Clip> Track<C> {
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Doc {
     pub rate: Rate,
+    #[serde(default)]
+    pub canvas: Canvas,
     pub next_id: u64,
     pub media: Vec<MediaAsset>,
     pub video: Vec<Track<VideoClip>>,
@@ -496,7 +548,7 @@ pub struct Doc {
 
 impl Default for Doc {
     fn default() -> Self {
-        Self { rate: Rate::default(), next_id: 4, media: Vec::new(), video: vec![Track::new(1)], audio: vec![Track::new(2)], text: vec![Track::new(3)] }
+        Self { rate: Rate::default(), canvas: Canvas::default(), next_id: 4, media: Vec::new(), video: vec![Track::new(1)], audio: vec![Track::new(2)], text: vec![Track::new(3)] }
     }
 }
 

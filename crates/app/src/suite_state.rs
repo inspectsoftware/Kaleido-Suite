@@ -4,7 +4,7 @@
 use kaleido_engine::{Codec, RateControl};
 use kaleido_suite_media::{
     export::{AudioClipSpec, ExportConfig, ExportFormat, TextClipSpec, TimelineSpec, VideoClipSpec},
-    fx::{ColorGrade, Effects, TextOverlay},
+    fx::{ColorGrade, Effects, TextOverlay, Transform},
 };
 use crate::doc::*;
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,7 @@ pub enum InspectorTab {
     #[default]
     Color,
     Effects,
+    Layer,
     Text,
 }
 
@@ -158,17 +159,16 @@ impl ExportUiState {
         self.folder.join(format!("{stem}.{}", self.format().extension()))
     }
 
-    pub fn resolved_size(&self, source_size: (u32, u32)) -> (u32, u32) {
-        let (_, w, h) = RESOLUTIONS.get(self.resolution).copied().unwrap_or(RESOLUTIONS[3]);
-        if w == 0 || h == 0 {
-            if source_size.0 >= 2 && source_size.1 >= 2 {
-                (source_size.0 & !1, source_size.1 & !1)
-            } else {
-                (1920, 1080)
-            }
-        } else {
-            (w, h)
+    /// The size of the export of a timeline whose canvas is `canvas`: that size, or
+    /// that shape with the chosen resolution's short side (1080 for 1080p).
+    pub fn resolved_size(&self, canvas: (u32, u32)) -> (u32, u32) {
+        let (_, _, short) = RESOLUTIONS.get(self.resolution).copied().unwrap_or(RESOLUTIONS[3]);
+        let (w, h) = (canvas.0.max(2), canvas.1.max(2));
+        if short == 0 {
+            return (w & !1, h & !1);
         }
+        let side = |length: u32| ((length as u64 * short as u64 / w.min(h) as u64) as u32).max(2) & !1;
+        (side(w), side(h))
     }
 
     pub fn fps_value(&self) -> u32 {
@@ -180,16 +180,16 @@ impl ExportUiState {
             .trim()
             .parse::<u32>()
             .unwrap_or_else(|_| {
-                let (_, h) = self.resolved_size(source_size);
-                self.bitrate_preset.kbps_for(h, self.fps_value())
+                let (w, h) = self.resolved_size(source_size);
+                self.bitrate_preset.kbps_for(w.min(h), self.fps_value())
             })
             .clamp(200, 300_000)
     }
 
     pub fn sync_preset_bitrate(&mut self, source_size: (u32, u32)) {
         if self.bitrate_preset != BitratePreset::Custom {
-            let (_, h) = self.resolved_size(source_size);
-            self.bitrate_kbps_text = self.bitrate_preset.kbps_for(h, self.fps_value()).to_string();
+            let (w, h) = self.resolved_size(source_size);
+            self.bitrate_kbps_text = self.bitrate_preset.kbps_for(w.min(h), self.fps_value()).to_string();
         }
     }
 
@@ -229,7 +229,7 @@ pub struct History {
 
 const UNDO_STEPS: usize = 200;
 const PROJECT_FORMAT: &str = "kaleido-suite-project";
-const PROJECT_VERSION: u64 = 2;
+const PROJECT_VERSION: u64 = 3;
 
 /// One project: its media bin, timeline, playhead and export settings, in a tab of its
 /// own and kept in a file of its own.
@@ -437,6 +437,7 @@ impl SuiteProject {
                     muted: false,
                     grade: ColorGrade::default(),
                     effects: Effects::default(),
+                    transform: Transform::default(),
                 };
                 let mut index = track.min(self.doc.video.len() - 1);
                 if index == 0 {
@@ -630,13 +631,17 @@ impl SuiteProject {
         self.doc.end()
     }
 
-    pub fn source_size(&self) -> (u32, u32) {
-        self.doc
+    /// The size of the picture the timeline makes at the size of its sources: the
+    /// canvas's shape, with the first video's or photo's short side.
+    pub fn canvas_size(&self) -> (u32, u32) {
+        let source = self
+            .doc
             .video_clips()
             .filter_map(|c| self.doc.media.iter().find(|m| m.id == c.asset_id))
             .map(|asset| asset.size)
             .find(|size| size.0 >= 2 && size.1 >= 2)
-            .unwrap_or((1920, 1080))
+            .unwrap_or((1920, 1080));
+        self.doc.canvas.aspect.size(source)
     }
 
     /// Cheap content fingerprint of all audible clip settings so live playback
@@ -666,6 +671,7 @@ impl SuiteProject {
                 muted: c.muted || track_muted,
                 grade: c.grade,
                 effects: c.effects,
+                transform: c.transform,
             })
             .collect();
         let audio_clips = self
@@ -693,7 +699,7 @@ impl SuiteProject {
             .flat_map(|t| &t.clips)
             .map(|c| TextClipSpec { timeline_start: secs(c.timeline_start), duration: secs(c.duration), overlay: c.overlay.clone() })
             .collect();
-        TimelineSpec { video_clips, audio_clips, text_clips }
+        TimelineSpec { video_clips, audio_clips, text_clips, background: self.doc.canvas.background }
     }
 }
 
@@ -1018,8 +1024,8 @@ impl SuiteState {
         self.project().duration()
     }
 
-    pub fn source_size(&self) -> (u32, u32) {
-        self.project().source_size()
+    pub fn canvas_size(&self) -> (u32, u32) {
+        self.project().canvas_size()
     }
 
     pub fn to_timeline_spec(&self) -> TimelineSpec {
@@ -1030,6 +1036,7 @@ impl SuiteState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kaleido_suite_media::fx::Background;
 
     fn s(secs: f64) -> Ticks {
         ticks(secs)
@@ -1173,6 +1180,23 @@ mod tests {
         assert_eq!(found, [folder.join("a.mp4"), folder.join("b.mp4")]);
         assert_eq!(st.project().doc.media.iter().map(|m| m.path.clone()).collect::<Vec<_>>(), found);
         assert!(st.missing.is_empty());
+    }
+
+    #[test]
+    fn the_canvas_shape_sets_the_export_size() {
+        let mut st = state();
+        let a = st.add_media(PathBuf::from("clip.mp4"), Some(4.0), (3840, 2160), 30.0, true);
+        st.add_asset_to_timeline(a, None);
+        assert_eq!(st.canvas_size(), (3840, 2160));
+        assert_eq!(st.project().export.resolved_size(st.canvas_size()), (1920, 1080));
+        st.project_mut().doc.canvas.aspect = Aspect::Tall;
+        assert_eq!(st.canvas_size(), (2160, 3840));
+        assert_eq!(st.project().export.resolved_size(st.canvas_size()), (1080, 1920));
+        st.project_mut().doc.canvas.aspect = Aspect::Portrait;
+        st.project_mut().export.resolution = 0;
+        assert_eq!(st.project().export.resolved_size(st.canvas_size()), (2160, 2700));
+        st.project_mut().doc.canvas.background = Background::Blur;
+        assert_eq!(st.to_timeline_spec().background, Background::Blur);
     }
 
     #[test]
@@ -1346,7 +1370,7 @@ mod tests {
         assert_eq!(project.doc.video[0].clips[0].id, 2);
         assert_eq!(project.doc.audio.iter().map(|t| t.clips.len()).collect::<Vec<_>>(), [1, 1], "overlapping sounds get a track each");
         assert!(project.save(&folder).unwrap(), "it is written again in the new form");
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 2"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 3"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

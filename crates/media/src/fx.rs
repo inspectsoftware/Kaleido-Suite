@@ -64,22 +64,86 @@ pub struct Effects {
     pub blur: f32,
     /// 0.0 to 1.0 unsharp mask strength.
     pub sharpen: f32,
-    /// Fade-in duration in seconds from black.
+    /// Fade-in duration in seconds, from nothing to the whole picture.
     pub fade_in: f32,
-    /// Fade-out duration in seconds to black.
+    /// Fade-out duration in seconds, from the whole picture to nothing.
     pub fade_out: f32,
 }
 
 impl Effects {
     pub fn is_neutral(&self) -> bool {
-        !self.grayscale
-            && !self.sepia
-            && self.vignette < 1e-4
-            && self.blur < 0.25
-            && self.sharpen < 1e-4
-            && self.fade_in < 1e-4
-            && self.fade_out < 1e-4
+        !self.changes_pixels() && self.fade_in < 1e-4 && self.fade_out < 1e-4
     }
+
+    fn changes_pixels(&self) -> bool {
+        self.grayscale || self.sepia || self.vignette >= 1e-4 || self.blur >= 0.25 || self.sharpen >= 1e-4
+    }
+
+    /// How much of the clip shows `clip_time` seconds into its `clip_len`: less during
+    /// its fades in and out.
+    pub fn fade_at(&self, clip_time: f32, clip_len: f32) -> f32 {
+        let mut fade = 1.0f32;
+        if self.fade_in > 1e-3 && clip_time < self.fade_in {
+            fade = fade.min((clip_time / self.fade_in).clamp(0.0, 1.0));
+        }
+        if self.fade_out > 1e-3 && clip_len > 0.0 && clip_time > clip_len - self.fade_out {
+            fade = fade.min(((clip_len - clip_time) / self.fade_out).clamp(0.0, 1.0));
+        }
+        fade
+    }
+}
+
+/// How a layer mixes with what is under it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum Blend {
+    #[default]
+    Normal,
+    Add,
+    Screen,
+    Multiply,
+}
+
+impl Blend {
+    pub const ALL: [Blend; 4] = [Blend::Normal, Blend::Add, Blend::Screen, Blend::Multiply];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Blend::Normal => "Normal",
+            Blend::Add => "Add",
+            Blend::Screen => "Screen",
+            Blend::Multiply => "Multiply",
+        }
+    }
+}
+
+/// Where a video or photo layer sits on the canvas: its middle at `x`, `y` (0 to 1
+/// across and down), `scale` times the size that fits the canvas, turned `rotation`
+/// degrees clockwise, showing `opacity` of itself, mixed by `blend`.
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Transform {
+    pub x: f32,
+    pub y: f32,
+    pub scale: f32,
+    pub rotation: f32,
+    pub opacity: f32,
+    pub blend: Blend,
+}
+
+impl Default for Transform {
+    fn default() -> Self {
+        Self { x: 0.5, y: 0.5, scale: 1.0, rotation: 0.0, opacity: 1.0, blend: Blend::Normal }
+    }
+}
+
+/// What shows where no layer covers the canvas.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum Background {
+    #[default]
+    Black,
+    White,
+    /// The bottom picture, stretched to cover the canvas and blurred.
+    Blur,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -158,52 +222,6 @@ pub fn load_photo(file: &Path, max_size: Option<(u32, u32)>) -> Result<(usize, u
     }
 }
 
-/// Fits `src` (`sw`×`sh` RGBA) into a fresh `dw`×`dh` black RGBA canvas, preserving aspect ratio.
-pub fn fit_rgba(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
-    if sw == dw && sh == dh && src.len() == dw * dh * 4 {
-        return src.to_vec();
-    }
-    let mut dst = vec![0u8; dw * dh * 4];
-    for p in dst.chunks_exact_mut(4) {
-        p[3] = 255;
-    }
-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
-        return dst;
-    }
-    let scale = (dw as f64 / sw as f64).min(dh as f64 / sh as f64);
-    let rw = ((sw as f64 * scale).round() as usize).clamp(1, dw);
-    let rh = ((sh as f64 * scale).round() as usize).clamp(1, dh);
-    let ox = (dw - rw) / 2;
-    let oy = (dh - rh) / 2;
-    let x_step = sw as f64 / rw as f64;
-    let y_step = sh as f64 / rh as f64;
-    for y in 0..rh {
-        let sy = ((y as f64 + 0.5) * y_step).min((sh - 1) as f64);
-        let y0 = sy.floor() as usize;
-        let y1 = (y0 + 1).min(sh - 1);
-        let fy = (sy - y0 as f64) as f32;
-        let row_dst = (oy + y) * dw;
-        for x in 0..rw {
-            let sx = ((x as f64 + 0.5) * x_step).min((sw - 1) as f64);
-            let x0 = sx.floor() as usize;
-            let x1 = (x0 + 1).min(sw - 1);
-            let fx = (sx - x0 as f64) as f32;
-            let i00 = (y0 * sw + x0) * 4;
-            let i10 = (y0 * sw + x1) * 4;
-            let i01 = (y1 * sw + x0) * 4;
-            let i11 = (y1 * sw + x1) * 4;
-            let o = (row_dst + ox + x) * 4;
-            for c in 0..3 {
-                let top = src[i00 + c] as f32 * (1.0 - fx) + src[i10 + c] as f32 * fx;
-                let bot = src[i01 + c] as f32 * (1.0 - fx) + src[i11 + c] as f32 * fx;
-                dst[o + c] = (top * (1.0 - fy) + bot * fy).clamp(0.0, 255.0) as u8;
-            }
-            dst[o + 3] = 255;
-        }
-    }
-    dst
-}
-
 /// Applies color correction and visual effects in place to an RGBA buffer.
 pub fn apply_grade_and_effects(
     rgba: &mut [u8],
@@ -211,19 +229,9 @@ pub fn apply_grade_and_effects(
     h: usize,
     grade: &ColorGrade,
     fx: &Effects,
-    clip_time: f32,
-    clip_len: f32,
 ) {
-    if rgba.len() < w * h * 4 || (grade.is_neutral() && fx.is_neutral()) {
+    if rgba.len() < w * h * 4 || (grade.is_neutral() && !fx.changes_pixels()) {
         return;
-    }
-
-    let mut fade = 1.0f32;
-    if fx.fade_in > 1e-3 && clip_time < fx.fade_in {
-        fade = fade.min((clip_time / fx.fade_in).clamp(0.0, 1.0));
-    }
-    if fx.fade_out > 1e-3 && clip_len > 0.0 && clip_time > clip_len - fx.fade_out {
-        fade = fade.min(((clip_len - clip_time) / fx.fade_out).clamp(0.0, 1.0));
     }
 
     if fx.blur >= 0.5 {
@@ -289,11 +297,6 @@ pub fn apply_grade_and_effects(
                 r *= vig;
                 g *= vig;
                 b *= vig;
-            }
-            if fade < 1.0 {
-                r *= fade;
-                g *= fade;
-                b *= fade;
             }
 
             rgba[i] = (r.clamp(0.0, 1.0) * 255.0) as u8;
@@ -503,18 +506,18 @@ mod tests {
 
     #[test]
     fn color_grade_and_effects_modify_pixels() {
-        let mut buf = vec![100, 150, 200, 255, 100, 150, 200, 255, 100, 150, 200, 255, 100, 150, 200, 255];
+        let buf = vec![100, 150, 200, 255, 100, 150, 200, 255, 100, 150, 200, 255, 100, 150, 200, 255];
         let mut gray = buf.clone();
-        apply_grade_and_effects(&mut gray, 2, 2, &ColorGrade::default(), &Effects { grayscale: true, ..Default::default() }, 1.0, 5.0);
+        apply_grade_and_effects(&mut gray, 2, 2, &ColorGrade::default(), &Effects { grayscale: true, ..Default::default() });
         assert_eq!(gray[0], gray[1]);
         assert_eq!(gray[1], gray[2]);
 
         let mut bright = buf.clone();
-        apply_grade_and_effects(&mut bright, 2, 2, &ColorGrade { brightness: 0.5, ..Default::default() }, &Effects::default(), 1.0, 5.0);
+        apply_grade_and_effects(&mut bright, 2, 2, &ColorGrade { brightness: 0.5, ..Default::default() }, &Effects::default());
         assert!(bright[0] > buf[0]);
 
-        apply_grade_and_effects(&mut buf, 2, 2, &ColorGrade::default(), &Effects { fade_in: 2.0, ..Default::default() }, 0.0, 5.0);
-        assert_eq!(&buf[0..3], &[0, 0, 0]);
+        let fades = Effects { fade_in: 2.0, fade_out: 1.0, ..Default::default() };
+        assert_eq!((fades.fade_at(0.0, 5.0), fades.fade_at(1.0, 5.0), fades.fade_at(3.0, 5.0), fades.fade_at(4.5, 5.0)), (0.0, 0.5, 1.0, 0.5));
     }
 
     #[test]

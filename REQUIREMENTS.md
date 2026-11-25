@@ -81,6 +81,15 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 ## Preview
 
 - [x] The timeline's picture at the playhead, with colour, effects and text
+- [x] Layers: each video or photo clip has a position, scale, rotation, opacity and
+      blend (normal, add, screen, multiply), set in the Layer tab or by dragging it in
+      the preview, and fades show what is under it
+- [x] Canvases: the source's shape, 16:9, 9:16, 1:1 or 4:5, over a black, white or
+      blurred background (the bottom picture, stretched and blurred)
+- [x] Drawn on the graphics card through Direct3D 11, the same for the preview and the
+      export: three full-HD layers with a blurred background take about 7 ms a frame
+- [ ] Decoding through FFmpeg (separate LGPL DLLs); files are still read by Windows'
+      decoders
 - [x] Playing with sound (Space), the pictures following the sound's clock
 - [x] Save the picture under the playhead as a PNG
 
@@ -96,7 +105,8 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 
 - [x] MP4 and MOV
 - [x] H.264, HEVC and AV1, each offered only if the PC has a hardware encoder for it
-- [x] Resolution: Source, 4K, 1440p, 1080p, 720p, 480p
+- [x] Resolution: Source, 4K, 1440p, 1080p, 720p, 480p, as the canvas's short side
+      (1080p of a 9:16 canvas is 1080 × 1920)
 - [x] Frame rate: 24, 25, 30, 50, 60, 120 fps
 - [x] Bit rate: Lower, Recommended, Higher or typed in; variable or constant; the size
       the file will come to

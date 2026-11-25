@@ -2,7 +2,7 @@
 //! Media bin, live Preview, Inspector (Color, Effects, Text, Audio), multi-track Timeline,
 //! and Export dialog.
 use crate::{
-    doc::{Clip, Doc, Edge, MediaKind, Selection, Span, Ticks, TrackKind, TrackRef, dragged, secs, snap_near, ticks},
+    doc::{Aspect, Clip, Doc, Edge, MediaKind, Selection, Span, Ticks, TrackKind, TrackRef, dragged, secs, snap_near, ticks},
     kit::*,
     state::{Action, State},
     suite_state::{BitratePreset, Drag, FORMATS, FRAME_RATES, InspectorTab, RESOLUTIONS, SuiteState, free_path, saved_projects},
@@ -12,9 +12,9 @@ use eframe::egui::*;
 use kaleido_engine::{Codec, RateControl};
 use kaleido_suite_media::{
     export::{
-        ExportConfig, TimelineSpec, export_still_frame, export_timeline, mix_timeline_audio_cached, render_frame_ex,
+        ExportConfig, TimelineSpec, Renderer, export_still_frame, export_timeline, mix_timeline_audio_cached,
     },
-    fx::{ColorGrade, Effects, TextAlign, load_photo},
+    fx::{Background, Blend, ColorGrade, Effects, TextAlign, Transform, load_photo},
     play::{AudioClock, AudioClockState, AudioPlayer},
 };
 use std::{
@@ -31,7 +31,7 @@ type Picture = (usize, usize, Vec<u8>);
 
 pub enum SuiteAsk {
     LoadAsset(PathBuf),
-    RenderPreview { t: f32, exact: bool, timeline: TimelineSpec },
+    RenderPreview { t: f32, exact: bool, timeline: TimelineSpec, size: (usize, usize) },
     Export { timeline: TimelineSpec, config: ExportConfig, at_secs: f32, cancel: Arc<AtomicBool> },
     ExportFrame { timeline: TimelineSpec, at_secs: f32, width: u32, height: u32, output: PathBuf, jpeg: bool },
 }
@@ -169,8 +169,7 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
         .spawn(move || {
             let _ = tx_out.send(SuiteFound::Codecs(kaleido_engine::codecs()));
             wake();
-            let mut viewers = HashMap::new();
-            let mut photos = HashMap::new();
+            let mut renderer = Renderer::default();
             let mut waiting = VecDeque::new();
             loop {
                 if waiting.is_empty() {
@@ -229,9 +228,8 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                         let _ = tx_out.send(SuiteFound::AssetLoaded { path, found, duration, size, fps, has_audio, thumb });
                         wake();
                     }
-                    SuiteAsk::RenderPreview { t, exact, timeline } => {
-                        let (pw, ph) = (800, 450);
-                        let (rgba, undecodable) = render_frame_ex(&timeline, t, pw, ph, exact, &mut viewers, &mut photos);
+                    SuiteAsk::RenderPreview { t, exact, timeline, size: (pw, ph) } => {
+                        let (rgba, undecodable) = renderer.render(&timeline, t, pw, ph, exact).unwrap_or_else(|why| (vec![0; pw * ph * 4], Some(PathBuf::from(why))));
                         let _ = tx_out.send(SuiteFound::Preview { picture: (pw, ph, rgba), undecodable: undecodable.is_some() });
                         wake();
                     }
@@ -396,10 +394,13 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
 
     if s.suite.preview_dirty {
         s.suite.preview_dirty = false;
+        let (w, h) = s.suite.canvas_size();
+        let fit = 800.0 / w.max(h) as f32;
         let _ = worker.tx.send(SuiteAsk::RenderPreview {
             t: secs(s.suite.project().playhead),
             exact: s.suite.preview_exact,
             timeline: s.suite.to_timeline_spec(),
+            size: (((w as f32 * fit) as usize).max(2), ((h as f32 * fit) as usize).max(2)),
         });
     }
 }
@@ -866,21 +867,41 @@ fn preview_panel(ui: &mut Ui, r: Rect, s: &mut State) {
         p.text(view.center(), Align2::CENTER_CENTER, "Drag media onto the timeline to begin editing", f(13.5), FAINT);
     } else if audio_only {
         p.text(view.center(), Align2::CENTER_CENTER, "Audio-only timeline", f(13.5), DIM);
-    } else if s.suite.preview_undecodable {
-        let why = "This clip cannot be shown: its file is missing, or Windows has no decoder for its codec (HEVC or AV1 need the Windows Video Extensions). You can still trim, cut and arrange it.";
-        let text = p.layout(why.to_owned(), f(13.0), DIM, (view.width() * 0.7).min(460.0));
-        p.galley(view.center() - text.size() / 2.0, text, DIM);
     } else if let Some(tex) = &s.suite.preview {
         let shown = picture(ui, view.shrink(2.0), tex, 0.0);
-        if let Some(Selection::Text(tid)) = s.suite.project().selected() {
-            let drag_resp = ui.interact(shown, ui.scope_id().with("suite-text-drag"), Sense::drag());
-            if let (true, Some(pos)) = (drag_resp.dragged(), drag_resp.interact_pointer_pos()) {
-                if let Some(tc) = s.suite.project_mut().doc.text_clip_mut(tid) {
+        let drag = ui.interact(shown, ui.scope_id().with("suite-preview-drag"), Sense::drag());
+        match s.suite.project().selected() {
+            Some(Selection::Text(tid)) => {
+                if let (true, Some(pos)) = (drag.dragged(), drag.interact_pointer_pos())
+                    && let Some(tc) = s.suite.project_mut().doc.text_clip_mut(tid)
+                {
                     tc.overlay.x = ((pos.x - shown.left()) / shown.width().max(1.0)).clamp(0.05, 0.95);
                     tc.overlay.y = ((pos.y - shown.top()) / shown.height().max(1.0)).clamp(0.05, 0.95);
                     s.suite.mark_dirty();
                 }
             }
+            Some(Selection::Video(vid)) => {
+                let moved = drag.drag_delta() / shown.size().max(vec2(1.0, 1.0));
+                if drag.dragged()
+                    && moved != Vec2::ZERO
+                    && let Some(clip) = s.suite.project_mut().doc.video_clip_mut(vid)
+                {
+                    clip.transform.x = (clip.transform.x + moved.x).clamp(-0.5, 1.5);
+                    clip.transform.y = (clip.transform.y + moved.y).clamp(-0.5, 1.5);
+                    s.suite.mark_dirty();
+                }
+                if drag.hovered() || drag.dragged() {
+                    ui.ctx().set_cursor_icon(CursorIcon::Move);
+                }
+            }
+            _ => {}
+        }
+        if s.suite.preview_undecodable {
+            let why = "A clip here cannot be shown: its file is missing, or Windows has no decoder for its codec (HEVC and AV1 need the Windows Video Extensions).";
+            let text = p.layout(why.to_owned(), f(12.0), TEXT, shown.width() - 24.0);
+            let note = Rect::from_min_size(pos2(shown.left() + 8.0, shown.bottom() - text.size().y - 18.0), vec2(shown.width() - 16.0, text.size().y + 10.0));
+            p.rect_filled(note, R - 2.0, Color32::from_black_alpha(200));
+            p.galley(note.min + vec2(4.0, 5.0), text, TEXT);
         }
     } else {
         p.text(view.center(), Align2::CENTER_CENTER, "Rendering preview…", f(13.0), FAINT);
@@ -897,7 +918,7 @@ fn preview_panel(ui: &mut Ui, r: Rect, s: &mut State) {
     let export_w = button_w(ui, ico::SAVE, "Export", false);
     if button(ui, row.right(export_w), "suite-export-btn", ico::SAVE, "Export", false, Kind::Plain).clicked() {
         stop_playing(s);
-        let src = s.suite.source_size();
+        let src = s.suite.canvas_size();
         s.suite.project_mut().export.sync_preset_bitrate(src);
         s.suite.export_open = true;
     }
@@ -907,6 +928,23 @@ fn preview_panel(ui: &mut Ui, r: Rect, s: &mut State) {
         .clicked()
     {
         s.actions.push(Action::ExportFrame);
+    }
+    row.right(6.0);
+    let canvas = s.suite.project().doc.canvas;
+    let backgrounds = [Background::Black, Background::White, Background::Blur];
+    let back_at = backgrounds.iter().position(|b| *b == canvas.background).unwrap_or(0);
+    let back_r = row.right(104.0);
+    let back = dropdown(ui, back_r.shrink2(vec2(0.0, 1.0)), "suite-background", &["Black", "White", "Blurred"], back_at);
+    row.right(6.0);
+    let shape_at = Aspect::ALL.iter().position(|a| *a == canvas.aspect).unwrap_or(0);
+    let shape = dropdown(ui, row.right(96.0).shrink2(vec2(0.0, 1.0)), "suite-aspect", &Aspect::ALL.map(Aspect::name), shape_at);
+    if let Some(pick) = back {
+        s.suite.project_mut().doc.canvas.background = backgrounds[pick];
+        s.suite.mark_dirty();
+    }
+    if let Some(pick) = shape {
+        s.suite.project_mut().doc.canvas.aspect = Aspect::ALL[pick];
+        s.suite.mark_dirty();
     }
 }
 
@@ -963,9 +1001,10 @@ fn toggle_row(ui: &mut Ui, salt: impl Salt, label: &str, on: &mut bool) -> bool 
 
 fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     let tab_r = Rect::from_min_size(inner.min, vec2(inner.width(), 28.0));
-    let tab_idx = if s.suite.project().inspector_tab == InspectorTab::Effects { 1 } else { 0 };
-    if let Some(pick) = segmented(ui, tab_r, "suite-insp-tabs", &["Color", "Effects"], tab_idx) {
-        s.suite.project_mut().inspector_tab = if pick == 1 { InspectorTab::Effects } else { InspectorTab::Color };
+    let tabs = [InspectorTab::Color, InspectorTab::Effects, InspectorTab::Layer];
+    let tab_idx = tabs.iter().position(|t| *t == s.suite.project().inspector_tab).unwrap_or(0);
+    if let Some(pick) = segmented(ui, tab_r, "suite-insp-tabs", &["Color", "Effects", "Layer"], tab_idx) {
+        s.suite.project_mut().inspector_tab = tabs[pick];
     }
 
     let body = Rect::from_min_max(pos2(inner.left(), tab_r.bottom() + 8.0), pos2(inner.right() - 6.0, inner.bottom()));
@@ -978,7 +1017,27 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     child.spacing_mut().item_spacing.y = 4.0;
     let faded = ScrollArea::vertical().id_salt("suite-insp-scroll").auto_shrink(false).show(&mut child, |ui| {
         ui.set_max_width((body.width() - 12.0).max(120.0));
-        if tab == InspectorTab::Effects {
+        if tab == InspectorTab::Layer {
+            let place = &mut clip.transform;
+            dirty |= slider_row(ui, "ly-x", "Position Across", &mut place.x, -0.5, 1.5, |v| format!("{:+.0}%", (v - 0.5) * 100.0));
+            dirty |= slider_row(ui, "ly-y", "Position Down", &mut place.y, -0.5, 1.5, |v| format!("{:+.0}%", (v - 0.5) * 100.0));
+            dirty |= slider_row(ui, "ly-scale", "Scale", &mut place.scale, 0.1, 4.0, |v| format!("{:.0}%", v * 100.0));
+            dirty |= slider_row(ui, "ly-turn", "Rotation", &mut place.rotation, -180.0, 180.0, |v| format!("{v:+.0}°"));
+            dirty |= slider_row(ui, "ly-opacity", "Opacity", &mut place.opacity, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+            ui.painter().text(row.left_center(), Align2::LEFT_CENTER, "Blend", f(12.0), DIM);
+            let names = Blend::ALL.map(Blend::name);
+            let at = Blend::ALL.iter().position(|b| *b == place.blend).unwrap_or(0);
+            if let Some(pick) = dropdown(ui, Rect::from_min_max(pos2(row.right() - 150.0, row.top() + 2.0), pos2(row.right(), row.bottom() - 2.0)), "ly-blend", &names, at) {
+                place.blend = Blend::ALL[pick];
+                dirty = true;
+            }
+            let (br, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+            if button(ui, br, "ly-reset", "", "Reset layer", false, Kind::Ghost).clicked() {
+                *place = Transform::default();
+                dirty = true;
+            }
+        } else if tab == InspectorTab::Effects {
             dirty |= toggle_row(ui, "fx-gray", "Grayscale (B&W)", &mut clip.effects.grayscale);
             dirty |= toggle_row(ui, "fx-sepia", "Sepia", &mut clip.effects.sepia);
             dirty |= slider_row(ui, "fx-vig", "Vignette", &mut clip.effects.vignette, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
@@ -1613,7 +1672,7 @@ fn export_modal(ui: &mut Ui, full: Rect, s: &mut State) {
         let label_w = 132.0;
         let field_x = |row: Rect| row.left() + label_w;
         let field_w = |row: Rect| (row.width() - label_w).max(120.0);
-        let src_size = s.suite.source_size();
+        let src_size = s.suite.canvas_size();
 
         let faded = ScrollArea::vertical().id_salt("suite-export-scroll").auto_shrink(false).show(&mut child, |ui| {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());

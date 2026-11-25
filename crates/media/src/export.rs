@@ -1,7 +1,10 @@
 //! Offline timeline rendering and export for Kaleido Suite.
 //! Composites video/photo clips, color grades, effects, text overlays, and mixed
 //! audio tracks into MP4, MOV, PNG, JPG, or WAV.
-use crate::fx::{ColorGrade, Effects, TextOverlay, apply_grade_and_effects, composite_text, fit_rgba, load_photo};
+use crate::{
+    fx::{Background, ColorGrade, Effects, TextOverlay, Transform, apply_grade_and_effects, composite_text, load_photo},
+    gpu::{Compositor, Layer},
+};
 use kaleido_engine::{Codec, Container, OfflineVideo, RateControl, SAMPLE_RATE as RATE, Viewer, decode_full, save_picture};
 use std::{
     collections::HashMap,
@@ -66,6 +69,7 @@ pub struct VideoClipSpec {
     pub muted: bool,
     pub grade: ColorGrade,
     pub effects: Effects,
+    pub transform: Transform,
 }
 
 #[derive(Clone, Debug)]
@@ -89,9 +93,11 @@ pub struct TextClipSpec {
 
 #[derive(Clone, Debug, Default)]
 pub struct TimelineSpec {
+    /// From the bottom layer up.
     pub video_clips: Vec<VideoClipSpec>,
     pub audio_clips: Vec<AudioClipSpec>,
     pub text_clips: Vec<TextClipSpec>,
+    pub background: Background,
 }
 
 impl TimelineSpec {
@@ -221,71 +227,59 @@ pub fn mix_timeline_audio_cached(
     mix
 }
 
-/// Composites a single frame of `timeline` at timestamp `t` (seconds) at `(width, height)`.
-pub fn render_frame(
-    timeline: &TimelineSpec,
-    t: f32,
-    width: usize,
-    height: usize,
-    viewers: &mut HashMap<PathBuf, Option<Viewer>>,
-    photos: &mut HashMap<PathBuf, Option<(usize, usize, Vec<u8>)>>,
-) -> Vec<u8> {
-    render_frame_ex(timeline, t, width, height, true, viewers, photos).0
+/// Draws a timeline's pictures, keeping the files it has open and its compositor from
+/// one picture to the next.
+#[derive(Default)]
+pub struct Renderer {
+    viewers: HashMap<PathBuf, Option<Viewer>>,
+    photos: HashMap<PathBuf, Option<(usize, usize, Vec<u8>)>>,
+    gpu: Option<Compositor>,
 }
 
-/// Same as `render_frame`, with `exact` scrub mode, and the file of the clip under `t`
-/// when it could not be opened (a photo Windows cannot read, or a video without a
-/// decoder for its codec).
-pub fn render_frame_ex(
-    timeline: &TimelineSpec,
-    t: f32,
-    width: usize,
-    height: usize,
-    exact: bool,
-    viewers: &mut HashMap<PathBuf, Option<Viewer>>,
-    photos: &mut HashMap<PathBuf, Option<(usize, usize, Vec<u8>)>>,
-) -> (Vec<u8>, Option<PathBuf>) {
-    let mut canvas = vec![0u8; width * height * 4];
-    for p in canvas.chunks_exact_mut(4) {
-        p[3] = 255;
-    }
-    let mut undecodable = None;
-
-    if let Some(clip) = timeline
-        .video_clips
-        .iter()
-        .rfind(|c| t >= c.timeline_start && t < c.timeline_start + c.duration)
-        .or_else(|| timeline.video_clips.iter().rfind(|c| t >= c.timeline_start && t <= c.timeline_start + c.duration + 1e-3))
-    {
-        let local_t = (t - clip.timeline_start).max(0.0);
-        let raw = if clip.is_photo {
-            let photo = photos.entry(clip.path.clone()).or_insert_with(|| load_photo(&clip.path, Some((width as u32, height as u32))).ok());
-            if photo.is_none() {
+impl Renderer {
+    /// The timeline's picture at `t` seconds on a `width` × `height` canvas, with
+    /// `exact` asking for the very frame rather than the nearest key frame, and the
+    /// file of a clip under `t` that could not be opened (a photo Windows cannot read,
+    /// or a video without a decoder for its codec). Fails only when Direct3D cannot
+    /// start.
+    pub fn render(&mut self, timeline: &TimelineSpec, t: f32, width: usize, height: usize, exact: bool) -> std::result::Result<(Vec<u8>, Option<PathBuf>), String> {
+        let mut showing: Vec<&VideoClipSpec> = timeline.video_clips.iter().filter(|c| t >= c.timeline_start && t < c.timeline_start + c.duration).collect();
+        if showing.is_empty() {
+            showing.extend(timeline.video_clips.iter().rfind(|c| t >= c.timeline_start && t <= c.timeline_start + c.duration + 1e-3));
+        }
+        let mut undecodable = None;
+        let mut pictures = Vec::with_capacity(showing.len());
+        for clip in showing {
+            let local_t = (t - clip.timeline_start).max(0.0);
+            let raw = if clip.is_photo {
+                self.photos.entry(clip.path.clone()).or_insert_with(|| load_photo(&clip.path, Some((width as u32, height as u32))).ok()).clone()
+            } else {
+                self.viewers
+                    .entry(clip.path.clone())
+                    .or_insert_with(|| Viewer::open_within(&clip.path, (width as u32, height as u32)))
+                    .as_mut()
+                    .and_then(|v| v.frame_mode(Duration::from_secs_f32((clip.source_start + local_t).max(0.0)), exact))
+            };
+            let Some((w, h, mut rgba)) = raw else {
                 undecodable = Some(clip.path.clone());
-            }
-            photo.as_ref().map(|(pw, ph, data)| fit_rgba(data, *pw, *ph, width, height))
-        } else {
-            let viewer = viewers.entry(clip.path.clone()).or_insert_with(|| Viewer::open_within(&clip.path, (width as u32, height as u32)));
-            if viewer.is_none() {
-                undecodable = Some(clip.path.clone());
-            }
-            viewer
-                .as_mut()
-                .and_then(|v| v.frame_mode(Duration::from_secs_f32((clip.source_start + local_t).max(0.0)), exact))
-                .map(|(vw, vh, data)| fit_rgba(&data, vw, vh, width, height))
+                continue;
+            };
+            apply_grade_and_effects(&mut rgba, w, h, &clip.grade, &clip.effects);
+            pictures.push((w, h, rgba, clip.transform, clip.transform.opacity * clip.effects.fade_at(local_t, clip.duration)));
+        }
+        let gpu = match &mut self.gpu {
+            Some(gpu) => gpu,
+            None => self.gpu.insert(Compositor::new().map_err(|e| format!("Direct3D could not start: {}", e.message()))?),
         };
-        if let Some(mut frame) = raw {
-            apply_grade_and_effects(&mut frame, width, height, &clip.grade, &clip.effects, local_t, clip.duration);
-            canvas = frame;
+        let layers: Vec<Layer> = pictures.iter().map(|(w, h, rgba, transform, opacity)| Layer { rgba, width: *w, height: *h, transform: *transform, opacity: *opacity }).collect();
+        let mut canvas = gpu.compose(&layers, (width, height), timeline.background).map_err(|e| format!("Could not draw the picture: {}", e.message()))?;
+        for tc in &timeline.text_clips {
+            if t >= tc.timeline_start && t < tc.timeline_start + tc.duration {
+                composite_text(&mut canvas, width, height, &tc.overlay);
+            }
         }
+        Ok((canvas, undecodable))
     }
-
-    for tc in &timeline.text_clips {
-        if t >= tc.timeline_start && t < tc.timeline_start + tc.duration {
-            composite_text(&mut canvas, width, height, &tc.overlay);
-        }
-    }
-    (canvas, undecodable)
 }
 
 /// Exports a single composited frame at `at_secs` to PNG or JPG. It never replaces a
@@ -294,9 +288,7 @@ pub fn export_still_frame(timeline: &TimelineSpec, at_secs: f32, width: u32, hei
     if output.exists() {
         return Err(format!("{} already exists", file_name(output)));
     }
-    let mut viewers = HashMap::new();
-    let mut photos = HashMap::new();
-    let (rgba, undecodable) = render_frame_ex(timeline, at_secs, width as usize, height as usize, true, &mut viewers, &mut photos);
+    let (rgba, undecodable) = Renderer::default().render(timeline, at_secs, width as usize, height as usize, true)?;
     if let Some(path) = undecodable {
         return Err(format!("Could not decode {}", file_name(&path)));
     }
@@ -350,14 +342,13 @@ pub fn export_timeline(
     }
     let mut video = OfflineVideo::create(&config.output_path, container, config.codec, (width, height), fps, config.bitrate_kbps, config.rate_control, &mix_timeline_audio(timeline)?)?;
 
-    let mut viewers = HashMap::new();
-    let mut photos = HashMap::new();
+    let mut renderer = Renderer::default();
     for frame_idx in 0..total_frames {
         if cancel.load(Relaxed) {
             return Err("Export cancelled.".to_owned());
         }
         let t = frame_idx as f32 / fps as f32;
-        let (rgba, undecodable) = render_frame_ex(timeline, t, width as usize, height as usize, true, &mut viewers, &mut photos);
+        let (rgba, undecodable) = renderer.render(timeline, t, width as usize, height as usize, true)?;
         if let Some(path) = undecodable {
             return Err(format!("Could not decode {}", file_name(&path)));
         }
@@ -406,6 +397,42 @@ mod tests {
     use crate::fx::TextOverlay;
 
     #[test]
+    fn a_still_frame_draws_its_layers_where_they_were_put() {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/still-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let photo = dir.join("red.png");
+        save_picture(&photo, 64, 36, &[255, 0, 0, 255].repeat(64 * 36), false).unwrap();
+        let clip = |transform: Transform| VideoClipSpec {
+            path: photo.clone(),
+            is_photo: true,
+            timeline_start: 0.0,
+            source_start: 0.0,
+            duration: 2.0,
+            audio_linked: false,
+            volume: 1.0,
+            muted: false,
+            grade: ColorGrade::default(),
+            effects: Effects::default(),
+            transform,
+        };
+        let timeline = TimelineSpec {
+            video_clips: vec![clip(Transform { scale: 0.5, x: 0.25, ..Transform::default() })],
+            audio_clips: Vec::new(),
+            text_clips: Vec::new(),
+            background: Background::White,
+        };
+        let out = dir.join("still.png");
+        export_still_frame(&timeline, 1.0, 160, 90, &out, false).unwrap();
+        let (w, _, pixels) = load_photo(&out, None).unwrap();
+        let at = |x: usize, y: usize| pixels[(y * w + x) * 4..][..3].to_vec();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(at(40, 45), [255, 0, 0], "the photo, half size, a quarter of the way across");
+        assert_eq!(at(120, 45), [255, 255, 255], "the white background beside it");
+    }
+
+    #[test]
     #[ignore = "needs a hardware encoder"]
     fn export_synthetic_mp4_succeeds() {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/hardware-test");
@@ -416,6 +443,7 @@ mod tests {
             video_clips: Vec::new(),
             audio_clips: Vec::new(),
             text_clips: vec![TextClipSpec { timeline_start: 0.0, duration: 1.0, overlay: TextOverlay::default() }],
+            background: Background::Black,
         };
         let cfg = ExportConfig {
             output_path: out.clone(),
