@@ -162,7 +162,7 @@ The app's files:
   deletes a selection of two.
 - **Window**: `cargo test -p kaleido-suite` draws the real window from made-up
   projects, off screen, to `target/shots/suite.png`, the export dialog to
-  `suite-export.png`, the Projects window to `suite-projects.png`, the Layer tab on a 9:16 canvas to `suite-layer.png`, the Speed tab to `suite-speed.png`, the Exports list to `suite-exports.png`, the scopes to `suite-scopes.png`, the window at its design size to `suite-view.png`, and at that
+  `suite-export.png`, the Projects window to `suite-projects.png`, the Layer tab on a 9:16 canvas to `suite-layer.png`, the Speed tab to `suite-speed.png`, the Exports list to `suite-exports.png`, the scopes to `suite-scopes.png`, the Source monitor to `suite-source.png`, the window at its design size to `suite-view.png`, and at that
   size with 0.6 pixels per point to `suite-zoom-small.png`. Look at them when the
   window changes.
 - **Export on real hardware**: `export_synthetic_mp4_succeeds`, marked ignored, writes
@@ -269,7 +269,13 @@ every codec.
    source (`Doc::roll`, `slip`, `slide`, built on `paced_drag`). Markers live in the doc
    (project files went to version 8) and are snapping targets. J/K/L move the playhead
    on the wall clock and are silent except at normal forward speed.
-18. **The installer has no `AppMutex`.** The updater runs the setup with
+18. **The Source monitor is the preview's other face.** A file opened from the media
+   bin is drawn by the same worker and compositor, as a timeline of one clip, so it
+   needs no second viewer. Its In and Out and where it is are not part of the project
+   (they are not saved and not undone). Inserting at the playhead splits the clip
+   there and moves what follows; overwriting covers what is there, as on any track;
+   the main track closes up afterwards either way (`Doc::place_video`, `place_audio`).
+19. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

@@ -498,35 +498,13 @@ impl SuiteProject {
                 if !self.doc.audio[index].is_free(start, len, &[]) {
                     index = self.doc.free_track(TrackKind::Audio, index, start, len);
                 }
-                let clip = AudioClip { id, path: asset.path, stream: 0, name: asset.name, timeline_start: start, source_start: 0, duration: len, max_source_duration: asset.duration, volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0, pace: Pace::default() };
+                let clip = AudioClip { timeline_start: start, ..sound_of(&asset, id, 0, len) };
                 self.doc.audio[index].clips.push(clip);
                 self.doc.audio[index].clips.sort_by_key(|c| c.timeline_start);
                 self.select(Selection::Audio(id));
             }
             MediaKind::Video | MediaKind::Photo => {
-                let is_photo = asset.kind == MediaKind::Photo;
-                let mut clip = VideoClip {
-                    id,
-                    asset_id,
-                    path: asset.path,
-                    name: asset.name,
-                    is_photo,
-                    timeline_start: 0,
-                    source_start: 0,
-                    duration: len,
-                    max_source_duration: if is_photo { 3600 * SECOND } else { asset.duration },
-                    audio_linked: asset.has_audio,
-                    volume: 1.0,
-                    muted: false,
-                    grade: ColorGrade::default(),
-                    effects: Effects::default(),
-                    transform: Transform::default(),
-                    keys: Vec::new(),
-                    transition: None,
-                    pace: Pace::default(),
-                    lut: None,
-                    lut_strength: 1.0,
-                };
+                let mut clip = picture_of(&asset, id, 0, len);
                 let mut index = track.min(self.doc.video.len() - 1);
                 if index == 0 {
                     self.doc.video[0].insert_packed(clip, at.unwrap_or(Ticks::MAX));
@@ -547,6 +525,39 @@ impl SuiteProject {
 
     pub fn remove_media(&mut self, asset_id: u64) {
         self.doc.media.retain(|m| m.id != asset_id);
+    }
+
+    /// A three-point edit: the part `from..to` of media `asset_id` put at the playhead on
+    /// the track of the selected clip (if of its kind) or on V1 or A1, pushing what is
+    /// after it later (`insert`) or covering it. With `append`, it goes after the last
+    /// clip of that track instead.
+    pub fn three_point(&mut self, asset_id: u64, from: Ticks, to: Ticks, insert: bool, append: bool) -> Option<u64> {
+        let asset = self.doc.media.iter().find(|m| m.id == asset_id)?.clone();
+        if asset.kind == MediaKind::Video && self.doc.video_clips().next().is_none() && asset.fps > 0.0 {
+            self.doc.rate = Rate::nearest(asset.fps);
+        }
+        let rate = self.doc.rate;
+        let from = rate.floor(from.max(0));
+        let len = rate.floor(to - from).max(self.frame());
+        let id = self.doc.alloc_id();
+        let target = self.selected().and_then(|sel| self.doc.track_of(sel));
+        match asset.kind {
+            MediaKind::Audio => {
+                let index = target.filter(|t| t.kind == TrackKind::Audio).map_or(0, |t| t.index);
+                let at = if append { self.doc.audio[index].end() } else { rate.snap(self.playhead) };
+                self.doc.place_audio(index, sound_of(&asset, id, from, len), at, insert && !append);
+                self.select(Selection::Audio(id));
+            }
+            MediaKind::Video | MediaKind::Photo => {
+                let index = target.filter(|t| t.kind == TrackKind::Video).map_or(0, |t| t.index);
+                let at = if append { self.doc.video[index].end() } else { rate.snap(self.playhead) };
+                let source = if asset.kind == MediaKind::Photo { 0 } else { from };
+                self.doc.place_video(index, picture_of(&asset, id, source, len), at, insert && !append);
+                self.select(Selection::Video(id));
+            }
+        }
+        self.set_playhead(self.playhead);
+        Some(id)
     }
 
     /// Adds a text clip at the playhead, on the first text track with room for it.
@@ -852,6 +863,47 @@ impl SuiteProject {
     }
 }
 
+/// A video or photo clip of `asset`, `len` long from `source` on.
+fn picture_of(asset: &MediaAsset, id: u64, source: Ticks, len: Ticks) -> VideoClip {
+    let is_photo = asset.kind == MediaKind::Photo;
+    VideoClip {
+        id,
+        asset_id: asset.id,
+        path: asset.path.clone(),
+        name: asset.name.clone(),
+        is_photo,
+        timeline_start: 0,
+        source_start: source,
+        duration: len,
+        max_source_duration: if is_photo { 3600 * SECOND } else { asset.duration },
+        audio_linked: asset.has_audio,
+        volume: 1.0,
+        muted: false,
+        grade: ColorGrade::default(),
+        effects: Effects::default(),
+        transform: Transform::default(),
+        keys: Vec::new(),
+        transition: None,
+        pace: Pace::default(),
+        lut: None,
+        lut_strength: 1.0,
+    }
+}
+
+/// A sound clip of `asset`, `len` long from `source` on.
+fn sound_of(asset: &MediaAsset, id: u64, source: Ticks, len: Ticks) -> AudioClip {
+    AudioClip { id, path: asset.path.clone(), stream: 0, name: asset.name.clone(), timeline_start: 0, source_start: source, duration: len, max_source_duration: asset.duration, volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0, pace: Pace::default() }
+}
+
+/// What the Source monitor shows: a media bin file at `at`, with its In and Out marks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SourceView {
+    pub asset: u64,
+    pub at: Ticks,
+    pub mark_in: Option<Ticks>,
+    pub mark_out: Option<Ticks>,
+}
+
 fn speed(pace: Pace) -> Speed {
     Speed { rate: pace.rate, reverse: pace.reverse, curve: pace.curve }
 }
@@ -926,6 +978,8 @@ pub struct SuiteState {
     pace_from: Option<(Selection, Ticks, Pace)>,
     /// The J/K/L speed: negative backwards, 1 normal play.
     pub shuttle: i8,
+    /// The media bin file open in the Source monitor, if any.
+    pub source: Option<SourceView>,
     /// Whether dragged clip edges snap to other clips' edges and to the playhead.
     pub snapping: bool,
     /// Files that could not be read when they were last looked for.
@@ -975,6 +1029,7 @@ impl SuiteState {
             snapping: true,
             pace_from: None,
             shuttle: 1,
+            source: None,
             missing: HashSet::new(),
             waveforms: HashMap::new(),
             renaming: None,
@@ -1127,6 +1182,7 @@ impl SuiteState {
         self.mark_dirty();
     }
 
+    #[cfg(test)]
     pub fn add_asset_to_timeline(&mut self, asset_id: u64, at: Option<Ticks>) -> Option<u64> {
         self.add_asset(asset_id, 0, at)
     }
@@ -1237,6 +1293,48 @@ impl SuiteState {
             self.mark_dirty();
         }
         done
+    }
+
+    /// Puts the Source monitor's marked part (all of it without marks) on the timeline.
+    pub fn edit_from_source(&mut self, insert: bool, append: bool) -> bool {
+        let Some(view) = self.source else { return false };
+        let Some(length) = self.project().doc.media.iter().find(|m| m.id == view.asset).map(|m| m.duration) else { return false };
+        let (from, to) = (view.mark_in.unwrap_or(0), view.mark_out.unwrap_or(length));
+        if to <= from {
+            return false;
+        }
+        let done = self.project_mut().three_point(view.asset, from, to, insert, append).is_some();
+        self.mark_dirty();
+        done
+    }
+
+    /// The Source monitor's file as a timeline of its own, and the time to show.
+    pub fn source_spec(&self) -> Option<(TimelineSpec, f32)> {
+        let view = self.source?;
+        let asset = self.project().doc.media.iter().find(|m| m.id == view.asset)?;
+        let clip = picture_of(asset, 0, 0, asset.duration);
+        let spec = VideoClipSpec {
+            path: clip.path,
+            is_photo: clip.is_photo,
+            timeline_start: 0.0,
+            source_start: 0.0,
+            duration: secs(asset.duration),
+            audio_linked: false,
+            volume: 1.0,
+            muted: true,
+            grade: ColorGrade::default(),
+            effects: Effects::default(),
+            transform: Transform::default(),
+            track: 0,
+            keys: Vec::new(),
+            transition: None,
+            lut: None,
+            lut_strength: 1.0,
+            audio_streams: 1,
+            speed: Speed::default(),
+        };
+        let video_clips = if asset.kind == MediaKind::Audio { Vec::new() } else { vec![spec] };
+        Some((TimelineSpec { video_clips, ..TimelineSpec::default() }, secs(view.at)))
     }
 
     pub fn toggle_marker(&mut self) {
@@ -1390,6 +1488,27 @@ mod tests {
         assert_eq!(st.project().selection.len(), 2);
         st.project_mut().doc.audio[1].volume = 0.5;
         assert_eq!(st.to_timeline_spec().audio_clips.iter().map(|c| (c.stream, c.volume)).collect::<Vec<_>>(), [(0, 1.0), (1, 0.5)]);
+    }
+
+    #[test]
+    fn the_marked_part_of_a_source_goes_onto_the_target_track() {
+        let mut st = state();
+        let a = st.add_media(PathBuf::from("a.mp4"), Some(6.0), (1920, 1080), 30.0, true);
+        let song = st.add_media(PathBuf::from("song.wav"), Some(30.0), (0, 0), 0.0, true);
+        st.add_asset_to_timeline(a, None);
+        st.source = Some(SourceView { asset: a, at: 0, mark_in: Some(s(1.0)), mark_out: Some(s(3.0)) });
+        st.project_mut().set_playhead(s(2.0));
+        assert!(st.edit_from_source(true, false));
+        let main: Vec<_> = st.project().doc.video[0].clips.iter().map(|c| (c.timeline_start, c.source_start, c.duration)).collect();
+        assert_eq!(main, [(0, 0, s(2.0)), (s(2.0), s(1.0), s(2.0)), (s(4.0), s(2.0), s(4.0))]);
+
+        st.source = Some(SourceView { asset: song, at: 0, mark_in: Some(s(10.0)), mark_out: None });
+        st.project_mut().selection.clear();
+        assert!(st.edit_from_source(false, true));
+        let sound = &st.project().doc.audio[0].clips[0];
+        assert_eq!((sound.timeline_start, sound.source_start, sound.duration), (0, s(10.0), s(20.0)), "appended to the empty A1, the rest of the song from its In");
+        st.source = Some(SourceView { asset: song, at: 0, mark_in: Some(s(5.0)), mark_out: Some(s(5.0)) });
+        assert!(!st.edit_from_source(true, false), "nothing is marked between an In and an Out at the same time");
     }
 
     #[test]

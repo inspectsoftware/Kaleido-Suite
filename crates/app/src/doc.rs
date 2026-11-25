@@ -995,6 +995,63 @@ impl Doc {
         self.set_span(sel, Span { start: span.start + delta, ..span });
     }
 
+    /// Puts a video `clip` on video track `index` at `t`: with `insert`, everything on the
+    /// track from `t` on moves later to make room (a clip across `t` is split); without,
+    /// it takes the place of what is under it. On the main track the clips close up as
+    /// always.
+    pub fn place_video(&mut self, index: usize, mut clip: VideoClip, t: Ticks, insert: bool) {
+        let index = index.min(self.video.len() - 1);
+        let (min, new_id, id) = (self.frame(), self.next_id, clip.id);
+        let len = clip.duration;
+        let track = &mut self.video[index];
+        if insert {
+            if let Some(under) = track.clips.iter().find(|c| c.timeline_start < t && c.timeline_start + c.duration > t).map(|c| c.id) {
+                track.split(under, t, new_id);
+                self.next_id += 1;
+            }
+            let track = &mut self.video[index];
+            if index == 0 {
+                track.insert_packed(clip, t);
+            } else {
+                track.clips.iter_mut().filter(|c| c.timeline_start >= t).for_each(|c| c.timeline_start += len);
+                clip.timeline_start = t;
+                track.clips.push(clip);
+                track.clips.sort_by_key(|c| c.timeline_start);
+            }
+        } else {
+            clip.timeline_start = t;
+            track.clips.push(clip);
+            let mut next = self.next_id;
+            self.video[index].overwrite(id, min, &mut next);
+            self.next_id = next;
+            if index == 0 {
+                self.video[0].pack();
+            }
+        }
+    }
+
+    /// Puts an audio `clip` on audio track `index` at `t`, inserting or overwriting as
+    /// `place_video` does.
+    pub fn place_audio(&mut self, index: usize, mut clip: AudioClip, t: Ticks, insert: bool) {
+        let index = index.min(self.audio.len() - 1);
+        let (min, new_id, id, len) = (self.frame(), self.next_id, clip.id, clip.duration);
+        let track = &mut self.audio[index];
+        if insert {
+            if let Some(under) = track.clips.iter().find(|c| c.timeline_start < t && c.timeline_start + c.duration > t).map(|c| c.id) {
+                track.split(under, t, new_id);
+                self.next_id += 1;
+            }
+            let track = &mut self.audio[index];
+            track.clips.iter_mut().filter(|c| c.timeline_start >= t).for_each(|c| c.timeline_start += len);
+        }
+        clip.timeline_start = t;
+        let track = &mut self.audio[index];
+        track.clips.push(clip);
+        let mut next = self.next_id;
+        self.audio[index].overwrite(id, min, &mut next);
+        self.next_id = next;
+    }
+
     /// The clips that touch clip `sel` on its track, before and after it.
     pub fn neighbours(&self, sel: Selection) -> (Option<(Selection, Span)>, Option<(Selection, Span)>) {
         let Some(span) = self.span_of(sel) else { return (None, None) };
@@ -1512,6 +1569,24 @@ mod tests {
         assert_eq!(doc.next_edit(s(4.0), false), Some(0));
         doc.toggle_marker(s(6.0));
         assert!(doc.markers.is_empty());
+    }
+
+    #[test]
+    fn three_point_edits_insert_or_overwrite_at_the_playhead() {
+        let mut doc = Doc::default();
+        doc.video[0].clips = vec![video(1, 0.0, 4.0), video(2, 4.0, 4.0)];
+        let mut piece = video(7, 0.0, 2.0);
+        piece.source_start = s(30.0);
+        doc.next_id = 10;
+        doc.place_video(0, piece.clone(), s(1.0), true);
+        let main = |doc: &Doc| doc.video[0].clips.iter().map(|c| (c.id, c.timeline_start, c.source_start, c.duration)).collect::<Vec<_>>();
+        assert_eq!(main(&doc), [(1, 0, 0, s(1.0)), (7, s(1.0), s(30.0), s(2.0)), (10, s(3.0), s(1.0), s(3.0)), (2, s(6.0), 0, s(4.0))]);
+
+        let mut doc = Doc::default();
+        doc.video[0].clips = vec![video(1, 0.0, 4.0), video(2, 4.0, 4.0)];
+        doc.next_id = 10;
+        doc.place_video(0, piece, s(3.0), false);
+        assert_eq!(main(&doc), [(1, 0, 0, s(3.0)), (7, s(3.0), s(30.0), s(2.0)), (2, s(5.0), s(1.0), s(3.0))], "it covers the end of one clip and the start of the next");
     }
 
     #[test]

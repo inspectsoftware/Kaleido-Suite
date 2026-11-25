@@ -5,7 +5,7 @@ use crate::{
     doc::{Aspect, Clip, Doc, Edge, MediaKind, Pace, SECOND, Transition, paced_drag, timecode, Selection, Span, Ticks, TrackKind, TrackRef, secs, snap_near, ticks},
     kit::*,
     state::{Action, State},
-    suite_state::{BitratePreset, Drag, Tool, FORMATS, FRAME_RATES, InspectorTab, JobState, PRESETS, RESOLUTIONS, SuiteState, free_path, saved_projects},
+    suite_state::{BitratePreset, Drag, SourceView, Tool, FORMATS, FRAME_RATES, InspectorTab, JobState, PRESETS, RESOLUTIONS, SuiteState, free_path, saved_projects},
     win,
 };
 use eframe::egui::*;
@@ -457,12 +457,14 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
 
     if s.suite.preview_dirty {
         s.suite.preview_dirty = false;
-        let (w, h) = s.suite.canvas_size();
+        let source = s.suite.source.and_then(|view| s.suite.project().doc.media.iter().find(|m| m.id == view.asset)).map(|m| m.size).filter(|size| size.0 > 1 && size.1 > 1);
+        let (w, h) = source.unwrap_or_else(|| s.suite.canvas_size());
         let fit = 800.0 / w.max(h) as f32;
+        let (timeline, t) = s.suite.source_spec().unwrap_or_else(|| (s.suite.to_timeline_spec(), secs(s.suite.project().playhead)));
         let _ = worker.tx.send(SuiteAsk::RenderPreview {
-            t: secs(s.suite.project().playhead),
+            t,
             exact: s.suite.preview_exact,
-            timeline: s.suite.to_timeline_spec(),
+            timeline,
             size: (((w as f32 * fit) as usize).max(2), ((h as f32 * fit) as usize).max(2)),
             scopes: s.suite.scopes_open,
         });
@@ -490,7 +492,32 @@ pub fn show(ui: &mut Ui, area: Rect, s: &mut State) {
         if command(Key::A, false) {
             s.suite.project_mut().select_all();
         }
-        if plain(Key::ArrowLeft) {
+        if let Some(view) = s.suite.source {
+            let frame = s.suite.project().doc.rate.frame();
+            let length = s.suite.project().doc.media.iter().find(|m| m.id == view.asset).map_or(0, |m| m.duration);
+            let moved = |by: Ticks| (view.at + by).clamp(0, (length - frame).max(0));
+            let next = match () {
+                _ if plain(Key::I) => SourceView { mark_in: Some(view.at), ..view },
+                _ if plain(Key::O) => SourceView { mark_out: Some(view.at), ..view },
+                _ if plain(Key::ArrowLeft) => SourceView { at: moved(-frame), ..view },
+                _ if plain(Key::ArrowRight) => SourceView { at: moved(frame), ..view },
+                _ => view,
+            };
+            if next != view {
+                s.suite.source = Some(next);
+                s.suite.mark_dirty();
+            }
+            if plain(Key::Comma) && s.suite.edit_from_source(true, false) {
+                s.say("Inserted at the playhead", false);
+            }
+            if plain(Key::Period) && s.suite.edit_from_source(false, false) {
+                s.say("Put over what was at the playhead", false);
+            }
+            if plain(Key::Escape) {
+                s.suite.source = None;
+                s.suite.mark_dirty();
+            }
+        } else if plain(Key::ArrowLeft) {
             s.suite.step(-1);
         }
         if plain(Key::ArrowUp) {
@@ -512,7 +539,7 @@ pub fn show(ui: &mut Ui, area: Rect, s: &mut State) {
         if plain(Key::L) {
             shuttle(s, 1);
         }
-        if plain(Key::ArrowRight) {
+        if plain(Key::ArrowRight) && s.suite.source.is_none() {
             s.suite.step(1);
         }
         if unchorded(Key::Plus) || unchorded(Key::Equals) {
@@ -1024,12 +1051,83 @@ fn media_bin(ui: &mut Ui, r: Rect, s: &mut State) {
         s.actions.push(Action::Relink(id));
     }
     if let Some(id) = double_clicked_id {
-        s.suite.add_asset_to_timeline(id, None);
+        s.suite.source = Some(SourceView { asset: id, at: 0, mark_in: None, mark_out: None });
+        s.suite.mark_dirty();
     }
 }
 
 /// Top-center tile: live composited preview canvas + transport bar + Export buttons.
+fn source_panel(ui: &mut Ui, r: Rect, s: &mut State, view: SourceView) {
+    card(ui, r, PANEL);
+    let inner = r.shrink(8.0);
+    let bar = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 34.0), inner.max);
+    let strip = Rect::from_min_max(pos2(inner.left(), bar.top() - 28.0), pos2(inner.right(), bar.top() - 6.0));
+    let picture_r = Rect::from_min_max(inner.min, pos2(inner.right(), strip.top() - 6.0));
+    let p = ui.painter();
+    p.rect_filled(picture_r, R - 2.0, Color32::BLACK);
+    let Some(asset) = s.suite.project().doc.media.iter().find(|m| m.id == view.asset).cloned() else {
+        s.suite.source = None;
+        return;
+    };
+    let rate = s.suite.project().doc.rate;
+    if asset.kind == MediaKind::Audio {
+        p.text(picture_r.center(), Align2::CENTER_CENTER, format!("Sound: {}", asset.name), f(13.5), DIM);
+    } else if let Some(texture) = &s.suite.preview {
+        picture(ui, picture_r.shrink(2.0), texture, 0.0);
+    }
+    p.text(picture_r.left_top() + vec2(12.0, 14.0), Align2::LEFT_CENTER, format!("SOURCE · {}", asset.name), sb(11.5), TEXT);
+
+    let length = asset.duration.max(1);
+    let x_of = |t: Ticks| strip.left() + strip.width() * (t as f32 / length as f32);
+    p.rect_filled(strip, 4.0, SUNK);
+    let (from, to) = (view.mark_in.unwrap_or(0), view.mark_out.unwrap_or(length));
+    if view.mark_in.is_some() || view.mark_out.is_some() {
+        p.rect_filled(Rect::from_min_max(pos2(x_of(from), strip.top()), pos2(x_of(to), strip.bottom())), 4.0, RAISED);
+    }
+    p.vline(x_of(view.at), strip.y_range(), Stroke::new(2.0, LIT));
+    let scrub = ui.interact(strip, ui.scope_id().with("source-scrub"), Sense::click_and_drag());
+    if let Some(pos) = scrub.interact_pointer_pos() {
+        let at = rate.snap(((pos.x - strip.left()) / strip.width() * length as f32) as Ticks).clamp(0, (length - rate.frame()).max(0));
+        if at != view.at {
+            s.suite.source = Some(SourceView { at, ..view });
+            if scrub.dragged() {
+                s.suite.mark_scrub_dirty();
+            } else {
+                s.suite.mark_dirty();
+            }
+        }
+    }
+    if scrub.drag_stopped() {
+        s.suite.mark_dirty();
+    }
+
+    let mut row = Row(bar);
+    digits(ui, row.left(132.0).left_center() + vec2(4.0, 0.0), Align2::LEFT_CENTER, &timecode(view.at, rate), 1.8, TEXT);
+    let marked = format!("{} long", timecode(to - from, rate));
+    ui.painter().text(row.left(130.0).left_center(), Align2::LEFT_CENTER, marked, f(12.0), DIM);
+    if icon_button(ui, row.right(34.0), "source-close", ico::CLOSE).on_hover_text("Back to the timeline (Esc)").clicked() {
+        s.suite.source = None;
+        s.suite.mark_dirty();
+        return;
+    }
+    let act = |ui: &Ui, row: &mut Row, salt: &str, label: &str, hint: &str, kind: Kind| button(ui, row.right(button_w(ui, "", label, false)), salt, "", label, false, kind).on_hover_text(hint).clicked();
+    let append = act(ui, &mut row, "source-append", "Append", "Put it after the last clip of the target track", Kind::Ghost);
+    let over = act(ui, &mut row, "source-over", "Overwrite", "Put it at the playhead over what is there (.)", Kind::Plain);
+    let insert = act(ui, &mut row, "source-insert", "Insert", "Put it at the playhead, moving what follows later (,)", Kind::Plain);
+    let out = act(ui, &mut row, "source-out", "Out", "Mark where the part ends (O)", Kind::Ghost);
+    let inn = act(ui, &mut row, "source-in", "In", "Mark where the part starts (I)", Kind::Ghost);
+    if inn || out {
+        s.suite.source = Some(SourceView { mark_in: if inn { Some(view.at) } else { view.mark_in }, mark_out: if out { Some(view.at) } else { view.mark_out }, ..view });
+    }
+    if (insert || over || append) && !s.suite.edit_from_source(insert, append) {
+        s.say("Mark an In before the Out", true);
+    }
+}
+
 fn preview_panel(ui: &mut Ui, r: Rect, s: &mut State) {
+    if let Some(view) = s.suite.source {
+        return source_panel(ui, r, s, view);
+    }
     card(ui, r, PANEL);
     let inner = r.shrink(8.0);
     let bar = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 34.0), inner.max);

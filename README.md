@@ -39,7 +39,8 @@ Library, which gains an "Open in Kaleido Suite" button in its next release.
 - **Measure and hand over.** Scopes, loudness measured and normalized on export
   (EBU R128), and EDL and OpenTimelineIO files for other editors.
 - **Professional trims.** Roll, slip and slide, timecode with drop frames, J/K/L,
-  and markers.
+  markers, and a Source monitor for three-point edits: mark In and Out, then insert,
+  overwrite or append.
 - **Beats.** A song's beats are found on the PC and marked on its clips, and clips
   snap to them.
 - **Speed.** Clips play faster or slower, backwards, or along a speed curve, and a

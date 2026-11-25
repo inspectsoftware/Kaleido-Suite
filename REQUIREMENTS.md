@@ -57,7 +57,7 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       gaps, a clip dropped or moved on it goes into the gap nearest the pointer, and
       a trim or delete on it closes up the clips after
 - [x] Drag media from the bin onto the track under the pointer, or onto a new track
-      when that time is taken there
+      when that time is taken there; a double-click opens it in the Source monitor
 - [x] Move a clip in time and onto another track of its kind, trim either edge
 - [x] Snapping: dragged edges catch other clips' edges and the playhead, and the Snap
       switch turns it off
@@ -89,7 +89,11 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       forward play is heard, the rest is silent
 - [x] Markers on the timeline (M), snapped to; Up and Down step through the clip
       edges and markers
-- [ ] A source monitor and three-point editing
+- [x] A Source monitor: a double-clicked file in the media bin shows in the preview
+      with its own scrub bar, In (I) and Out (O) marks
+- [x] Three-point editing: the marked part (all of it without marks) inserted at the
+      playhead (,), put over what is there (.), or appended, on the track of the
+      selected clip or on V1 or A1
 - [ ] Nested sequences, several sequences a project
 - [ ] Proxies
 - [ ] Docking panels and shortcuts of one's own
