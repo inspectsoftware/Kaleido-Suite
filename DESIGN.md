@@ -30,7 +30,7 @@ What Suite takes from it, all public API there:
 
 | Item | Used for |
 |---|---|
-| `OfflineVideo`, `Container` | Writing MP4 and MOV: each picture is pushed as RGBA, the premixed sound handed over up front, and the file is written only at `finish`, so dropping it unfinished is a cancel. |
+| `OfflineVideo`, `Container` | Writing MP4 and MOV: each picture is pushed as RGBA, the premixed sound handed over up front. It streams to its file, refuses a path that exists, and deletes its file when dropped unfinished, so dropping it is a cancel. |
 | `Codec`, `RateControl`, `codecs` | The export dialog's codecs: only those the PC has a hardware encoder for. |
 | `Viewer` (`open_within`, `frame_mode`) | One picture of a video at a time, for the preview and the export. |
 | `decode_full` | A file's sound as 48 kHz stereo. |
@@ -132,7 +132,7 @@ The app's files:
 |---|---|
 | `main.rs` | The single-instance check, the eframe app: it drains the host window's messages, carries out the window's actions, repaints at 60 fps while playing and slower otherwise; and the off-screen render tests. |
 | `state.rs` | The window's plain data, the actions it queues, and the settings file (`export.folder=`). |
-| `suite_state.rs` | Projects (one tab each), the media bin and the three tracks, with the edits as plain operations on them: add, move, trim an edge, split at the playhead, detach audio, delete, keep video clips from overlapping. The export dialog's choices and what they come to. Unit tested. |
+| `suite_state.rs` | Projects (one tab each), the media bin and the three tracks, with the edits as plain operations on them: add, move, trim an edge, split at the playhead, detach audio, delete, keep video clips from overlapping. Time is whole ticks, 705,600,000 a second (flicks), which every common frame rate and sound rate divides exactly; each timeline has a frame rate, set by its first video, and every edit lands on its frames. Undo and redo, the project files, the export dialog's choices and what they come to. Unit tested. |
 | `suite.rs` | Drawing it: the project tabs, the media bin, the preview, the timeline, the inspector (colour, effects, text, sound) and the export dialog. A worker thread (`suite-media`) probes files, makes thumbnails and renders the preview, and starts each export on a thread of its own, so the window never waits on a file. At its start it asks the engine which codecs have a hardware encoder. |
 | `kit.rs` | The look: colours, fonts and the painted widgets, copied from Kaleido and trimmed to what Suite draws. |
 | `host.rs` | The hidden host window and its messages, above. |
@@ -142,13 +142,13 @@ The app's files:
 
 ## Testing
 
-- **Timeline edits, the export dialog's sums, the host window's decoding, the
-  settings file**: unit tests. `cargo test --workspace` runs them.
+- **Timeline edits, undo and redo, project files, the export dialog's sums, the host
+  window's decoding, the settings file**: unit tests. `cargo test --workspace` runs them.
 - **Effects and text** are checked on made-up pixels, and the audio clock with made-up
   playback.
 - **Window**: `cargo test -p kaleido-suite` draws the real window from made-up
   projects, off screen, to `target/shots/suite.png`, the export dialog to
-  `suite-export.png`, the window at its design size to `suite-view.png`, and at that
+  `suite-export.png`, the Projects window to `suite-projects.png`, the window at its design size to `suite-view.png`, and at that
   size with 0.6 pixels per point to `suite-zoom-small.png`. Look at them when the
   window changes.
 - **Export on real hardware**: `export_synthetic_mp4_succeeds`, marked ignored, writes
@@ -177,13 +177,34 @@ every codec.
    picking from the PC.
 4. **One copy, and files go to the open project.** That is what "Add to Suite" did
    inside Kaleido.
-5. **The installer has no `AppMutex`.** The updater runs the setup with
+5. **Projects save themselves, as in CapCut.** There is no Save button and nothing to
+   lose: an open project that changed is written to its file within a second of the
+   change, through a temporary file flushed to the disk and a rename, so a crash or a
+   power cut never leaves half a project. A project gets a file once it has something
+   in it. The playhead is not part of it, so watching a project does not rewrite it. A
+   tab is closed only once its project is saved. The tabs that were open come back at
+   the next start (one that cannot be opened stays listed for the next), and the
+   Projects window opens the others. Files handed to a Suite that starts with projects
+   to restore go into a new project of their own.
+6. **Undo works on snapshots.** What an edit can change (the media bin and the
+   timeline, `Doc`) is compared once a frame while nothing is held: a drag, a slider or
+   a text being typed is one step however many frames it takes, and each press of the
+   mouse ends the step before it, so a text box that keeps the keyboard never merges
+   what follows into its typing. A snapshot is right by
+   construction for every edit, where an inverse per edit would have to be written and
+   kept right for each. Facts learned about a file (its real length, the timeline's
+   frame rate from its only video) change every snapshot alike and are not a step. A
+   file that cannot be read teaches nothing, so a missing file never rewrites a project.
+7. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 
 ## Known limits
 
-- Projects are not saved: closing Suite loses them.
+- A project whose files moved or were deleted shows the clip without a picture; there
+  is no relinking yet.
+- Undo keeps the last 200 steps of each open project, in memory; closing a tab
+  forgets them.
 - Files cannot be dragged in from Explorer; they come from the PC button, the command
   line, a second start or Kaleido.
 - A hand-over carries at most 64 KiB of paths: a second start leaves out the paths
@@ -247,3 +268,4 @@ which is where the updater finds them.
 ## What comes next
 
 `REQUIREMENTS.md` is the project's feature list, with the state of every item.
+`ROADMAP.md` is the order of work, from a CapCut-level editor to a DaVinci Resolve-level one.

@@ -87,7 +87,7 @@ You need:
   `git-fetch-with-cli`). The build also embeds the commit it was built from, or
   `unknown`.
 
-The pinned commit, a2c96a6 (`feat(engine): an offline video writer for editors`), is
+The pinned commit, 0f00546 (`fix(engine): the offline writer streams to its file and never replaces one`), is
 not on Kaleido's `main` yet. Until it is, cargo cannot fetch it, and a build from a
 clone of this repository fails; [CONTRIBUTING.md](CONTRIBUTING.md) says how to build
 against a Kaleido checkout that has it.

@@ -1,5 +1,5 @@
 use std::{
-    os::windows::process::CommandExt,
+    os::windows::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
 };
 use windows::{
@@ -11,11 +11,11 @@ use windows::{
             Threading::GetCurrentThreadId,
         },
         UI::{
-            Shell::{Common::COMDLG_FILTERSPEC, FOLDERID_Downloads, FOS_ALLOWMULTISELECT, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem, IShellItemImageFactory, KF_FLAG_DEFAULT, SHCreateItemFromParsingName, SHGetKnownFolderPath, SIGDN_FILESYSPATH, SIIGBF_THUMBNAILONLY, ShellExecuteW},
+            Shell::{Common::COMDLG_FILTERSPEC, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, FOF_WANTNUKEWARNING, FOLDERID_Downloads, SHFILEOPSTRUCTW, SHFileOperationW, FOS_ALLOWMULTISELECT, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem, IShellItemImageFactory, KF_FLAG_DEFAULT, SHCreateItemFromParsingName, SHGetKnownFolderPath, SIGDN_FILESYSPATH, SIIGBF_THUMBNAILONLY, ShellExecuteW},
             WindowsAndMessaging::{EnumThreadWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_SHOWNORMAL, WS_EX_TOOLWINDOW},
         },
     },
-    core::{BOOL, HSTRING, PWSTR, w},
+    core::{BOOL, HSTRING, PCWSTR, PWSTR, w},
 };
 
 pub fn window_occluded() -> bool {
@@ -82,6 +82,21 @@ pub fn settings_file() -> PathBuf {
         return home.join("settings.txt");
     }
     PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join("Kaleido Suite").join("settings.txt")
+}
+
+/// Where projects are kept: a file each, beside the settings.
+pub fn projects_folder() -> PathBuf {
+    settings_file().parent().map_or_else(|| PathBuf::from("Projects"), |folder| folder.join("Projects"))
+}
+
+/// Moves a file to the Recycle Bin, and says whether it went. Where there is no
+/// bin (a network drive, a file too large for it) Windows asks the user itself
+/// before it deletes for good.
+pub fn recycle(path: &Path) -> bool {
+    let from: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
+    let flags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_WANTNUKEWARNING;
+    let mut job = SHFILEOPSTRUCTW { wFunc: FO_DELETE, pFrom: PCWSTR(from.as_ptr()), fFlags: flags.0 as u16, ..Default::default() };
+    unsafe { SHFileOperationW(&mut job) == 0 && !job.fAnyOperationsAborted.as_bool() && !path.exists() }
 }
 
 pub fn pick_folder(start: &Path) -> Option<PathBuf> {

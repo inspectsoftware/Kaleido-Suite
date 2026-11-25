@@ -66,6 +66,8 @@ pub mod ico {
     pub const TEXT: &str = "\u{E8D2}";
     pub const SAVE: &str = "\u{E74E}";
     pub const HELP: &str = "\u{E897}";
+    pub const UNDO: &str = "\u{E7A7}";
+    pub const REDO: &str = "\u{E7A6}";
     /// Not a glyph: `button` paints a red record dot for this.
     pub const DOT: &str = "dot";
 }

@@ -6,7 +6,7 @@ use kaleido_engine::{Codec, Container, OfflineVideo, RateControl, SAMPLE_RATE as
 use std::{
     collections::HashMap,
     fs::File,
-    io::Write,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -136,10 +136,27 @@ impl TimelineSpec {
     }
 }
 
-/// Mixes all audible clips in `timeline` into a 48 kHz stereo `f32` buffer.
-pub fn mix_timeline_audio(timeline: &TimelineSpec) -> Vec<[f32; 2]> {
+/// Mixes the timeline's sound for an export, failing on a clip whose sound cannot
+/// be decoded instead of leaving it silent.
+pub fn mix_timeline_audio(timeline: &TimelineSpec) -> std::result::Result<Vec<[f32; 2]>, String> {
     let mut cache: HashMap<PathBuf, Vec<[f32; 2]>> = HashMap::new();
-    mix_timeline_audio_cached(timeline, &mut cache)
+    let mixed = mix_timeline_audio_cached(timeline, &mut cache);
+    let audible = timeline
+        .video_clips
+        .iter()
+        .filter(|v| !v.is_photo && v.audio_linked && !v.muted && v.volume > 1e-4)
+        .map(|v| &v.path)
+        .chain(timeline.audio_clips.iter().filter(|a| !a.muted && a.volume > 1e-4).map(|a| &a.path));
+    for path in audible {
+        if cache.get(path).is_some_and(|samples| samples.is_empty()) && kaleido_engine::probe(path).is_none_or(|info| info.audio_tracks > 0) {
+            return Err(format!("Could not decode the sound of {}", file_name(path)));
+        }
+    }
+    Ok(mixed)
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned())
 }
 
 /// Mixes all audible clips in `timeline` into a 48 kHz stereo `f32` buffer,
@@ -216,8 +233,9 @@ pub fn render_frame(
     render_frame_ex(timeline, t, width, height, true, viewers, photos).0
 }
 
-/// Same as `render_frame`, with `exact` scrub mode and a flag reporting whether
-/// the active video clip could not be decoded by Windows (e.g. missing HEVC/AV1 codec).
+/// Same as `render_frame`, with `exact` scrub mode, and the file of the clip under `t`
+/// when it could not be opened (a photo Windows cannot read, or a video without a
+/// decoder for its codec).
 pub fn render_frame_ex(
     timeline: &TimelineSpec,
     t: f32,
@@ -226,12 +244,12 @@ pub fn render_frame_ex(
     exact: bool,
     viewers: &mut HashMap<PathBuf, Option<Viewer>>,
     photos: &mut HashMap<PathBuf, Option<(usize, usize, Vec<u8>)>>,
-) -> (Vec<u8>, bool) {
+) -> (Vec<u8>, Option<PathBuf>) {
     let mut canvas = vec![0u8; width * height * 4];
     for p in canvas.chunks_exact_mut(4) {
         p[3] = 255;
     }
-    let mut undecodable = false;
+    let mut undecodable = None;
 
     if let Some(clip) = timeline
         .video_clips
@@ -241,15 +259,15 @@ pub fn render_frame_ex(
     {
         let local_t = (t - clip.timeline_start).max(0.0);
         let raw = if clip.is_photo {
-            photos
-                .entry(clip.path.clone())
-                .or_insert_with(|| load_photo(&clip.path, Some((width as u32, height as u32))).ok())
-                .as_ref()
-                .map(|(pw, ph, data)| fit_rgba(data, *pw, *ph, width, height))
+            let photo = photos.entry(clip.path.clone()).or_insert_with(|| load_photo(&clip.path, Some((width as u32, height as u32))).ok());
+            if photo.is_none() {
+                undecodable = Some(clip.path.clone());
+            }
+            photo.as_ref().map(|(pw, ph, data)| fit_rgba(data, *pw, *ph, width, height))
         } else {
             let viewer = viewers.entry(clip.path.clone()).or_insert_with(|| Viewer::open_within(&clip.path, (width as u32, height as u32)));
             if viewer.is_none() {
-                undecodable = true;
+                undecodable = Some(clip.path.clone());
             }
             viewer
                 .as_mut()
@@ -270,11 +288,18 @@ pub fn render_frame_ex(
     (canvas, undecodable)
 }
 
-/// Exports a single composited frame at `at_secs` to PNG or JPG.
+/// Exports a single composited frame at `at_secs` to PNG or JPG. It never replaces a
+/// file that is already at `output`.
 pub fn export_still_frame(timeline: &TimelineSpec, at_secs: f32, width: u32, height: u32, output: &Path, jpeg: bool) -> std::result::Result<PathBuf, String> {
+    if output.exists() {
+        return Err(format!("{} already exists", file_name(output)));
+    }
     let mut viewers = HashMap::new();
     let mut photos = HashMap::new();
-    let rgba = render_frame(timeline, at_secs, width as usize, height as usize, &mut viewers, &mut photos);
+    let (rgba, undecodable) = render_frame_ex(timeline, at_secs, width as usize, height as usize, true, &mut viewers, &mut photos);
+    if let Some(path) = undecodable {
+        return Err(format!("Could not decode {}", file_name(&path)));
+    }
     if let Some(parent) = output.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -282,7 +307,8 @@ pub fn export_still_frame(timeline: &TimelineSpec, at_secs: f32, width: u32, hei
     Ok(output.to_path_buf())
 }
 
-/// Exports the full timeline according to `config`.
+/// Exports the full timeline according to `config`. It never replaces a file that is
+/// already at the output path, and a cancelled or failed export leaves no file.
 pub fn export_timeline(
     timeline: &TimelineSpec,
     config: &ExportConfig,
@@ -310,7 +336,7 @@ pub fn export_timeline(
 
     if !config.include_video || config.format == ExportFormat::Wav {
         progress(0.1);
-        let mixed = mix_timeline_audio(timeline);
+        let mixed = mix_timeline_audio(timeline)?;
         write_wav(&config.output_path, &mixed).map_err(|e| format!("Could not write audio file: {e}"))?;
         progress(1.0);
         return Ok(config.output_path.clone());
@@ -319,17 +345,23 @@ pub fn export_timeline(
     let fps = config.fps.clamp(1, 240);
     let total_frames = ((duration as f64) * fps as f64).ceil().max(1.0) as u64;
     let container = if config.format == ExportFormat::Mov { Container::Mov } else { Container::Mp4 };
-    let mut video = OfflineVideo::create(&config.output_path, container, config.codec, (width, height), fps, config.bitrate_kbps, config.rate_control, &mix_timeline_audio(timeline))?;
+    if config.output_path.exists() {
+        return Err(format!("{} already exists", file_name(&config.output_path)));
+    }
+    let mut video = OfflineVideo::create(&config.output_path, container, config.codec, (width, height), fps, config.bitrate_kbps, config.rate_control, &mix_timeline_audio(timeline)?)?;
 
     let mut viewers = HashMap::new();
     let mut photos = HashMap::new();
     for frame_idx in 0..total_frames {
         if cancel.load(Relaxed) {
-            let _ = std::fs::remove_file(&config.output_path);
             return Err("Export cancelled.".to_owned());
         }
         let t = frame_idx as f32 / fps as f32;
-        video.push(&render_frame(timeline, t, width as usize, height as usize, &mut viewers, &mut photos))?;
+        let (rgba, undecodable) = render_frame_ex(timeline, t, width as usize, height as usize, true, &mut viewers, &mut photos);
+        if let Some(path) = undecodable {
+            return Err(format!("Could not decode {}", file_name(&path)));
+        }
+        video.push(&rgba)?;
         progress(((frame_idx + 1) as f32 / total_frames as f32) * 0.92);
     }
     video.finish()?;
@@ -338,7 +370,14 @@ pub fn export_timeline(
 }
 
 fn write_wav(path: &Path, samples: &[[f32; 2]]) -> std::io::Result<()> {
-    let mut f = File::create(path)?;
+    let written = write_wav_data(BufWriter::new(File::create_new(path)?), samples);
+    if written.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    written
+}
+
+fn write_wav_data(mut f: BufWriter<File>, samples: &[[f32; 2]]) -> std::io::Result<()> {
     let data_bytes = (samples.len() * 4) as u32;
     f.write_all(b"RIFF")?;
     f.write_all(&(36 + data_bytes).to_le_bytes())?;
@@ -358,7 +397,7 @@ fn write_wav(path: &Path, samples: &[[f32; 2]]) -> std::io::Result<()> {
         f.write_all(&l.to_le_bytes())?;
         f.write_all(&r.to_le_bytes())?;
     }
-    Ok(())
+    f.flush()
 }
 
 #[cfg(test)]
@@ -372,6 +411,7 @@ mod tests {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/hardware-test");
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("suite-export.mp4");
+        let _ = std::fs::remove_file(&out);
         let timeline = TimelineSpec {
             video_clips: Vec::new(),
             audio_clips: Vec::new(),

@@ -21,7 +21,8 @@ use windows::{
 };
 
 /// Non-destructive per-clip color correction parameters.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ColorGrade {
     /// -1.0 to 1.0 (0.0 = neutral).
     pub brightness: f32,
@@ -52,7 +53,8 @@ impl ColorGrade {
 }
 
 /// Non-destructive per-clip visual effects.
-#[derive(Clone, Copy, PartialEq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Effects {
     pub grayscale: bool,
     pub sepia: bool,
@@ -80,7 +82,7 @@ impl Effects {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub enum TextAlign {
     Left,
     #[default]
@@ -89,7 +91,8 @@ pub enum TextAlign {
 }
 
 /// A text overlay positioned in normalized canvas coordinates (0..1).
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct TextOverlay {
     pub text: String,
     /// Font size in pixels at 1080p height (scaled proportionally for other resolutions).

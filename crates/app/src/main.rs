@@ -50,18 +50,27 @@ struct App {
     hide_again: u8,
     occluded: bool,
     occluded_checked: f64,
+    saved_at: f64,
+    last_open: Vec<Option<PathBuf>>,
 }
 
 impl App {
     fn new(ctx: &Context, hidden: bool, paths: Vec<PathBuf>) -> Self {
         kit::install(ctx);
         let settings_file = win::settings_file();
-        let state = State::load(&settings_file, win::downloads());
+        let state = State::load(&settings_file, win::downloads(), win::projects_folder());
         let (wake_suite, wake_updater) = (ctx.clone(), ctx.clone());
         let worker = suite::worker(move || wake_suite.request_repaint());
         let updater = updater::start(move || wake_updater.request_repaint());
         let host = host::start(ctx.clone());
-        let mut app = Self { state, worker, updater, host, settings_file, started_hidden: hidden, hide_again: if hidden { 2 } else { 0 }, occluded: false, occluded_checked: -1.0 };
+        let mut app = Self { state, worker, updater, host, settings_file, started_hidden: hidden, hide_again: if hidden { 2 } else { 0 }, occluded: false, occluded_checked: -1.0, saved_at: 0.0, last_open: Vec::new() };
+        for path in app.state.suite.projects.iter().flat_map(|p| p.doc.media.iter().map(|m| m.path.clone())).collect::<Vec<_>>() {
+            let _ = app.worker.tx.send(suite::SuiteAsk::LoadAsset(path));
+        }
+        if !paths.is_empty() && app.state.suite.project().file.is_some() {
+            let taken: Vec<String> = suite_state::saved_projects(&app.state.projects_folder).into_iter().map(|p| p.name).collect();
+            app.state.suite.new_project(&taken);
+        }
         app.add_media(paths);
         app
     }
@@ -125,11 +134,23 @@ impl App {
             ctx.set_zoom_factor(wanted);
         }
 
+        if ui.input(|i| i.pointer.any_pressed()) {
+            state.suite.settle(false);
+        }
         draw(ui, state);
+        let held = ui.input(|i| i.pointer.any_down());
+        state.suite.settle(held || ui.ctx().egui_wants_keyboard_input());
+        if !held && state.t - self.saved_at > 1.0 {
+            self.saved_at = state.t;
+            self.save();
+        }
 
-        for action in std::mem::take(&mut state.actions) {
+        for action in std::mem::take(&mut self.state.actions) {
             match action {
                 Action::ImportMedia => self.add_media(win::pick_media_files()),
+                Action::LoadMedia(path) => {
+                    let _ = self.worker.tx.send(suite::SuiteAsk::LoadAsset(path));
+                }
                 Action::PickExportFolder => {
                     let state = &mut self.state;
                     if let Some(folder) = win::pick_folder(&state.suite.project().export.folder) {
@@ -146,7 +167,7 @@ impl App {
                     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
                     self.worker.export_cancel = Some(cancel.clone());
                     state.suite.export_progress = Some(0.0);
-                    let _ = self.worker.tx.send(suite::SuiteAsk::Export { timeline, config, at_secs: state.suite.project().playhead, cancel });
+                    let _ = self.worker.tx.send(suite::SuiteAsk::Export { timeline, config, at_secs: suite_state::secs(state.suite.project().playhead), cancel });
                 }
                 Action::CancelExport => {
                     if let Some(flag) = &self.worker.export_cancel {
@@ -158,13 +179,13 @@ impl App {
                     let (width, height) = suite.project().export.resolved_size(suite.source_size());
                     let stem = suite.project().export.name.trim();
                     let stem = if stem.is_empty() { "Frame" } else { stem };
-                    let output = suite.project().export.folder.join(format!("{stem}_frame.png"));
-                    let _ = self.worker.tx.send(suite::SuiteAsk::ExportFrame { timeline: suite.to_timeline_spec(), at_secs: suite.project().playhead, width, height, output, jpeg: false });
+                    let output = suite_state::free_path(&suite.project().export.folder.join(format!("{stem}_frame.png")));
+                    let _ = self.worker.tx.send(suite::SuiteAsk::ExportFrame { timeline: suite.to_timeline_spec(), at_secs: suite_state::secs(suite.project().playhead), width, height, output, jpeg: false });
                 }
                 Action::PlayAudio => {
                     let suite = &mut self.state.suite;
                     suite.playing_audio_fp = Some(suite.project().audio_fingerprint());
-                    let _ = self.worker.audio_tx.send(suite::AudioAsk::Play { token: suite.play_gen, timeline: suite.to_timeline_spec(), start_secs: suite.project().playhead });
+                    let _ = self.worker.audio_tx.send(suite::AudioAsk::Play { token: suite.play_gen, timeline: suite.to_timeline_spec(), start_secs: suite_state::secs(suite.project().playhead) });
                 }
                 Action::StopAudio => {
                     self.state.suite.playing_audio_fp = None;
@@ -190,9 +211,28 @@ impl App {
     }
 }
 
+impl App {
+    fn save(&mut self) {
+        if self.state.save_projects() {
+            self.state.save(&self.settings_file);
+        }
+        let open: Vec<_> = self.state.suite.projects.iter().map(|p| p.file.clone()).collect();
+        if open != self.last_open {
+            self.state.save(&self.settings_file);
+            self.last_open = open;
+        }
+    }
+}
+
 impl eframe::App for App {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.hear_host(ctx);
+    }
+
+    fn on_exit(&mut self) {
+        self.state.suite.settle(false);
+        self.save();
+        self.state.save(&self.settings_file);
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -233,15 +273,15 @@ mod shots {
     }
 
     fn made_up_state() -> State {
-        let mut state = State::new(PathBuf::from("D:\\Downloads"));
+        let mut state = State::new(PathBuf::from("D:\\Downloads"), PathBuf::from("D:\\Kaleido Suite\\Projects"));
         state.codecs = vec![kaleido_engine::Codec::H264, kaleido_engine::Codec::Hevc];
         let clip = state.suite.add_media(PathBuf::from("D:\\Videos\\Kaleido\\Starfall Clip.mp4"), Some(12.0), (1920, 1080), 60.0, true);
         let cover = state.suite.add_media(PathBuf::from("D:\\Videos\\Kaleido\\Cover.png"), Some(5.0), (1920, 1080), 0.0, false);
-        state.suite.add_asset_to_timeline(clip, Some(0.0));
-        state.suite.add_asset_to_timeline(cover, Some(12.0));
-        state.suite.project_mut().playhead = 4.0;
+        state.suite.add_asset_to_timeline(clip, Some(0));
+        state.suite.add_asset_to_timeline(cover, Some(suite_state::ticks(12.0)));
+        state.suite.project_mut().set_playhead(suite_state::ticks(4.0));
         state.suite.add_text_clip();
-        let first = state.suite.project().video_clips[0].id;
+        let first = state.suite.project().doc.video_clips[0].id;
         state.suite.project_mut().selected = Some(suite_state::Selection::Video(first));
         state.suite.detach_audio();
         state.suite.project_mut().selected = Some(suite_state::Selection::Video(first));
@@ -278,5 +318,12 @@ mod shots {
         shot_at(DESIGN, 0.6, "suite-zoom-small.png");
         state.borrow_mut().suite.export_open = true;
         shot_at(vec2(1280.0, 800.0), 1.5, "suite-export.png");
+        state.borrow_mut().suite.export_open = false;
+        let hours_ago = |h: u64| std::time::SystemTime::now() - Duration::from_secs(h * 3600);
+        state.borrow_mut().suite.projects_list = Some(vec![
+            suite_state::SavedProject { file: PathBuf::from("D:\\Projects\\1.kproj"), name: "Summer Trip".to_owned(), clips: 14, modified: hours_ago(2) },
+            suite_state::SavedProject { file: PathBuf::from("D:\\Projects\\2.kproj"), name: "Ranked Highlights".to_owned(), clips: 1, modified: hours_ago(50) },
+        ]);
+        shot_at(vec2(1280.0, 800.0), 1.5, "suite-projects.png");
     }
 }

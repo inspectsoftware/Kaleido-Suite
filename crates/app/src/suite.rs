@@ -5,7 +5,7 @@ use crate::{
     kit::*,
     state::{Action, State},
     suite_state::{
-        BitratePreset, FORMATS, FRAME_RATES, InspectorTab, MediaKind, RESOLUTIONS, Selection, SuiteState,
+        BitratePreset, Edge, FORMATS, FRAME_RATES, InspectorTab, MediaKind, RESOLUTIONS, Selection, Span, SuiteState, Ticks, dragged, free_path, saved_projects, secs, ticks,
     },
     win,
 };
@@ -44,7 +44,7 @@ pub enum AudioAsk {
 }
 
 pub enum SuiteFound {
-    AssetLoaded { path: PathBuf, duration: Option<f32>, size: (u32, u32), fps: f32, has_audio: bool, thumb: Option<Picture> },
+    AssetLoaded { path: PathBuf, found: bool, duration: Option<f32>, size: (u32, u32), fps: f32, has_audio: bool, thumb: Option<Picture> },
     Preview { picture: Picture, undecodable: bool },
     ExportProgress(f32),
     ExportDone(Result<PathBuf, String>),
@@ -190,11 +190,11 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                 match ask {
                     SuiteAsk::LoadAsset(path) => {
                         let kind = MediaKind::from_path(&path);
-                        let (duration, size, fps, has_audio, thumb) = match kind {
+                        let (found, duration, size, fps, has_audio, thumb) = match kind {
                             MediaKind::Photo => {
                                 let loaded = load_photo(&path, Some((320, 180))).ok();
-                                let full_size = load_photo(&path, None).map(|(w, h, _)| (w as u32, h as u32)).unwrap_or((1920, 1080));
-                                (Some(5.0), full_size, 0.0, false, loaded)
+                                let full_size = load_photo(&path, None).map(|(w, h, _)| (w as u32, h as u32)).ok();
+                                (full_size.is_some(), Some(5.0), full_size.unwrap_or((0, 0)), 0.0, false, loaded)
                             }
                             MediaKind::Audio => {
                                 let samples = kaleido_engine::decode_full(&path, 0).unwrap_or_default();
@@ -204,7 +204,7 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                                     Some((samples.len() as f32 / 48_000.0).max(0.25))
                                 };
                                 let _ = audio_tx_bg.send(AudioAsk::Predecode(path.clone()));
-                                (dur, (0, 0), 0.0, true, None)
+                                (dur.is_some(), dur, (0, 0), 0.0, true, None)
                             }
                             MediaKind::Video => {
                                 let info = kaleido_engine::probe(&path);
@@ -215,6 +215,7 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                                 }
                                 if let Some(info) = info {
                                     (
+                                        true,
                                         Some(info.length.as_secs_f32().max(0.5)),
                                         info.size,
                                         info.fps as f32,
@@ -222,17 +223,17 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                                         thumb,
                                     )
                                 } else {
-                                    (Some(10.0), (1920, 1080), 30.0, true, thumb)
+                                    (false, None, (0, 0), 0.0, true, thumb)
                                 }
                             }
                         };
-                        let _ = tx_out.send(SuiteFound::AssetLoaded { path, duration, size, fps, has_audio, thumb });
+                        let _ = tx_out.send(SuiteFound::AssetLoaded { path, found, duration, size, fps, has_audio, thumb });
                         wake();
                     }
                     SuiteAsk::RenderPreview { t, exact, timeline } => {
                         let (pw, ph) = (800, 450);
                         let (rgba, undecodable) = render_frame_ex(&timeline, t, pw, ph, exact, &mut viewers, &mut photos);
-                        let _ = tx_out.send(SuiteFound::Preview { picture: (pw, ph, rgba), undecodable });
+                        let _ = tx_out.send(SuiteFound::Preview { picture: (pw, ph, rgba), undecodable: undecodable.is_some() });
                         wake();
                     }
                     SuiteAsk::Export { timeline, config, at_secs, cancel } => {
@@ -276,30 +277,16 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
     };
     for found in worker.rx.try_iter() {
         match found {
-            SuiteFound::AssetLoaded { path, duration, size, fps, has_audio, thumb } => {
-                let tex = thumb.map(|pic| make_tex("suite-thumb", pic));
+            SuiteFound::AssetLoaded { path, found, duration, size, fps, has_audio, thumb } => {
+                if let Some(pic) = thumb {
+                    s.suite.thumbs.insert(path.clone(), make_tex("suite-thumb", pic));
+                }
+                if !found {
+                    continue;
+                }
+                let length = duration.map(|d| ticks(d as f64));
                 for proj in &mut s.suite.projects {
-                    if let Some(asset) = proj.media.iter_mut().find(|m| m.path == path) {
-                        if let Some(d) = duration {
-                            asset.duration = d;
-                        }
-                        if size.0 > 0 && size.1 > 0 {
-                            asset.size = size;
-                        }
-                        asset.fps = fps;
-                        asset.has_audio = has_audio;
-                        if let Some(t) = &tex {
-                            asset.thumb = Some(t.clone());
-                        }
-                    }
-                    if let Some(d) = duration {
-                        for ac in &mut proj.audio_clips {
-                            if ac.path == path && (ac.max_source_duration - d).abs() > 0.1 && ac.source_start == 0.0 {
-                                ac.max_source_duration = d;
-                                ac.duration = d;
-                            }
-                        }
-                    }
+                    proj.learn_file(&path, length, size, fps, has_audio);
                 }
             }
             SuiteFound::Preview { picture, undecodable } => {
@@ -335,10 +322,10 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
     }
 
     if s.suite.playing {
-        let dt = if s.suite.last_tick > 0.0 { (s.t - s.suite.last_tick).clamp(0.0, 0.1) as f32 } else { 0.0 };
+        let dt = if s.suite.last_tick > 0.0 { ticks((s.t - s.suite.last_tick).clamp(0.0, 0.1)) } else { 0 };
         s.suite.last_tick = s.t;
         let total = s.suite.duration();
-        if total <= 0.0 {
+        if total <= 0 {
             s.suite.playing = false;
             s.suite.playing_audio_fp = None;
             let _ = worker.audio_tx.send(AudioAsk::Pause);
@@ -350,7 +337,7 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
                 let _ = worker.audio_tx.send(AudioAsk::Play {
                     token: s.suite.play_gen,
                     timeline: s.suite.to_timeline_spec(),
-                    start_secs: s.suite.project().playhead,
+                    start_secs: secs(s.suite.project().playhead),
                 });
             }
 
@@ -359,10 +346,10 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
             match worker.audio_clock.state(s.suite.play_gen) {
                 AudioClockState::Pending => {
                 }
-                AudioClockState::Playing(secs) => {
+                AudioClockState::Playing(heard) => {
                     let proj = s.suite.project_mut();
-                    let next = secs.clamp(0.0, total);
-                    if (next - proj.playhead).abs() > 1e-4 {
+                    let next = ticks(heard as f64).clamp(0, total);
+                    if next != proj.playhead {
                         proj.playhead = next;
                         moved = true;
                     }
@@ -372,7 +359,7 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
                 }
                 AudioClockState::Finished => {
                     let proj = s.suite.project_mut();
-                    if proj.playhead < total - 0.05 {
+                    if proj.playhead < total - ticks(0.05) {
                         proj.playhead += dt;
                         moved = true;
                         if proj.playhead >= total {
@@ -392,7 +379,7 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
                 }
             }
             if stop_at_end {
-                s.suite.project_mut().playhead = 0.0;
+                s.suite.project_mut().playhead = 0;
                 s.suite.playing = false;
                 s.suite.playing_audio_fp = None;
                 let _ = worker.audio_tx.send(AudioAsk::Pause);
@@ -409,7 +396,7 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
     if s.suite.preview_dirty {
         s.suite.preview_dirty = false;
         let _ = worker.tx.send(SuiteAsk::RenderPreview {
-            t: s.suite.project().playhead,
+            t: secs(s.suite.project().playhead),
             exact: s.suite.preview_exact,
             timeline: s.suite.to_timeline_spec(),
         });
@@ -418,34 +405,38 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
 
 /// Main Suite workspace layout.
 pub fn show(ui: &mut Ui, area: Rect, s: &mut State) {
-    if !s.suite.export_open && !ui.ctx().egui_wants_keyboard_input() {
-        if ui.input(|i| i.key_pressed(Key::Space)) {
+    if !s.suite.export_open && s.suite.projects_list.is_none() && !ui.ctx().egui_wants_keyboard_input() {
+        let plain = |key: Key| ui.input(|i| i.modifiers.is_none() && i.key_pressed(key));
+        let unchorded = |key: Key| ui.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command && i.key_pressed(key));
+        let command = |key: Key, shift: bool| ui.input(|i| i.modifiers.command && i.modifiers.shift == shift && i.key_pressed(key));
+        if plain(Key::Space) {
             toggle_playback(s);
         }
-        if ui.input(|i| i.key_pressed(Key::S)) {
-            if s.suite.split_at_playhead() {
-                s.say("Clip split at playhead", false);
-            }
+        if plain(Key::S) && s.suite.split_at_playhead() {
+            s.say("Clip split at playhead", false);
         }
-        if ui.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)) {
+        if plain(Key::Delete) || plain(Key::Backspace) {
             s.suite.delete_selected();
         }
-        if ui.input(|i| i.key_pressed(Key::ArrowLeft)) {
-            s.suite.project_mut().playhead = (s.suite.project().playhead - 1.0 / 30.0).max(0.0);
-            s.suite.mark_dirty();
+        if plain(Key::ArrowLeft) {
+            s.suite.step(-1);
         }
-        if ui.input(|i| i.key_pressed(Key::ArrowRight)) {
-            let dur = s.suite.duration().max(0.0);
-            s.suite.project_mut().playhead = (s.suite.project().playhead + 1.0 / 30.0).min(dur);
-            s.suite.mark_dirty();
+        if plain(Key::ArrowRight) {
+            s.suite.step(1);
         }
-        if ui.input(|i| i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)) {
+        if unchorded(Key::Plus) || unchorded(Key::Equals) {
             let z = (s.suite.project().zoom * 1.2).clamp(20.0, 240.0);
             s.suite.project_mut().zoom = z;
         }
-        if ui.input(|i| i.key_pressed(Key::Minus)) {
+        if unchorded(Key::Minus) {
             let z = (s.suite.project().zoom / 1.2).clamp(20.0, 240.0);
             s.suite.project_mut().zoom = z;
+        }
+        if command(Key::Z, false) {
+            undo(s);
+        }
+        if command(Key::Z, true) || command(Key::Y, false) {
+            redo(s);
         }
     }
 
@@ -471,7 +462,7 @@ pub fn show(ui: &mut Ui, area: Rect, s: &mut State) {
 
     if let Some(asset_id) = s.suite.dragging_asset {
         if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
-            let label = s.suite.project().media.iter().find(|m| m.id == asset_id).map(|m| m.name.as_str()).unwrap_or("Media");
+            let label = s.suite.project().doc.media.iter().find(|m| m.id == asset_id).map(|m| m.name.as_str()).unwrap_or("Media");
             let w = (text_w(ui, label, sb(12.0)) + 24.0).min(220.0);
             let ghost = Rect::from_min_size(pos + vec2(12.0, 12.0), vec2(w, 28.0));
             let layer = ui.ctx().layer_painter(LayerId::new(Order::Tooltip, ui.scope_id().with("suite-drag-ghost")));
@@ -486,9 +477,121 @@ pub fn show(ui: &mut Ui, area: Rect, s: &mut State) {
     if s.suite.export_open {
         export_modal(ui, area, s);
     }
+    if s.suite.projects_list.is_some() {
+        projects_modal(ui, area, s);
+    }
 }
 
-/// Top strip of Suite: switch between open clip projects, close tabs, or create a new project.
+fn stop_playing(s: &mut State) {
+    if s.suite.playing {
+        s.suite.playing = false;
+        s.actions.push(Action::StopAudio);
+        let proj = s.suite.project_mut();
+        proj.set_playhead(proj.playhead);
+    }
+}
+
+fn undo(s: &mut State) {
+    stop_playing(s);
+    if !s.suite.undo() {
+        s.say("Nothing to undo", false);
+    }
+}
+
+fn redo(s: &mut State) {
+    stop_playing(s);
+    if !s.suite.redo() {
+        s.say("Nothing to redo", false);
+    }
+}
+
+fn ago(modified: std::time::SystemTime) -> String {
+    let minutes = modified.elapsed().map_or(0, |d| d.as_secs() / 60);
+    match minutes {
+        0 => "just now".to_owned(),
+        1..60 => format!("{minutes} min ago"),
+        60..1440 => format!("{} h ago", minutes / 60),
+        _ => format!("{} days ago", minutes / 1440),
+    }
+}
+
+fn projects_modal(ui: &mut Ui, full: Rect, s: &mut State) {
+    let mut open = None;
+    let mut recycle = None;
+    let mut close = false;
+    Area::new(ui.scope_id().with("suite-projects-modal")).order(Order::Foreground).fixed_pos(full.min).show(ui.ctx(), |ui| {
+        ui.painter().rect_filled(full, 0.0, Color32::from_black_alpha(170));
+        let modal = Rect::from_center_size(full.center(), vec2(520.0, 560.0f32.min(full.height() - 24.0)));
+        card(ui, modal, MODAL);
+        outline(ui.painter(), modal, R, 1.0, BORDER_HI);
+        let inner = modal.shrink(18.0);
+        let head = Rect::from_min_size(inner.min, vec2(inner.width(), 28.0));
+        ui.painter().text(head.left_center(), Align2::LEFT_CENTER, "Projects", sb(16.0), TEXT);
+        if icon_button(ui, Rect::from_min_size(pos2(head.right() - 28.0, head.top()), vec2(28.0, 28.0)), "projects-close", ico::CLOSE).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+            close = true;
+        }
+        let body = Rect::from_min_max(pos2(inner.left(), head.bottom() + 12.0), inner.max);
+        let list = s.suite.projects_list.as_deref().unwrap_or_default();
+        if list.is_empty() {
+            ui.painter().text(body.center(), Align2::CENTER_CENTER, "No saved projects yet. Projects save themselves as you edit.", f(12.5), FAINT);
+            return;
+        }
+        let mut child = ui.new_child(UiBuilder::new().max_rect(body));
+        child.spacing_mut().item_spacing.y = 4.0;
+        let faded = ScrollArea::vertical().id_salt("suite-projects-scroll").auto_shrink(false).show(&mut child, |ui| {
+            for project in list {
+                let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
+                let is_open = s.suite.projects.iter().any(|p| p.file.as_deref() == Some(project.file.as_path()));
+                card(ui, row, if ui.rect_contains_pointer(row) { RAISED } else { INSET });
+                let p = ui.painter();
+                p.text(pos2(row.left() + 12.0, row.top() + 17.0), Align2::LEFT_CENTER, elide(ui, &project.name, sb(13.0), row.width() - 80.0), sb(13.0), TEXT);
+                let clips = if project.clips == 1 { "1 clip".to_owned() } else { format!("{} clips", project.clips) };
+                let note = format!("{clips} · changed {}{}", ago(project.modified), if is_open { " · open" } else { "" });
+                p.text(pos2(row.left() + 12.0, row.top() + 35.0), Align2::LEFT_CENTER, note, f(11.5), DIM);
+                let bin = Rect::from_min_size(pos2(row.right() - 36.0, row.center().y - 14.0), vec2(28.0, 28.0));
+                if icon_button(ui, bin, ("project-recycle", project.file.as_path()), ico::DELETE).on_hover_text("Move to the Recycle Bin").clicked() {
+                    recycle = Some(project.file.clone());
+                } else if resp.clicked() {
+                    open = Some(project.file.clone());
+                }
+            }
+        });
+        fade_scroll(child.painter(), &faded, MODAL);
+    });
+    if let Some(file) = open {
+        stop_playing(s);
+        match s.suite.open_project(&file) {
+            Ok(_) => {
+                let paths: Vec<PathBuf> = s.suite.project().doc.media.iter().map(|m| m.path.clone()).collect();
+                s.actions.extend(paths.into_iter().map(Action::LoadMedia));
+                close = true;
+            }
+            Err(why) => s.say(why, true),
+        }
+    }
+    if let Some(file) = recycle {
+        if let Some(idx) = s.suite.projects.iter().position(|p| p.file.as_deref() == Some(file.as_path())) {
+            stop_playing(s);
+            if s.suite.projects.len() == 1 {
+                let taken: Vec<String> = saved_projects(&s.projects_folder).into_iter().map(|p| p.name).collect();
+                s.suite.new_project(&taken);
+            }
+            s.suite.close_project(idx);
+        }
+        if win::recycle(&file) {
+            s.say("Project moved to the Recycle Bin", false);
+        } else {
+            s.say("Could not move the project to the Recycle Bin", true);
+        }
+        s.suite.projects_list = Some(saved_projects(&s.projects_folder));
+    }
+    if close {
+        s.suite.projects_list = None;
+    }
+}
+
+/// Top strip of Suite: switch between open projects, rename one (double-click), close
+/// tabs, start a new project, or open a saved one.
 fn project_tabs_bar(ui: &mut Ui, r: Rect, s: &mut State) {
     card(ui, r, PANEL);
     let inner = r.shrink2(vec2(6.0, 3.0));
@@ -498,9 +601,12 @@ fn project_tabs_bar(ui: &mut Ui, r: Rect, s: &mut State) {
     let mut switch_to = None;
     let mut close_idx = None;
     let mut want_new = false;
+    let mut rename_done = false;
 
     let new_w = button_w(ui, ico::PLUS, "New project", false);
-    let max_tabs_right = inner.right() - new_w - 8.0;
+    let list_w = button_w(ui, ico::FOLDER, "Projects", false);
+    let undo_w = 2.0 * 30.0 + 4.0;
+    let max_tabs_right = inner.right() - new_w - list_w - undo_w - 20.0;
 
     for i in 0..count {
         let proj = &s.suite.projects[i];
@@ -520,86 +626,129 @@ fn project_tabs_bar(ui: &mut Ui, r: Rect, s: &mut State) {
         } else {
             INSET
         };
-        let p = ui.painter();
-        p.rect_filled(tab_r, R - 3.0, bg);
+        ui.painter().rect_filled(tab_r, R - 3.0, bg);
         if is_active {
-            p.hline((tab_r.left() + 4.0)..=(tab_r.right() - 4.0), tab_r.bottom() - 1.0, Stroke::new(2.0, LIT));
+            ui.painter().hline((tab_r.left() + 4.0)..=(tab_r.right() - 4.0), tab_r.bottom() - 1.0, Stroke::new(2.0, LIT));
         }
         let text_max = tab_w - 14.0 - close_w;
-        p.text(
-            pos2(tab_r.left() + 8.0, tab_r.center().y),
-            Align2::LEFT_CENTER,
-            elide(ui, &proj.name, sb(12.0), text_max),
-            sb(12.0),
-            if is_active { TEXT } else { DIM },
-        );
+        if s.suite.renaming == Some(i) {
+            let field = Rect::from_min_max(pos2(tab_r.left() + 6.0, tab_r.top() + 2.0), pos2(tab_r.right() - 6.0 - close_w, tab_r.bottom() - 2.0));
+            let mut edit = ui.new_child(UiBuilder::new().max_rect(field).layout(Layout::left_to_right(Align::Center)));
+            let name = &mut s.suite.projects[i].name;
+            let resp = edit.add(TextEdit::singleline(name).frame(Frame::NONE).desired_width(field.width()).font(sb(12.0)).text_color(TEXT));
+            if !resp.has_focus() && !resp.lost_focus() {
+                resp.request_focus();
+            }
+            if resp.lost_focus() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                rename_done = true;
+            }
+        } else {
+            ui.painter().text(
+                pos2(tab_r.left() + 8.0, tab_r.center().y),
+                Align2::LEFT_CENTER,
+                elide(ui, &proj.name, sb(12.0), text_max),
+                sb(12.0),
+                if is_active { TEXT } else { DIM },
+            );
+        }
 
         let mut close_clicked = false;
         if count > 1 {
             let cr = Rect::from_min_size(pos2(tab_r.right() - 20.0, tab_r.center().y - 8.0), vec2(16.0, 16.0));
-            let c_resp = ui.interact(cr, ui.scope_id().with(("proj-close", proj.id)), Sense::click());
-            p.text(cr.center(), Align2::CENTER_CENTER, ico::CLOSE, icon(9.0), if c_resp.hovered() { TEXT } else { FAINT });
+            let c_resp = ui.interact(cr, ui.scope_id().with(("proj-close", s.suite.projects[i].id)), Sense::click());
+            ui.painter().text(cr.center(), Align2::CENTER_CENTER, ico::CLOSE, icon(9.0), if c_resp.hovered() { TEXT } else { FAINT });
             if c_resp.clicked() {
                 close_idx = Some(i);
                 close_clicked = true;
             }
         }
-        if tab_resp.clicked() && !close_clicked && !is_active {
+        if tab_resp.double_clicked() {
+            s.suite.renaming = Some(i);
+        } else if tab_resp.clicked() && !close_clicked && !is_active {
             switch_to = Some(i);
         }
         x = tab_r.right() + 4.0;
     }
+    if rename_done {
+        if let Some(i) = s.suite.renaming.take() {
+            let proj = &mut s.suite.projects[i];
+            let name = proj.name.trim().to_owned();
+            proj.name = if name.is_empty() { proj.export.timeline_name.clone() } else { name };
+            if proj.export.name == proj.export.timeline_name {
+                proj.export.name = proj.name.clone();
+            }
+            proj.export.timeline_name = proj.name.clone();
+        }
+    }
 
     let new_r = Rect::from_min_size(pos2(x.min(max_tabs_right + 4.0), inner.top()), vec2(new_w, inner.height()));
-    if button(ui, new_r, "suite-new-proj", ico::PLUS, "New project", false, Kind::Ghost)
-        .on_hover_text("Open a new clip project tab")
-        .clicked()
-    {
+    if button(ui, new_r, "suite-new-proj", ico::PLUS, "New project", false, Kind::Ghost).on_hover_text("Start a new project in a tab of its own").clicked() {
         want_new = true;
+    }
+    let mut row = Row(inner);
+    let can_redo = s.suite.project().can_redo();
+    let can_undo = s.suite.project().can_undo();
+    let redo_r = row.right(30.0);
+    let undo_r = row.right(30.0);
+    if icon_button(ui, redo_r, "suite-redo", ico::REDO).on_hover_text("Redo (Ctrl+Shift+Z)").clicked() && can_redo {
+        redo(s);
+    }
+    if icon_button(ui, undo_r, "suite-undo", ico::UNDO).on_hover_text("Undo (Ctrl+Z)").clicked() && can_undo {
+        undo(s);
+    }
+    let list_r = row.right(list_w);
+    if button(ui, list_r, "suite-projects", ico::FOLDER, "Projects", false, Kind::Ghost).on_hover_text("Open a saved project").clicked() {
+        s.suite.projects_list = Some(saved_projects(&s.projects_folder));
     }
 
     if let Some(idx) = close_idx {
-        if s.suite.playing {
-            s.actions.push(Action::StopAudio);
+        stop_playing(s);
+        s.suite.settle(false);
+        let folder = s.projects_folder.clone();
+        let project = &mut s.suite.projects[idx];
+        match project.save(&folder) {
+            Ok(_) => {
+                s.suite.close_project(idx);
+            }
+            Err(why) => {
+                let why = format!("Could not save {}, so it stays open: {why}", project.name);
+                s.say(why, true);
+            }
         }
-        s.suite.close_project(idx);
     } else if let Some(idx) = switch_to {
-        if s.suite.playing {
-            s.actions.push(Action::StopAudio);
-        }
+        stop_playing(s);
         s.suite.switch_project(idx);
     } else if want_new {
-        if s.suite.playing {
-            s.actions.push(Action::StopAudio);
-        }
-        s.suite.new_project();
+        stop_playing(s);
+        let taken: Vec<String> = saved_projects(&s.projects_folder).into_iter().map(|p| p.name).collect();
+        s.suite.new_project(&taken);
     }
 }
 
 fn toggle_playback(s: &mut State) {
-    if s.suite.duration() <= 0.0 {
+    if s.suite.duration() <= 0 {
         return;
     }
-    s.suite.playing = !s.suite.playing;
     if s.suite.playing {
-        if s.suite.project().playhead >= s.suite.duration() - 0.05 {
-            s.suite.project_mut().playhead = 0.0;
+        stop_playing(s);
+    } else {
+        s.suite.playing = true;
+        if s.suite.project().playhead >= s.suite.duration() - ticks(0.05) {
+            s.suite.project_mut().playhead = 0;
         }
         s.suite.play_gen = s.suite.play_gen.wrapping_add(1).max(1);
         s.actions.push(Action::PlayAudio);
-    } else {
-        s.actions.push(Action::StopAudio);
     }
 }
 
-fn clock(secs: f32) -> String {
-    let tenths = (secs.max(0.0) * 10.0).round() as u32;
+fn clock(t: Ticks) -> String {
+    let tenths = (secs(t).max(0.0) * 10.0).round() as u32;
     format!("{}:{:02}.{}", tenths / 600, (tenths / 10) % 60, tenths % 10)
 }
 
 /// Top-left tile: Media bin with Import from PC and draggable items.
 fn media_bin(ui: &mut Ui, r: Rect, s: &mut State) {
-    let note = format!("{} items", s.suite.project().media.len());
+    let note = format!("{} items", s.suite.project().doc.media.len());
     let inner = tile(ui, r, "Media", &note, false);
     let bar = Rect::from_min_size(inner.min, vec2(inner.width(), 30.0));
     if button(ui, bar, "suite-import-pc", ico::PLUS, "Import from PC", false, Kind::Plain)
@@ -610,7 +759,7 @@ fn media_bin(ui: &mut Ui, r: Rect, s: &mut State) {
     }
 
     let list_r = Rect::from_min_max(pos2(inner.left(), bar.bottom() + 8.0), inner.max);
-    if s.suite.project().media.is_empty() {
+    if s.suite.project().doc.media.is_empty() {
         let p = ui.painter();
         let text = p.layout("Import videos, photos or audio from the PC, or send them here with Open in Kaleido Suite in Kaleido's Library, then drag them to the timeline.".to_owned(), f(12.5), FAINT, list_r.width() - 16.0);
         p.galley(list_r.center() - text.size() / 2.0, text, FAINT);
@@ -623,7 +772,7 @@ fn media_bin(ui: &mut Ui, r: Rect, s: &mut State) {
     let mut double_clicked_id = None;
     let mut drag_started_id = None;
     let faded = ScrollArea::vertical().id_salt("suite-media-scroll").auto_shrink(false).show(&mut child, |ui| {
-        for asset in &s.suite.project().media {
+        for asset in &s.suite.project().doc.media {
             let (row_r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::click_and_drag());
             let over = ui.rect_contains_pointer(row_r);
             card(ui, row_r, if over { RAISED } else { INSET });
@@ -631,7 +780,7 @@ fn media_bin(ui: &mut Ui, r: Rect, s: &mut State) {
 
             let thumb_r = Rect::from_min_size(row_r.min + vec2(4.0, 4.0), vec2(74.0, 46.0));
             p.rect_filled(thumb_r, 3.0, if asset.kind == MediaKind::Audio { Color32::from_rgb(28, 48, 44) } else { Color32::BLACK });
-            match &asset.thumb {
+            match s.suite.thumbs.get(&asset.path) {
                 Some(tex) => drop(picture(ui, thumb_r, tex, 3.0)),
                 None => {
                     let glyph = match asset.kind {
@@ -675,7 +824,7 @@ fn media_bin(ui: &mut Ui, r: Rect, s: &mut State) {
         s.suite.dragging_asset = Some(id);
     }
     if let Some(id) = remove_id {
-        s.suite.project_mut().media.retain(|m| m.id != id);
+        s.suite.remove_media(id);
     }
     if let Some(id) = double_clicked_id {
         s.suite.add_asset_to_timeline(id, None);
@@ -691,15 +840,15 @@ fn preview_panel(ui: &mut Ui, r: Rect, s: &mut State) {
     let p = ui.painter();
     p.rect_filled(view, R - 2.0, Color32::BLACK);
 
-    let proj_empty = s.suite.project().video_clips.is_empty() && s.suite.project().text_clips.is_empty();
-    let audio_only = proj_empty && !s.suite.project().audio_clips.is_empty();
+    let proj_empty = s.suite.project().doc.video_clips.is_empty() && s.suite.project().doc.text_clips.is_empty();
+    let audio_only = proj_empty && !s.suite.project().doc.audio_clips.is_empty();
 
     if proj_empty && !audio_only {
         p.text(view.center(), Align2::CENTER_CENTER, "Drag media onto the timeline to begin editing", f(13.5), FAINT);
     } else if audio_only {
         p.text(view.center(), Align2::CENTER_CENTER, "Audio-only timeline", f(13.5), DIM);
     } else if s.suite.preview_undecodable {
-        let why = "Windows has no decoder for this video's codec (e.g. HEVC/AV1 without Windows Video Extensions), so preview is unavailable. You can still trim, cut, and arrange clips.";
+        let why = "This clip cannot be shown: its file is missing, or Windows has no decoder for its codec (HEVC or AV1 need the Windows Video Extensions). You can still trim, cut and arrange it.";
         let text = p.layout(why.to_owned(), f(13.0), DIM, (view.width() * 0.7).min(460.0));
         p.galley(view.center() - text.size() / 2.0, text, DIM);
     } else if let Some(tex) = &s.suite.preview {
@@ -707,7 +856,7 @@ fn preview_panel(ui: &mut Ui, r: Rect, s: &mut State) {
         if let Some(Selection::Text(tid)) = s.suite.project().selected {
             let drag_resp = ui.interact(shown, ui.scope_id().with("suite-text-drag"), Sense::drag());
             if let (true, Some(pos)) = (drag_resp.dragged(), drag_resp.interact_pointer_pos()) {
-                if let Some(tc) = s.suite.project_mut().text_clips.iter_mut().find(|c| c.id == tid) {
+                if let Some(tc) = s.suite.project_mut().doc.text_clips.iter_mut().find(|c| c.id == tid) {
                     tc.overlay.x = ((pos.x - shown.left()) / shown.width().max(1.0)).clamp(0.05, 0.95);
                     tc.overlay.y = ((pos.y - shown.top()) / shown.height().max(1.0)).clamp(0.05, 0.95);
                     s.suite.mark_dirty();
@@ -728,8 +877,7 @@ fn preview_panel(ui: &mut Ui, r: Rect, s: &mut State) {
 
     let export_w = button_w(ui, ico::SAVE, "Export", false);
     if button(ui, row.right(export_w), "suite-export-btn", ico::SAVE, "Export", false, Kind::Plain).clicked() {
-        s.suite.playing = false;
-        s.actions.push(Action::StopAudio);
+        stop_playing(s);
         let src = s.suite.source_size();
         s.suite.project_mut().export.sync_preset_bitrate(src);
         s.suite.export_open = true;
@@ -806,7 +954,7 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     let mut want_detach = false;
 
     let tab = s.suite.project().inspector_tab;
-    let Some(clip) = s.suite.project_mut().video_clips.iter_mut().find(|c| c.id == id) else { return };
+    let Some(clip) = s.suite.project_mut().doc.video_clips.iter_mut().find(|c| c.id == id) else { return };
     let mut child = ui.new_child(UiBuilder::new().max_rect(body));
     child.spacing_mut().item_spacing.y = 4.0;
     let faded = ScrollArea::vertical().id_salt("suite-insp-scroll").auto_shrink(false).show(&mut child, |ui| {
@@ -868,7 +1016,7 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
 fn text_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     let mut dirty = false;
     let body = Rect::from_min_max(inner.min, pos2(inner.right() - 6.0, inner.bottom()));
-    let Some(tc) = s.suite.project_mut().text_clips.iter_mut().find(|c| c.id == id) else { return };
+    let Some(tc) = s.suite.project_mut().doc.text_clips.iter_mut().find(|c| c.id == id) else { return };
     let mut child = ui.new_child(UiBuilder::new().max_rect(body));
     child.spacing_mut().item_spacing.y = 6.0;
     let faded = ScrollArea::vertical().id_salt("suite-text-insp").auto_shrink(false).show(&mut child, |ui| {
@@ -957,7 +1105,7 @@ fn text_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
 
 fn audio_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     let mut dirty = false;
-    let Some(ac) = s.suite.project_mut().audio_clips.iter_mut().find(|c| c.id == id) else { return };
+    let Some(ac) = s.suite.project_mut().doc.audio_clips.iter_mut().find(|c| c.id == id) else { return };
     let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
     child.spacing_mut().item_spacing.y = 6.0;
     dirty |= slider_row(&mut child, "a-vol", "Volume", &mut ac.volume, 0.0, 2.0, |v| format!("{:.0}%", v * 100.0));
@@ -1038,7 +1186,7 @@ fn timeline_panel(ui: &mut Ui, r: Rect, s: &mut State) {
     }
 
     let zoom = s.suite.project().zoom;
-    let total_secs = (s.suite.duration() + 10.0).max(20.0);
+    let total_secs = (secs(s.suite.duration()) + 10.0).max(20.0);
     let canvas_w = (total_secs * zoom).max(tracks_rect.width());
 
     let mut scroll_ui = ui.new_child(UiBuilder::new().max_rect(tracks_rect));
@@ -1072,7 +1220,7 @@ fn timeline_panel(ui: &mut Ui, r: Rect, s: &mut State) {
         draw_video_track(ui, canvas.left(), lane_y(1), track_h, zoom, &mut s.suite);
         draw_audio_track(ui, canvas.left(), lane_y(2), track_h, zoom, &mut s.suite);
 
-        let px = canvas.left() + s.suite.project().playhead * zoom;
+        let px = canvas.left() + secs(s.suite.project().playhead) * zoom;
         let head_hit = Rect::from_min_max(pos2(px - 8.0, ruler.top()), pos2(px + 8.0, canvas.bottom()));
         let head_resp = ui.interact(head_hit, ui.scope_id().with("tl-playhead"), Sense::click_and_drag());
         if head_resp.hovered() || head_resp.dragged() {
@@ -1085,9 +1233,9 @@ fn timeline_panel(ui: &mut Ui, r: Rect, s: &mut State) {
             .or_else(|| head_resp.interact_pointer_pos())
             .or_else(|| bg_resp.interact_pointer_pos())
         {
-            let nt = ((pos.x - canvas.left()) / zoom).max(0.0);
-            if (nt - s.suite.project().playhead).abs() > 1e-3 {
-                s.suite.project_mut().playhead = nt;
+            let before = s.suite.project().playhead;
+            s.suite.project_mut().set_playhead(ticks(((pos.x - canvas.left()) / zoom).max(0.0) as f64));
+            if s.suite.project().playhead != before {
                 if s.suite.playing {
                     s.suite.playing = false;
                     s.actions.push(Action::StopAudio);
@@ -1104,7 +1252,7 @@ fn timeline_panel(ui: &mut Ui, r: Rect, s: &mut State) {
         }
         s.suite.scrubbing = scrubbing_now;
 
-        let px = canvas.left() + s.suite.project().playhead * zoom;
+        let px = canvas.left() + secs(s.suite.project().playhead) * zoom;
         p.vline(px, canvas.top()..=canvas.bottom(), Stroke::new(1.5, LIT));
         p.rect_filled(Rect::from_center_size(pos2(px, ruler.bottom() - 3.0), vec2(14.0, 14.0)), 3.0, LIT);
         canvas
@@ -1116,14 +1264,14 @@ fn timeline_panel(ui: &mut Ui, r: Rect, s: &mut State) {
                 ui.painter().rect_stroke(tracks_rect, R, Stroke::new(1.5, LIT), StrokeKind::Inside);
                 if !ui.input(|i| i.pointer.primary_down()) {
                     let drop_x = pos.x - tracks_rect.left() + scroll_out.state.clamped_offset().x;
-                    let drop_t = (drop_x / zoom).max(0.0);
-                    let is_audio = s.suite.project().media.iter().find(|m| m.id == asset_id).is_some_and(|m| m.kind == MediaKind::Audio);
+                    let drop_t = ticks((drop_x / zoom).max(0.0) as f64);
+                    let is_audio = s.suite.project().doc.media.iter().find(|m| m.id == asset_id).is_some_and(|m| m.kind == MediaKind::Audio);
                     let (end, empty) = if is_audio {
-                        (s.suite.audio_end(), s.suite.project().audio_clips.is_empty())
+                        (s.suite.audio_end(), s.suite.project().doc.audio_clips.is_empty())
                     } else {
-                        (s.suite.video_end(), s.suite.project().video_clips.is_empty())
+                        (s.suite.video_end(), s.suite.project().doc.video_clips.is_empty())
                     };
-                    let placed = if (drop_t - end).abs() < 0.4 || empty { end } else { drop_t };
+                    let placed = if (drop_t - end).abs() < ticks(0.4) || empty { end } else { drop_t };
                     s.suite.add_asset_to_timeline(asset_id, Some(placed));
                     s.suite.dragging_asset = None;
                 }
@@ -1132,78 +1280,93 @@ fn timeline_panel(ui: &mut Ui, r: Rect, s: &mut State) {
     }
 }
 
+struct ClipUi {
+    picked: bool,
+    began: Option<Edge>,
+    moved: bool,
+    ended: bool,
+}
+
+fn clip_ui(ui: &Ui, rect: Rect, salt: (&str, u64), fill: Color32, selected: bool, label: &str) -> ClipUi {
+    ui.painter().rect_filled(rect, 4.0, fill);
+    ui.painter().rect_stroke(rect, 4.0, Stroke::new(if selected { 1.5 } else { 1.0 }, if selected { LIT } else { LINE }), StrokeKind::Inside);
+    let hw = (rect.width() * 0.25).clamp(4.0, 10.0);
+    let body = ui.interact(Rect::from_min_max(pos2(rect.left() + hw, rect.top()), pos2(rect.right() - hw, rect.bottom())), ui.scope_id().with((salt, "body")), Sense::click_and_drag());
+    let left = ui.interact(Rect::from_min_size(rect.min, vec2(hw, rect.height())), ui.scope_id().with((salt, "left")), Sense::click_and_drag());
+    let right = ui.interact(Rect::from_min_size(pos2(rect.right() - hw, rect.top()), vec2(hw, rect.height())), ui.scope_id().with((salt, "right")), Sense::click_and_drag());
+    let all = [(&body, Edge::Body), (&left, Edge::Left), (&right, Edge::Right)];
+    if left.hovered() || left.dragged() || right.hovered() || right.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+    }
+    if selected || all.iter().any(|(r, _)| r.hovered()) {
+        let grip = Stroke::new(2.0, if selected { LIT } else { DIM });
+        ui.painter().vline(rect.left() + 4.0, (rect.top() + 8.0)..=(rect.bottom() - 8.0), grip);
+        ui.painter().vline(rect.right() - 4.0, (rect.top() + 8.0)..=(rect.bottom() - 8.0), grip);
+    }
+    ui.painter().text(rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, elide(ui, label, sb(11.5), (rect.width() - 14.0).max(10.0)), sb(11.5), TEXT);
+    ClipUi {
+        picked: all.iter().any(|(r, _)| r.clicked() || r.drag_started()),
+        began: all.iter().find(|(r, _)| r.drag_started()).map(|(_, edge)| *edge),
+        moved: all.iter().any(|(r, _)| r.dragged()),
+        ended: all.iter().any(|(r, _)| r.drag_stopped()),
+    }
+}
+
+fn drag_delta(ui: &Ui, zoom: f32) -> Ticks {
+    let moved = ui.input(|i| Some(i.pointer.interact_pos()?.x - i.pointer.press_origin()?.x)).unwrap_or(0.0);
+    ticks((moved / zoom) as f64)
+}
+
+fn clip_rect(origin_x: f32, y: f32, h: f32, zoom: f32, start: Ticks, len: Ticks) -> Rect {
+    Rect::from_min_size(pos2(origin_x + secs(start) * zoom, y + 2.0), vec2((secs(len) * zoom).max(16.0), h - 4.0))
+}
+
 fn draw_video_track(ui: &Ui, origin_x: f32, y: f32, h: f32, zoom: f32, suite: &mut SuiteState) {
+    let delta = drag_delta(ui, zoom);
+    let drag = suite.drag;
+    let mut began = None;
+    let mut ended = None;
     let mut dirty = false;
-    let mut bring_front = None;
-    let mut resolve_overlap = None;
     let proj = suite.project_mut();
-    for clip in &mut proj.video_clips {
-        let x0 = origin_x + clip.timeline_start * zoom;
-        let w = (clip.duration * zoom).max(16.0);
-        let rect = Rect::from_min_size(pos2(x0, y + 2.0), vec2(w, h - 4.0));
+    let rate = proj.doc.rate;
+    for clip in &mut proj.doc.video_clips {
+        let rect = clip_rect(origin_x, y, h, zoom, clip.timeline_start, clip.duration);
         let selected = proj.selected == Some(Selection::Video(clip.id));
         let fill = if clip.is_photo { Color32::from_rgb(52, 64, 82) } else { Color32::from_rgb(56, 56, 62) };
-        ui.painter().rect_filled(rect, 4.0, fill);
-        ui.painter().rect_stroke(rect, 4.0, Stroke::new(if selected { 1.5 } else { 1.0 }, if selected { LIT } else { LINE }), StrokeKind::Inside);
-
-        let hw = (rect.width() * 0.25).min(10.0).max(4.0);
-        let body_r = Rect::from_min_max(pos2(rect.left() + hw, rect.top()), pos2(rect.right() - hw, rect.bottom()));
-        let left_h = Rect::from_min_size(rect.min, vec2(hw, rect.height()));
-        let right_h = Rect::from_min_size(pos2(rect.right() - hw, rect.top()), vec2(hw, rect.height()));
-        let rb = ui.interact(body_r, ui.scope_id().with(("v-b", clip.id)), Sense::click_and_drag());
-        let rl = ui.interact(left_h, ui.scope_id().with(("v-l", clip.id)), Sense::click_and_drag());
-        let rr = ui.interact(right_h, ui.scope_id().with(("v-r", clip.id)), Sense::click_and_drag());
-
-        if rl.hovered() || rl.dragged() || rr.hovered() || rr.dragged() {
-            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
-        }
-        if selected || rb.hovered() || rl.hovered() || rr.hovered() {
-            let grip = Stroke::new(2.0, if selected { LIT } else { DIM });
-            ui.painter().vline(rect.left() + 4.0, (rect.top() + 8.0)..=(rect.bottom() - 8.0), grip);
-            ui.painter().vline(rect.right() - 4.0, (rect.top() + 8.0)..=(rect.bottom() - 8.0), grip);
-        }
-
-        if rb.clicked() || rl.clicked() || rr.clicked() || rl.drag_started() || rr.drag_started() || rb.drag_started() {
+        let label = format!("{}{}", clip.name, if !clip.is_photo && !clip.audio_linked { " [No Audio]" } else { "" });
+        let hit = clip_ui(ui, rect, ("v", clip.id), fill, selected, &label);
+        if hit.picked {
             proj.selected = Some(Selection::Video(clip.id));
         }
-        if rb.drag_started() || rl.drag_started() || rr.drag_started() {
-            bring_front = Some(clip.id);
+        if let Some(edge) = hit.began {
+            began = Some((clip.id, edge, Span { start: clip.timeline_start, source: clip.source_start, len: clip.duration }));
         }
-        if rl.dragged() {
-            let dt = rl.drag_delta().x / zoom;
-            let max_shrink = clip.duration - 0.25;
-            let min_shift = if clip.is_photo { -clip.timeline_start } else { (-clip.source_start).max(-clip.timeline_start) };
-            let delta = dt.clamp(min_shift, max_shrink);
-            clip.timeline_start += delta;
-            if !clip.is_photo {
-                clip.source_start += delta;
-            }
-            clip.duration -= delta;
-            dirty = true;
-        } else if rr.dragged() {
-            let dt = rr.drag_delta().x / zoom;
-            let max_dur = (clip.max_source_duration - clip.source_start).max(0.25);
-            clip.duration = (clip.duration + dt).clamp(0.25, max_dur);
-            dirty = true;
-        } else if rb.dragged() {
-            clip.timeline_start = (clip.timeline_start + rb.drag_delta().x / zoom).max(0.0);
+        if let Some((_, edge, from)) = drag.filter(|d| hit.moved && d.0 == clip.id) {
+            let to = dragged(edge, from, delta, rate, (!clip.is_photo).then_some(clip.max_source_duration));
+            (clip.timeline_start, clip.source_start, clip.duration) = (to.start, to.source, to.len);
             dirty = true;
         }
-        if rb.drag_stopped() || rl.drag_stopped() || rr.drag_stopped() {
-            resolve_overlap = Some(clip.id);
+        if hit.ended {
+            ended = Some(clip.id);
         }
+    }
+    if let Some((id, ..)) = began {
+        proj.bring_video_to_front(id);
+        dirty = true;
+    }
+    if let Some(id) = ended {
+        proj.resolve_video_overlaps(id);
+        dirty = true;
+    }
+    finish_drag(suite, began, ended.is_some(), dirty);
+}
 
-        let badge_txt = if !clip.is_photo && !clip.audio_linked { " [No Audio]" } else { "" };
-        let label = format!("{}{badge_txt}", clip.name);
-        ui.painter().text(rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, elide(ui, &label, sb(11.5), (w - 14.0).max(10.0)), sb(11.5), TEXT);
+fn finish_drag(suite: &mut SuiteState, began: Option<(u64, Edge, Span)>, ended: bool, dirty: bool) {
+    if began.is_some() {
+        suite.drag = began;
     }
-    if let Some(id) = bring_front {
-        suite.project_mut().bring_video_to_front(id);
-        dirty = true;
-    }
-    if let Some(id) = resolve_overlap {
-        suite.project_mut().resolve_video_overlaps(id);
-        dirty = true;
+    if ended {
+        suite.drag = None;
     }
     if dirty {
         suite.mark_dirty();
@@ -1211,112 +1374,61 @@ fn draw_video_track(ui: &Ui, origin_x: f32, y: f32, h: f32, zoom: f32, suite: &m
 }
 
 fn draw_audio_track(ui: &Ui, origin_x: f32, y: f32, h: f32, zoom: f32, suite: &mut SuiteState) {
+    let delta = drag_delta(ui, zoom);
+    let drag = suite.drag;
+    let mut began = None;
+    let mut ended = false;
     let mut dirty = false;
     let proj = suite.project_mut();
-    for clip in &mut proj.audio_clips {
-        let x0 = origin_x + clip.timeline_start * zoom;
-        let w = (clip.duration * zoom).max(16.0);
-        let rect = Rect::from_min_size(pos2(x0, y + 2.0), vec2(w, h - 4.0));
+    let rate = proj.doc.rate;
+    for clip in &mut proj.doc.audio_clips {
+        let rect = clip_rect(origin_x, y, h, zoom, clip.timeline_start, clip.duration);
         let selected = proj.selected == Some(Selection::Audio(clip.id));
         let fill = if clip.muted { Color32::from_rgb(44, 44, 44) } else { Color32::from_rgb(36, 74, 68) };
-        ui.painter().rect_filled(rect, 4.0, fill);
-        ui.painter().rect_stroke(rect, 4.0, Stroke::new(if selected { 1.5 } else { 1.0 }, if selected { LIT } else { LINE }), StrokeKind::Inside);
-
-        let hw = (rect.width() * 0.25).min(10.0).max(4.0);
-        let body_r = Rect::from_min_max(pos2(rect.left() + hw, rect.top()), pos2(rect.right() - hw, rect.bottom()));
-        let left_h = Rect::from_min_size(rect.min, vec2(hw, rect.height()));
-        let right_h = Rect::from_min_size(pos2(rect.right() - hw, rect.top()), vec2(hw, rect.height()));
-        let rb = ui.interact(body_r, ui.scope_id().with(("a-b", clip.id)), Sense::click_and_drag());
-        let rl = ui.interact(left_h, ui.scope_id().with(("a-l", clip.id)), Sense::click_and_drag());
-        let rr = ui.interact(right_h, ui.scope_id().with(("a-r", clip.id)), Sense::click_and_drag());
-
-        if rl.hovered() || rl.dragged() || rr.hovered() || rr.dragged() {
-            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
-        }
-        if selected || rb.hovered() || rl.hovered() || rr.hovered() {
-            let grip = Stroke::new(2.0, if selected { LIT } else { DIM });
-            ui.painter().vline(rect.left() + 4.0, (rect.top() + 8.0)..=(rect.bottom() - 8.0), grip);
-            ui.painter().vline(rect.right() - 4.0, (rect.top() + 8.0)..=(rect.bottom() - 8.0), grip);
-        }
-
-        if rb.clicked() || rl.clicked() || rr.clicked() || rl.drag_started() || rr.drag_started() || rb.drag_started() {
+        let hit = clip_ui(ui, rect, ("a", clip.id), fill, selected, &clip.name);
+        if hit.picked {
             proj.selected = Some(Selection::Audio(clip.id));
         }
-        if rl.dragged() {
-            let dt = rl.drag_delta().x / zoom;
-            let delta = dt.clamp((-clip.source_start).max(-clip.timeline_start), clip.duration - 0.25);
-            clip.timeline_start += delta;
-            clip.source_start += delta;
-            clip.duration -= delta;
-            dirty = true;
-        } else if rr.dragged() {
-            let dt = rr.drag_delta().x / zoom;
-            let max_dur = (clip.max_source_duration - clip.source_start).max(0.25);
-            clip.duration = (clip.duration + dt).clamp(0.25, max_dur);
-            dirty = true;
-        } else if rb.dragged() {
-            clip.timeline_start = (clip.timeline_start + rb.drag_delta().x / zoom).max(0.0);
+        if let Some(edge) = hit.began {
+            began = Some((clip.id, edge, Span { start: clip.timeline_start, source: clip.source_start, len: clip.duration }));
+        }
+        if let Some((_, edge, from)) = drag.filter(|d| hit.moved && d.0 == clip.id) {
+            let to = dragged(edge, from, delta, rate, Some(clip.max_source_duration));
+            (clip.timeline_start, clip.source_start, clip.duration) = (to.start, to.source, to.len);
             dirty = true;
         }
-
-        ui.painter().text(rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, elide(ui, &clip.name, sb(11.5), (w - 14.0).max(10.0)), sb(11.5), TEXT);
+        ended |= hit.ended;
     }
-    if dirty {
-        suite.mark_dirty();
-    }
+    finish_drag(suite, began, ended, dirty);
 }
 
 fn draw_text_track(ui: &Ui, origin_x: f32, y: f32, h: f32, zoom: f32, suite: &mut SuiteState) {
+    let delta = drag_delta(ui, zoom);
+    let drag = suite.drag;
+    let mut began = None;
+    let mut ended = false;
     let mut dirty = false;
     let proj = suite.project_mut();
-    for clip in &mut proj.text_clips {
-        let x0 = origin_x + clip.timeline_start * zoom;
-        let w = (clip.duration * zoom).max(16.0);
-        let rect = Rect::from_min_size(pos2(x0, y + 2.0), vec2(w, h - 4.0));
+    let rate = proj.doc.rate;
+    for clip in &mut proj.doc.text_clips {
+        let rect = clip_rect(origin_x, y, h, zoom, clip.timeline_start, clip.duration);
         let selected = proj.selected == Some(Selection::Text(clip.id));
-        ui.painter().rect_filled(rect, 4.0, Color32::from_rgb(88, 56, 46));
-        ui.painter().rect_stroke(rect, 4.0, Stroke::new(if selected { 1.5 } else { 1.0 }, if selected { LIT } else { LINE }), StrokeKind::Inside);
-
-        let hw = (rect.width() * 0.25).min(10.0).max(4.0);
-        let body_r = Rect::from_min_max(pos2(rect.left() + hw, rect.top()), pos2(rect.right() - hw, rect.bottom()));
-        let left_h = Rect::from_min_size(rect.min, vec2(hw, rect.height()));
-        let right_h = Rect::from_min_size(pos2(rect.right() - hw, rect.top()), vec2(hw, rect.height()));
-        let rb = ui.interact(body_r, ui.scope_id().with(("t-b", clip.id)), Sense::click_and_drag());
-        let rl = ui.interact(left_h, ui.scope_id().with(("t-l", clip.id)), Sense::click_and_drag());
-        let rr = ui.interact(right_h, ui.scope_id().with(("t-r", clip.id)), Sense::click_and_drag());
-
-        if rl.hovered() || rl.dragged() || rr.hovered() || rr.dragged() {
-            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
-        }
-        if selected || rb.hovered() || rl.hovered() || rr.hovered() {
-            let grip = Stroke::new(2.0, if selected { LIT } else { DIM });
-            ui.painter().vline(rect.left() + 4.0, (rect.top() + 8.0)..=(rect.bottom() - 8.0), grip);
-            ui.painter().vline(rect.right() - 4.0, (rect.top() + 8.0)..=(rect.bottom() - 8.0), grip);
-        }
-
-        if rb.clicked() || rl.clicked() || rr.clicked() || rl.drag_started() || rr.drag_started() || rb.drag_started() {
+        let label = format!("T: {}", clip.overlay.text.lines().next().unwrap_or("Text"));
+        let hit = clip_ui(ui, rect, ("t", clip.id), Color32::from_rgb(88, 56, 46), selected, &label);
+        if hit.picked {
             proj.selected = Some(Selection::Text(clip.id));
         }
-        if rl.dragged() {
-            let dt = rl.drag_delta().x / zoom;
-            let delta = dt.clamp(-clip.timeline_start, clip.duration - 0.25);
-            clip.timeline_start += delta;
-            clip.duration -= delta;
-            dirty = true;
-        } else if rr.dragged() {
-            clip.duration = (clip.duration + rr.drag_delta().x / zoom).clamp(0.25, 3600.0);
-            dirty = true;
-        } else if rb.dragged() {
-            clip.timeline_start = (clip.timeline_start + rb.drag_delta().x / zoom).max(0.0);
+        if let Some(edge) = hit.began {
+            began = Some((clip.id, edge, Span { start: clip.timeline_start, source: 0, len: clip.duration }));
+        }
+        if let Some((_, edge, from)) = drag.filter(|d| hit.moved && d.0 == clip.id) {
+            let to = dragged(edge, from, delta, rate, None);
+            (clip.timeline_start, clip.duration) = (to.start, to.len);
             dirty = true;
         }
-
-        let label = format!("T: {}", clip.overlay.text.lines().next().unwrap_or("Text"));
-        ui.painter().text(rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, elide(ui, &label, sb(11.5), (w - 14.0).max(10.0)), sb(11.5), TEXT);
+        ended |= hit.ended;
     }
-    if dirty {
-        suite.mark_dirty();
-    }
+    finish_drag(suite, began, ended, dirty);
 }
 
 /// Export modal matching every option from the user's reference export panel.
@@ -1364,7 +1476,7 @@ fn export_modal(ui: &mut Ui, full: Rect, s: &mut State) {
             let pick_r = Rect::from_min_size(pos2(r.right() - 34.0, r.top()), vec2(34.0, 32.0));
             let path_r = Rect::from_min_max(pos2(field_x(r), r.top()), pos2(pick_r.left() - 6.0, r.bottom()));
             card(ui, path_r, SUNK);
-            let out_str = s.suite.project().export.output_path().display().to_string().replace('\\', "/");
+            let out_str = free_path(&s.suite.project().export.output_path()).display().to_string().replace('\\', "/");
             ui.painter().text(path_r.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, elide_front(ui, &out_str, f(12.5), path_r.width() - 18.0), f(12.5), TEXT);
             card(ui, pick_r, RAISED);
             if icon_button(ui, pick_r, "exp-folder", ico::FOLDER).on_hover_text("Choose export folder").clicked() {
@@ -1498,7 +1610,7 @@ fn export_modal(ui: &mut Ui, full: Rect, s: &mut State) {
                 s.actions.push(Action::CancelExport);
             }
         } else {
-            let est_mb = (s.suite.project().export.bitrate_kbps(src_size) as f32 / 8.0) * s.suite.duration() / 1024.0;
+            let est_mb = (s.suite.project().export.bitrate_kbps(src_size) as f32 / 8.0) * secs(s.suite.duration()) / 1024.0;
             let est = if s.suite.project().export.format().is_image() {
                 "Still image".to_owned()
             } else {

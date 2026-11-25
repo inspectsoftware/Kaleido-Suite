@@ -21,7 +21,15 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 
 - [x] Several projects at once, one tab each, each with its own media bin, timeline,
       playhead and export settings: new, switch and close
-- [ ] Saving projects and opening them again: today closing Suite loses them
+- [x] Projects save themselves: an open project that changed is written to its own
+      file within a second, safely, with no Save button; an empty one gets no file
+- [x] The tabs open at closing come back at the next start
+- [x] The Projects window: every saved project, newest first, opened in a tab or moved
+      to the Recycle Bin
+- [x] Rename a project by double-clicking its tab
+- [x] Undo and redo (Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y, and buttons), 200 steps; a drag or
+      a slider held is one step
+- [ ] Relink media that moved or was deleted
 
 ## Media
 
@@ -40,9 +48,14 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [x] Three tracks: text (T1), video and photo (V1), detached audio (A1)
 - [x] Drag media from the bin onto the timeline
 - [x] Move a clip, trim either edge
+- [x] Frame-exact: each timeline has a frame rate (the first video's, 23.976 to 120),
+      and moves, trims, splits and the playhead land on its frames; the arrow keys step
+      one frame
 - [x] Split at the playhead (S)
 - [x] Detach a video's sound onto A1
 - [x] Delete the selected clip (Del)
+- [x] Shortcuts act only without Ctrl, Alt or Shift held, so Ctrl+S or Ctrl+Z never
+      splits or deletes
 - [x] Video clips never overlap: a clip put over others overwrites them, which are
       trimmed, split or removed where it covers them
 - [x] A text clip at the playhead
@@ -75,11 +88,15 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [x] The sound alone, as a 48 kHz stereo WAV, when video is turned off
 - [x] The export folder, chosen and kept for the next run; Downloads by default
 - [x] Progress, and cancel, which leaves no file
+- [x] An export never replaces a file: when the name is taken it becomes
+      `name (2).mp4`, and the dialog shows the name it will use
+- [x] A clip that cannot be decoded (a missing file, a codec Windows lacks) stops the
+      export with its name, instead of exporting black frames or silence
 
 ## Running
 
 - [x] Updates from GitHub Releases, asked before they are installed
 - [x] Installs for the current user, without an administrator prompt
 - [~] Builds from a clone of this repository: the engine commit it pins (Kaleido
-      a2c96a6, the offline video writer) is not on Kaleido's `main` yet, so until it
+      0f00546, the offline video writer) is not on Kaleido's `main` yet, so until it
       is Suite builds only against a Kaleido checkout that has it

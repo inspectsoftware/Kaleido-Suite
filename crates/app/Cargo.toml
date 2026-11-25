@@ -10,8 +10,10 @@ description = "Kaleido Suite: a photo and video editor"
 
 [dependencies]
 eframe = "0.37"
-kaleido-engine = { git = "https://github.com/inspectsoftware/Kaleido", rev = "a2c96a62d0cbbf7119f93e96199e09220ea03e42" }
+kaleido-engine = { git = "https://github.com/inspectsoftware/Kaleido", rev = "0f005463365f7fc9a424a817ea60414cea224919" }
 kaleido-suite-media = { path = "../media" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [dependencies.windows]
 version = "0.62"
