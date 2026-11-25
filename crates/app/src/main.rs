@@ -1,0 +1,282 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+use eframe::egui::*;
+use std::{
+    path::PathBuf,
+    sync::{Arc, atomic::Ordering::Relaxed, mpsc::Receiver},
+    time::Duration,
+};
+
+mod host;
+mod kit;
+mod state;
+mod suite;
+mod suite_state;
+mod updater;
+mod win;
+
+use state::{Action, State};
+
+const DESIGN: Vec2 = vec2(1600.0, 1000.0);
+const MARGIN: Vec2 = vec2(20.0, 16.0);
+const OFF_EVERY_DISPLAY: Pos2 = pos2(-32000.0, -32000.0);
+
+fn draw(root: &mut Ui, state: &mut State) {
+    let full = root.ctx().content_rect();
+    let ui = &mut root.new_child(UiBuilder::new().max_rect(full));
+    ui.set_clip_rect(full);
+    ui.painter().rect_filled(full, 0.0, kit::BG);
+    state.t = ui.input(|i| i.time);
+    suite::show(ui, Rect::from_min_max(full.min + MARGIN, full.max - MARGIN), state);
+    updater::show_modal(ui, full, state);
+
+    let Some((text, since, bad)) = &state.toast else { return };
+    if state.t - since > if *bad { 7.0 } else { 3.0 } {
+        return;
+    }
+    let text = kit::elide(ui, text, kit::sb(13.5), full.width() - 200.0);
+    let r = Rect::from_center_size(pos2(full.center().x, full.top() + 84.0), vec2(kit::text_w(ui, &text, kit::sb(13.5)) + 52.0, 38.0));
+    kit::card(ui, r, kit::RAISED);
+    ui.painter().circle_filled(r.left_center() + vec2(18.0, 0.0), 4.0, if *bad { kit::ACCENT } else { kit::TEXT });
+    ui.painter().text(r.left_center() + vec2(32.0, -1.0), Align2::LEFT_CENTER, text, kit::sb(13.5), kit::TEXT);
+}
+
+struct App {
+    state: State,
+    worker: suite::SuiteWorker,
+    updater: updater::UpdateWorker,
+    host: Receiver<host::HostMsg>,
+    settings_file: PathBuf,
+    started_hidden: bool,
+    hide_again: u8,
+    occluded: bool,
+    occluded_checked: f64,
+}
+
+impl App {
+    fn new(ctx: &Context, hidden: bool, paths: Vec<PathBuf>) -> Self {
+        kit::install(ctx);
+        let settings_file = win::settings_file();
+        let state = State::load(&settings_file, win::downloads());
+        let (wake_suite, wake_updater) = (ctx.clone(), ctx.clone());
+        let worker = suite::worker(move || wake_suite.request_repaint());
+        let updater = updater::start(move || wake_updater.request_repaint());
+        let host = host::start(ctx.clone());
+        let mut app = Self { state, worker, updater, host, settings_file, started_hidden: hidden, hide_again: if hidden { 2 } else { 0 }, occluded: false, occluded_checked: -1.0 };
+        app.add_media(paths);
+        app
+    }
+
+    fn add_media(&mut self, paths: Vec<PathBuf>) {
+        let count = paths.len();
+        for path in paths {
+            self.state.suite.add_media(path.clone(), None, (1920, 1080), 30.0, true);
+            let _ = self.worker.tx.send(suite::SuiteAsk::LoadAsset(path));
+        }
+        if count > 0 {
+            self.state.say(format!("Added {count} {} to Media", if count == 1 { "file" } else { "files" }), false);
+        }
+    }
+
+    fn bring_up(&self, ctx: &Context) {
+        if self.started_hidden {
+            return;
+        }
+        let _ = self.updater.tx.send(updater::UpdateAsk::Check { manual: false });
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+    }
+
+    fn hear_host(&mut self, ctx: &Context) {
+        while let Ok(said) = self.host.try_recv() {
+            match said {
+                host::HostMsg::Paths(paths) => {
+                    self.add_media(paths);
+                    self.bring_up(ctx);
+                }
+                host::HostMsg::Show => self.bring_up(ctx),
+                host::HostMsg::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
+            }
+        }
+        if updater::take(&self.updater, &mut self.state) {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
+    fn frame(&mut self, ui: &mut Ui) {
+        if self.hide_again > 0 {
+            self.hide_again -= 1;
+            ui.ctx().send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+        let state = &mut self.state;
+        suite::take(&mut self.worker, state, ui.ctx());
+        let focused = ui.ctx().input(|i| i.viewport().focused.unwrap_or(true));
+        if focused {
+            self.occluded = false;
+        } else if state.t - self.occluded_checked > 0.25 {
+            self.occluded_checked = state.t;
+            self.occluded = win::window_occluded();
+        }
+
+        let ctx = ui.ctx().clone();
+        let zoom = ctx.zoom_factor();
+        let wanted = zoom_for(ctx.content_rect().size() * zoom);
+        if (wanted - zoom).abs() > 0.005 {
+            ctx.set_zoom_factor(wanted);
+        }
+
+        draw(ui, state);
+
+        for action in std::mem::take(&mut state.actions) {
+            match action {
+                Action::ImportMedia => self.add_media(win::pick_media_files()),
+                Action::PickExportFolder => {
+                    let state = &mut self.state;
+                    if let Some(folder) = win::pick_folder(&state.suite.project().export.folder) {
+                        state.suite.project_mut().export.folder = folder.clone();
+                        state.suite.default_export_folder = folder;
+                        state.save(&self.settings_file);
+                    }
+                }
+                Action::StartExport => {
+                    let state = &mut self.state;
+                    let src_size = state.suite.source_size();
+                    let config = state.suite.project().export.to_config(&state.codecs, src_size);
+                    let timeline = state.suite.to_timeline_spec();
+                    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    self.worker.export_cancel = Some(cancel.clone());
+                    state.suite.export_progress = Some(0.0);
+                    let _ = self.worker.tx.send(suite::SuiteAsk::Export { timeline, config, at_secs: state.suite.project().playhead, cancel });
+                }
+                Action::CancelExport => {
+                    if let Some(flag) = &self.worker.export_cancel {
+                        flag.store(true, Relaxed);
+                    }
+                }
+                Action::ExportFrame => {
+                    let suite = &self.state.suite;
+                    let (width, height) = suite.project().export.resolved_size(suite.source_size());
+                    let stem = suite.project().export.name.trim();
+                    let stem = if stem.is_empty() { "Frame" } else { stem };
+                    let output = suite.project().export.folder.join(format!("{stem}_frame.png"));
+                    let _ = self.worker.tx.send(suite::SuiteAsk::ExportFrame { timeline: suite.to_timeline_spec(), at_secs: suite.project().playhead, width, height, output, jpeg: false });
+                }
+                Action::PlayAudio => {
+                    let suite = &mut self.state.suite;
+                    suite.playing_audio_fp = Some(suite.project().audio_fingerprint());
+                    let _ = self.worker.audio_tx.send(suite::AudioAsk::Play { token: suite.play_gen, timeline: suite.to_timeline_spec(), start_secs: suite.project().playhead });
+                }
+                Action::StopAudio => {
+                    self.state.suite.playing_audio_fp = None;
+                    let _ = self.worker.audio_tx.send(suite::AudioAsk::Pause);
+                }
+                Action::Open(path) => win::open(&path),
+                Action::InstallUpdate(info) => {
+                    let _ = self.updater.tx.send(updater::UpdateAsk::Install(info));
+                }
+            }
+        }
+
+        let wait = if self.occluded {
+            Duration::from_millis(500)
+        } else if self.state.suite.playing {
+            Duration::from_millis(16)
+        } else if focused {
+            Duration::from_millis(33)
+        } else {
+            Duration::from_millis(250)
+        };
+        ui.ctx().request_repaint_after(wait);
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.hear_host(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.frame(ui);
+    }
+}
+
+fn main() -> eframe::Result {
+    let hidden = std::env::args().any(|arg| arg == "--hidden");
+    let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).filter(|path| path.is_file()).collect();
+    if host::hand_over_to_running(&paths) {
+        return Ok(());
+    }
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("the bundled icon is a valid PNG");
+    let viewport = ViewportBuilder::default().with_inner_size(DESIGN).with_min_inner_size([960.0, 600.0]).with_icon(icon).with_visible(!hidden);
+    let viewport = if hidden { viewport.with_position(OFF_EVERY_DISPLAY).with_taskbar(false) } else { viewport };
+    eframe::run_native(concat!("Kaleido Suite v", env!("CARGO_PKG_VERSION")), eframe::NativeOptions { viewport, ..Default::default() }, Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, hidden, paths)))))
+}
+
+fn zoom_for(window: Vec2) -> f32 {
+    (window.x / DESIGN.x).min(window.y / DESIGN.y).clamp(0.5, 2.0)
+}
+
+#[cfg(test)]
+mod shots {
+    use super::*;
+
+    static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn one_zoom_fits_the_window() {
+        assert_eq!(zoom_for(DESIGN), 1.0);
+        assert!((zoom_for(vec2(960.0, 600.0)) - 0.6).abs() < 1e-4);
+        for window in [vec2(960.0, 600.0), vec2(1280.0, 720.0), vec2(1920.0, 1080.0), vec2(2560.0, 1440.0), vec2(3440.0, 1440.0)] {
+            let zoom = zoom_for(window);
+            assert!(DESIGN.x * zoom <= window.x + 0.5 && DESIGN.y * zoom <= window.y + 0.5, "the design fits a {window:?} window");
+        }
+    }
+
+    fn made_up_state() -> State {
+        let mut state = State::new(PathBuf::from("D:\\Downloads"));
+        state.codecs = vec![kaleido_engine::Codec::H264, kaleido_engine::Codec::Hevc];
+        let clip = state.suite.add_media(PathBuf::from("D:\\Videos\\Kaleido\\Starfall Clip.mp4"), Some(12.0), (1920, 1080), 60.0, true);
+        let cover = state.suite.add_media(PathBuf::from("D:\\Videos\\Kaleido\\Cover.png"), Some(5.0), (1920, 1080), 0.0, false);
+        state.suite.add_asset_to_timeline(clip, Some(0.0));
+        state.suite.add_asset_to_timeline(cover, Some(12.0));
+        state.suite.project_mut().playhead = 4.0;
+        state.suite.add_text_clip();
+        let first = state.suite.project().video_clips[0].id;
+        state.suite.project_mut().selected = Some(suite_state::Selection::Video(first));
+        state.suite.detach_audio();
+        state.suite.project_mut().selected = Some(suite_state::Selection::Video(first));
+        state
+    }
+
+    #[test]
+    fn render_suite() {
+        let _one_at_a_time = GPU.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shots");
+        std::fs::create_dir_all(&out).unwrap();
+        let state = std::cell::RefCell::new(made_up_state());
+        let shot_at = |size: Vec2, pixels_per_point: f32, name: &str| {
+            let mut step = 0;
+            let mut harness = egui_kittest::Harness::builder().with_size(size).with_pixels_per_point(pixels_per_point).wgpu().build_ui(|ui| {
+                let state = &mut *state.borrow_mut();
+                step += 1;
+                if step == 1 {
+                    state.suite.preview = None;
+                    return kit::install(ui.ctx());
+                }
+                if state.suite.preview.is_none() {
+                    let pixels = (0..180usize).flat_map(|y| (0..320usize).map(move |x| Color32::from_rgb((40 + x / 3) as u8, (50 + y / 2) as u8, 110)));
+                    state.suite.preview = Some(ui.ctx().load_texture("preview", ColorImage::new([320, 180], pixels.collect()), TextureOptions::LINEAR));
+                }
+                draw(ui, state);
+                state.actions.clear();
+            });
+            harness.run_steps(4);
+            harness.render().unwrap().save(out.join(name)).unwrap();
+        };
+        shot_at(vec2(1280.0, 800.0), 1.5, "suite.png");
+        shot_at(DESIGN, 1.5, "suite-view.png");
+        shot_at(DESIGN, 0.6, "suite-zoom-small.png");
+        state.borrow_mut().suite.export_open = true;
+        shot_at(vec2(1280.0, 800.0), 1.5, "suite-export.png");
+    }
+}

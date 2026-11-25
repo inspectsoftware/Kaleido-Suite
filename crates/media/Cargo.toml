@@ -1,0 +1,22 @@
+[package]
+name = "kaleido-suite-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Kaleido Suite: effects, timeline playback and export"
+
+[dependencies]
+kaleido-engine = { git = "https://github.com/inspectsoftware/Kaleido", rev = "667c4808b7e4a6cabab66bad5523e2fbb68fedc1" }
+
+[dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+]

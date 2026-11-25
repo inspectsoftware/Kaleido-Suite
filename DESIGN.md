@@ -1,0 +1,245 @@
+# Kaleido Suite design
+
+Kaleido Suite is a non-destructive photo and video editor for Windows, written in Rust.
+Nothing it does changes the files it was given: an edit is a list of clips with their
+settings, and only an export makes a new file. This file says which modules do that,
+where the seams are, and what is built so far.
+
+It was the third view of Kaleido's window until it became a program of its own. Its
+code was taken from Kaleido at commit `667c480`, without that history.
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Project | One edit: a tab with its own media bin, timeline, playhead and export settings. |
+| Media bin | The files a project was given. A file in the bin is not on the timeline until it is dragged there. |
+| Clip | A part of a file placed on a track, with its own colour, effects, text or sound settings. |
+| Track | A row of the timeline: T1 text, V1 video and photo, A1 detached audio. |
+| Playhead | The moment the preview shows and a split or a new text clip happens at. |
+| Export | The timeline rendered into a new file: MP4, MOV, PNG, JPEG or WAV. |
+
+## Kaleido's engine
+
+Suite reads and writes video through `kaleido-engine`, the engine of
+[Kaleido](https://github.com/inspectsoftware/Kaleido), as a git dependency pinned to
+one commit: a full 40-hex `rev` on Kaleido's `main`, or a `v*` tag once a Kaleido
+release holds what Suite needs. Both crates name the same pin.
+
+What Suite takes from it, all public API there:
+
+| Item | Used for |
+|---|---|
+| `OfflineVideo`, `Container` | Writing MP4 and MOV: each picture is pushed as RGBA, the premixed sound handed over up front, and the file is written only at `finish`, so dropping it unfinished is a cancel. |
+| `Codec`, `RateControl`, `codecs` | The export dialog's codecs: only those the PC has a hardware encoder for. |
+| `Viewer` (`open_within`, `frame_mode`) | One picture of a video at a time, for the preview and the export. |
+| `decode_full` | A file's sound as 48 kHz stereo. |
+| `SAMPLE_RATE` | That rate, for mixing and for WAV headers. |
+| `save_picture` | PNG and JPEG writing. |
+| `probe` | What a file holds: length, size, frame rate, sound. |
+
+Everything else in the engine (its encoder, converter, file writers, capture) stays
+private to it. A change Suite needs from the engine is made in the Kaleido repository
+first, lands on its `main`, and then the pin here moves to it.
+
+For work on both at once, `.cargo/engine-local.toml` (untracked) patches the git
+source to a Kaleido checkout beside this one; [CONTRIBUTING.md](CONTRIBUTING.md) says
+how, and why `Cargo.lock` must not be committed while it is in use.
+
+## Modules
+
+### media (`crates/media`, built)
+
+`kaleido-suite-media`: everything that turns a timeline into pictures and sound. It
+holds no window code. It is a crate of its own so that debug builds compile it with
+optimisations (`[profile.dev.package.kaleido-suite-media]` in `Cargo.toml`):
+unoptimised, its pixel loops cannot keep up with the preview. A git dependency does
+not bring its own workspace's profiles, so the engine is optimised by the `"*"` entry
+beside it.
+
+| Part | File | Notes |
+|---|---|---|
+| Pictures and effects | `fx.rs` | Loads photos through Windows' imaging component (PNG, JPEG, BMP, the first frame of a GIF). Colour (brightness, contrast, saturation, temperature, exposure) and effects (grayscale, sepia, vignette, blur, sharpen, fades) on RGBA pixels, scaling, and text drawn with GDI in Segoe UI. The preview and the export both call it, so what is seen is what is exported. |
+| Playback | `play.rs` | The timeline's sound through WASAPI in shared mode, on a thread of its own (`suite-audio`). The output stream stays open, paused, while Suite runs, so Play is heard at once without Windows' fade-in. `AudioClock` says what is being heard, and the preview's pictures follow it; each Play has a token, and an older one can never overwrite a newer one's state (unit tested). With nothing to hear, or no output device, the preview follows the wall clock. |
+| Export | `export.rs` | `TimelineSpec`, the plain description of a timeline, is mixed into one sound buffer and rendered picture by picture (`render_frame`), then written through `OfflineVideo`. Or one picture as PNG or JPEG, or the sound alone as a 48 kHz stereo WAV. Sizes are made even, the frame rate is held to 1 to 240, progress is reported, and a cancel deletes what was begun. |
+
+### app (`crates/app`, built)
+
+`kaleido-suite`, the exe (`KaleidoSuite.exe` once installed): the egui window. It
+holds no media logic. `state.rs` is plain data: the window draws it and queues
+actions, and `main.rs` carries them out. That keeps drawing testable without
+hardware.
+
+**Every control in the window works.** A setting that is not implemented yet is not
+shown.
+
+**One copy runs.** `main` takes a named mutex (`KaleidoSuite`, or `KaleidoSuiteTest`
+under test). A second start finds it taken, waits up to ten seconds for the first one's
+host window, hands it the files it was given, and exits: waiting closes the gap
+between the first one taking the mutex and making its window.
+
+**The host window** (`host.rs`) is a hidden top-level window on a thread of its own,
+class `KaleidoSuiteHost` (`KaleidoSuiteHostTest` under test), title "Kaleido Suite
+host". It is top-level, not message-only, because `FindWindowW` does not find
+message-only windows. It takes three messages:
+
+- `WM_COPYDATA` with `dwData` `0x4B53_0001`: file paths in UTF-16, separated by `\0`.
+  A message over 64 KiB is refused, only files that exist are kept, and they go into
+  the open project's media bin. This is what a second start sends, and
+  what Kaleido's "Open in Kaleido Suite" sends to a Suite that is running; an empty
+  list only brings the window up. Encoding and decoding are unit tested on a fixed
+  set of paths (`host.rs`), and Kaleido's sender must give the same bytes.
+- `WM_APP + 2`: bring the window up.
+- `WM_APP + 3` (`0x8003`): quit. The release script's check uses it.
+
+The window's thread drains these in `logic`, which eframe runs while the window is
+hidden, so a hidden Suite still takes files and quits when asked. Bringing the window
+up is `Visible(true)`, `Minimized(false)` and `Focus`, as in Kaleido: `Focus` alone
+does not raise a hidden or minimised window.
+
+**Started hidden.** `--hidden` starts Suite with no window on show; nothing but the
+release check uses it. eframe shows the window after its first paint whatever it was
+told, so the hiding that sticks is sent from the second painted frame (`hide_again`,
+as in Kaleido), and a hidden start also places the window off every display and out
+of the taskbar, so that one painted frame is never seen. A Suite started hidden never
+brings its window up, for files handed to it or for `WM_APP + 2`: a test can never
+make it appear.
+
+**Test runs.** `KALEIDO_SUITE_DATA=<folder>` moves the settings there, makes
+`<folder>\Downloads` the default export folder, and switches the mutex and the host
+window to their test names, so a test copy runs beside the
+user's own Suite instead of handing its files to it. Kaleido's side, once its release
+with "Open in Kaleido Suite" is out: under its own test folder (`KALEIDO_DATA`), it
+starts Suite with `KALEIDO_SUITE_DATA` set and talks only to `KaleidoSuiteHostTest`.
+
+**Updates** (`updater.rs`, Kaleido's updater with Suite's names). A thread of its own
+asks GitHub for the latest release of `inspectsoftware/Kaleido-Suite` three seconds
+after the start, every ten minutes, and each time files handed over or a second start
+bring the window up. A release whose version is above the running
+one opens a dialog with its notes. "Not Now" passes over that version. "Install &
+Restart" downloads the release's `KaleidoSuite-<version>-setup.exe` to
+`%TEMP%\kaleido-suite-update`, refuses a file under 200 KB or one that is not a
+Windows executable, writes a small PowerShell script beside it and starts it hidden,
+and Suite quits. The script waits for Suite to exit, runs the setup with
+`/VERYSILENT`, starts the installed `KaleidoSuite.exe` again (found through Suite's
+uninstall key, or in `%LOCALAPPDATA%\Programs\Kaleido Suite`), and deletes the setup
+and itself. A release with no setup attached offers "Open on GitHub" instead. The
+requests go through WinHTTP with the system's proxy and carry no credentials.
+
+The app's files:
+
+| File | What it holds |
+|---|---|
+| `main.rs` | The single-instance check, the eframe app: it drains the host window's messages, carries out the window's actions, repaints at 60 fps while playing and slower otherwise; and the off-screen render tests. |
+| `state.rs` | The window's plain data, the actions it queues, and the settings file (`export.folder=`). |
+| `suite_state.rs` | Projects (one tab each), the media bin and the three tracks, with the edits as plain operations on them: add, move, trim an edge, split at the playhead, detach audio, delete, keep video clips from overlapping. The export dialog's choices and what they come to. Unit tested. |
+| `suite.rs` | Drawing it: the project tabs, the media bin, the preview, the timeline, the inspector (colour, effects, text, sound) and the export dialog. A worker thread (`suite-media`) probes files, makes thumbnails and renders the preview, and starts each export on a thread of its own, so the window never waits on a file. At its start it asks the engine which codecs have a hardware encoder. |
+| `kit.rs` | The look: colours, fonts and the painted widgets, copied from Kaleido and trimmed to what Suite draws. |
+| `host.rs` | The hidden host window and its messages, above. |
+| `win.rs` | The Windows calls the window needs: the data folder, Downloads, the file and folder pickers, opening a file or a link, showing a file in its folder, thumbnails, whether the window is covered. |
+| `updater.rs` | Updates, above. |
+| `build.rs` | Embeds the icon and the commit the exe is built from (`KALEIDO_SUITE_GIT_SHA`), rebuilt when `HEAD` moves. |
+
+## Testing
+
+- **Timeline edits, the export dialog's sums, the host window's decoding, the
+  settings file**: unit tests. `cargo test --workspace` runs them.
+- **Effects and text** are checked on made-up pixels, and the audio clock with made-up
+  playback.
+- **Window**: `cargo test -p kaleido-suite` draws the real window from made-up
+  projects, off screen, to `target/shots/suite.png`, the export dialog to
+  `suite-export.png`, the window at its design size to `suite-view.png`, and at that
+  size with 0.6 pixels per point to `suite-zoom-small.png`. Look at them when the
+  window changes.
+- **Export on real hardware**: `export_synthetic_mp4_succeeds`, marked ignored, writes
+  a short made-up timeline to `target/hardware-test/suite-export.mp4` through the
+  engine's hardware encoder and leaves it there:
+  `cargo test -p kaleido-suite-media -- --ignored --test-threads=1`. It uses H.264
+  unless `KALEIDO_CODEC` says `hevc` or `av1`. `tools\release.ps1 -Hardware` runs it.
+- **The built exe**: the release script starts it with `--hidden` under
+  `KALEIDO_SUITE_DATA`, finds `KaleidoSuiteHostTest`, posts it `0x8003` and waits for
+  it to quit.
+
+The engine itself is tested in the Kaleido repository, including `OfflineVideo` with
+every codec.
+
+## Decisions
+
+1. **The engine is shared, the look is copied.** The engine holds hard GPU and Media
+   Foundation code, so Suite uses Kaleido's through one public writer
+   (`OfflineVideo`) and keeps its encoder and file writers private there. `kit.rs`
+   depends on egui alone; shared, it would put every Suite look change behind a
+   Kaleido commit and tie both apps to one `eframe`. The updater is copied for the
+   same reason.
+2. **The media code is a crate of its own**, for the debug profile (above).
+3. **No library picker.** Kaleido's Library lived in Kaleido's memory and threads;
+   another process has none of it. Kaleido hands files over instead, and Suite keeps
+   picking from the PC.
+4. **One copy, and files go to the open project.** That is what "Add to Suite" did
+   inside Kaleido.
+5. **The installer has no `AppMutex`.** The updater runs the setup with
+   `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
+   install. The updater's script waits for Suite to exit instead.
+
+## Known limits
+
+- Projects are not saved: closing Suite loses them.
+- Files cannot be dragged in from Explorer; they come from the PC button, the command
+  line, a second start or Kaleido.
+- A hand-over carries at most 64 KiB of paths: a sender leaves out the paths that do
+  not fit, and a larger message is refused.
+- Video exports need a hardware encoder; there is no software one. Pictures, sound and
+  still frames do not.
+- HEVC and AV1 files are read by Windows' decoders: without Microsoft's codec
+  extensions they show no picture.
+- The colour space is Rec. 709 SDR only.
+- Text has one face, Segoe UI, regular or bold, drawn with GDI.
+- Sound plays on the default output device only.
+
+## Look
+
+Suite keeps Kaleido's look, so the two read as one family. The rules, from Kaleido's
+DESIGN.md, in `crates/app/src/kit.rs` and `suite.rs`:
+
+- **One scale.** The window zooms its content by one factor, fitted to the design
+  size (`DESIGN`, 1600 × 1000, in `main.rs`, through `zoom_for`): a larger window
+  shows the same layout larger, never more or fewer things.
+- **Flat fills, smooth edges.** Surfaces are flat rounded rects, which epaint smooths
+  and snaps to pixels like the outline on them. No mesh fills under an outline: their
+  edges are left jagged, which shows on a small window. Outlines are never thinner
+  than one screen pixel (`kit::outline`).
+- **Black, greys and white.** White is what is on or chosen; red is what went wrong,
+  nothing else.
+- **Alpha borders.** Outlines are white at a low alpha (`kit::BORDER`, `BORDER_HI`,
+  `BORDER_HOT`), so one reads the same on the page, a panel or a picture.
+- **Concentric corners.** A shape inside another has the outer radius minus the gap
+  between them.
+- **Higher is lighter.** Page 6, panel 18, chips 28 to 40, dialogs 26 (`MODAL`) with
+  lighter rows and buttons in them, popups, menus and tooltips 30 (`FLOAT`). Wells,
+  things you type or drag in, are darker than what holds them. No glow for depth.
+- **Masked edges.** A row or list that goes on past what is shown fades out at that
+  edge (`kit::fade`, `kit::fade_scroll`) instead of cutting a card in half.
+- No rail bars: nothing marks a row or a panel with a bar on its edge.
+- Labels in spaced capitals, numbers in Bahnschrift, icons from Segoe MDL2 Assets.
+- The icon is Kaleido's lens for now, as a placeholder until Suite has its own. It is
+  the one place with a full spectrum.
+
+## Layout
+
+```
+Kaleido Suite/
+  .cargo/            links the C runtime statically, fetches git through the git CLI
+  crates/media/      kaleido-suite-media: effects, playback, export
+  crates/app/        kaleido-suite: the window, projects, host window, updater
+  installer/         Inno Setup script, third-party licence notices
+  tools/             release.ps1 (version, tests, build, installer, commit, GitHub Release),
+                     third-party-notices.ps1
+```
+
+Installers are not kept in the repository: `tools/release.ps1` builds them and, with
+`-Publish`, publishes each as a GitHub Release of `inspectsoftware/Kaleido-Suite`,
+which is where the updater finds them.
+
+## What comes next
+
+`REQUIREMENTS.md` is the project's feature list, with the state of every item.
