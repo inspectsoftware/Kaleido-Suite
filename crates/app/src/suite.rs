@@ -2,10 +2,10 @@
 //! Media bin, live Preview, Inspector (Color, Effects, Text, Audio), multi-track Timeline,
 //! and Export dialog.
 use crate::{
-    doc::{Aspect, Clip, Doc, Edge, MediaKind, Pace, SECOND, Transition, paced_drag, Selection, Span, Ticks, TrackKind, TrackRef, secs, snap_near, ticks},
+    doc::{Aspect, Clip, Doc, Edge, MediaKind, Pace, SECOND, Transition, paced_drag, timecode, Selection, Span, Ticks, TrackKind, TrackRef, secs, snap_near, ticks},
     kit::*,
     state::{Action, State},
-    suite_state::{BitratePreset, Drag, FORMATS, FRAME_RATES, InspectorTab, JobState, PRESETS, RESOLUTIONS, SuiteState, free_path, saved_projects},
+    suite_state::{BitratePreset, Drag, Tool, FORMATS, FRAME_RATES, InspectorTab, JobState, PRESETS, RESOLUTIONS, SuiteState, free_path, saved_projects},
     win,
 };
 use eframe::egui::*;
@@ -356,10 +356,22 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
         let dt = if s.suite.last_tick > 0.0 { ticks((s.t - s.suite.last_tick).clamp(0.0, 0.1)) } else { 0 };
         s.suite.last_tick = s.t;
         let total = s.suite.duration();
+        let shuttle = s.suite.shuttle as Ticks;
         if total <= 0 {
             s.suite.playing = false;
             s.suite.playing_audio_fp = None;
             let _ = worker.audio_tx.send(AudioAsk::Pause);
+        } else if shuttle != 1 {
+            let proj = s.suite.project_mut();
+            let to = proj.playhead + dt * shuttle;
+            proj.playhead = to.clamp(0, total);
+            if to <= 0 || to >= total {
+                s.suite.playing = false;
+                s.suite.shuttle = 1;
+                s.suite.mark_dirty();
+            } else {
+                s.suite.mark_scrub_dirty();
+            }
         } else {
             let fp = s.suite.project().audio_fingerprint();
             if s.suite.playing_audio_fp != Some(fp) {
@@ -465,6 +477,25 @@ pub fn show(ui: &mut Ui, area: Rect, s: &mut State) {
         }
         if plain(Key::ArrowLeft) {
             s.suite.step(-1);
+        }
+        if plain(Key::ArrowUp) {
+            s.suite.jump_to_edit(false);
+        }
+        if plain(Key::ArrowDown) {
+            s.suite.jump_to_edit(true);
+        }
+        if plain(Key::M) {
+            s.suite.toggle_marker();
+        }
+        if plain(Key::J) {
+            shuttle(s, -1);
+        }
+        if plain(Key::K) {
+            stop_playing(s);
+            s.suite.shuttle = 0;
+        }
+        if plain(Key::L) {
+            shuttle(s, 1);
         }
         if plain(Key::ArrowRight) {
             s.suite.step(1);
@@ -849,6 +880,20 @@ fn project_tabs_bar(ui: &mut Ui, r: Rect, s: &mut State) {
     }
 }
 
+/// J and L: play backwards or forwards, faster with each press the same way (1, 2, 4,
+/// 8 times). Only forward at normal speed is heard.
+fn shuttle(s: &mut State, way: i8) {
+    let now = s.suite.shuttle;
+    let next = if now.signum() == way && s.suite.playing { (now * 2).clamp(-8, 8) } else { way };
+    stop_playing(s);
+    s.suite.shuttle = next;
+    if next == 1 {
+        toggle_playback(s);
+    } else {
+        s.suite.playing = true;
+    }
+}
+
 fn toggle_playback(s: &mut State) {
     if s.suite.duration() <= 0 {
         return;
@@ -857,6 +902,7 @@ fn toggle_playback(s: &mut State) {
         stop_playing(s);
     } else {
         s.suite.playing = true;
+        s.suite.shuttle = 1;
         if s.suite.project().playhead >= s.suite.duration() - ticks(0.05) {
             s.suite.project_mut().playhead = 0;
         }
@@ -1032,8 +1078,13 @@ fn preview_panel(ui: &mut Ui, r: Rect, s: &mut State) {
     if icon_button(ui, row.left(34.0), "suite-play", play_glyph).on_hover_text("Play / Pause (Space)").clicked() {
         toggle_playback(s);
     }
-    let time_str = format!("{} / {}", clock(s.suite.project().playhead), clock(s.suite.duration()));
-    digits(ui, row.left(145.0).left_center() + vec2(4.0, 0.0), Align2::LEFT_CENTER, &time_str, 1.8, TEXT);
+    let rate = s.suite.project().doc.rate;
+    let time_str = timecode(s.suite.project().playhead, rate);
+    let shown = digits(ui, row.left(132.0).left_center() + vec2(4.0, 0.0), Align2::LEFT_CENTER, &time_str, 1.8, TEXT);
+    ui.interact(shown, ui.scope_id().with("suite-timecode"), Sense::hover()).on_hover_text(format!("Length {} · {} fps", timecode(s.suite.duration(), rate), trim_number(rate.fps() as f32)));
+    if s.suite.shuttle != 0 && s.suite.shuttle != 1 {
+        ui.painter().text(row.left(40.0).left_center(), Align2::LEFT_CENTER, format!("{}×", s.suite.shuttle), f(12.0), DIM);
+    }
 
     let export_w = button_w(ui, ico::SAVE, "Export", false);
     if button(ui, row.right(export_w), "suite-export-btn", ico::SAVE, "Export", false, Kind::Plain).clicked() {
@@ -1689,6 +1740,10 @@ fn timeline_panel(ui: &mut Ui, r: Rect, s: &mut State) {
         p.text(pos2(x + 3.0, ruler_r.center().y - 1.0), Align2::LEFT_CENTER, mmss(sec as u32), f(10.5), DIM);
         sec += step_secs;
     }
+    for marker in &s.suite.project().doc.markers {
+        let x = canvas.left() + secs(*marker) * zoom;
+        p.add(Shape::convex_polygon(vec![pos2(x - 5.0, ruler_r.top() + 2.0), pos2(x + 5.0, ruler_r.top() + 2.0), pos2(x, ruler_r.top() + 9.0)], LIT, Stroke::NONE));
+    }
     let ruler = ui.interact(ruler_r, ui.scope_id().with("tl-ruler"), Sense::click_and_drag());
     let px = canvas.left() + secs(s.suite.project().playhead) * zoom;
     let head_hit = Rect::from_min_max(pos2(px - 8.0, ruler_r.top()), pos2(px + 8.0, ruler_r.bottom())).intersect(ruler_r);
@@ -1892,9 +1947,19 @@ fn lane_clips(ui: &Ui, canvas: Rect, order: &[TrackRef], zoom: f32, s: &mut Stat
         }
         proj.selection.retain(|s| *s != sel);
         proj.selection.push(sel);
-        let group = if edge == Edge::Body { proj.selection.clone() } else { vec![sel] };
+        let (alt, ctrl) = ui.input(|i| (i.modifiers.alt, i.modifiers.ctrl));
+        let (before, after) = proj.doc.neighbours(sel);
+        let here = proj.doc.span_of(sel);
+        let tool = match (edge, alt, ctrl, here) {
+            (Edge::Left, true, _, Some(span)) if before.is_some() => before.map_or(Tool::Move, |b| Tool::Roll { left: b, right: (sel, span) }),
+            (Edge::Right, true, _, Some(span)) if after.is_some() => after.map_or(Tool::Move, |a| Tool::Roll { left: (sel, span), right: a }),
+            (Edge::Body, true, true, _) => Tool::Slide { before, after },
+            (Edge::Body, true, false, _) => Tool::Slip,
+            _ => Tool::Move,
+        };
+        let group = if edge == Edge::Body && tool == Tool::Move { proj.selection.clone() } else { vec![sel] };
         let from = group.iter().filter_map(|g| Some((*g, proj.doc.span_of(*g)?))).collect();
-        suite.drag = Some(Drag { held: sel, edge, from });
+        suite.drag = Some(Drag { held: sel, edge, from, tool });
     }
     let Some(drag) = suite.drag.clone() else { return };
     if ui.input(|i| i.pointer.primary_down()) {
@@ -1915,6 +1980,18 @@ fn drag_clips(ui: &Ui, canvas: Rect, order: &[TrackRef], zoom: f32, suite: &mut 
     let doc = &mut suite.project_mut().doc;
     let rate = doc.rate;
     let Some(&(_, from)) = drag.from.iter().find(|(sel, _)| *sel == drag.held) else { return };
+    match drag.tool {
+        Tool::Roll { left, right } => doc.roll(left.0, (left.1, right.1), right.0, delta),
+        Tool::Slip => doc.slip(drag.held, from, delta),
+        Tool::Slide { before, after } => doc.slide(drag.held, (before, from, after), delta),
+        Tool::Move => {}
+    }
+    if drag.tool != Tool::Move {
+        if ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
+            suite.mark_dirty();
+        }
+        return;
+    }
     let ids: Vec<u64> = drag.from.iter().map(|(sel, _)| sel.id()).collect();
     let mut targets = doc.edges(&ids);
     targets.push(playhead);
@@ -1976,6 +2053,7 @@ fn clip_ui(ui: &Ui, rect: Rect, salt: (&str, u64), fill: Color32, selected: bool
     let left = ui.interact(Rect::from_min_size(rect.min, vec2(hw, rect.height())), ui.scope_id().with((salt, "left")), Sense::click_and_drag());
     let right = ui.interact(Rect::from_min_size(pos2(rect.right() - hw, rect.top()), vec2(hw, rect.height())), ui.scope_id().with((salt, "right")), Sense::click_and_drag());
     body.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+    let body = body.on_hover_text("Drag to move it. Alt: slip its source. Ctrl+Alt: slide it between its neighbours. Alt on an edge: roll the cut.");
     left.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{label} start")));
     right.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{label} end")));
     let all = [(&body, Edge::Body), (&left, Edge::Left), (&right, Edge::Right)];

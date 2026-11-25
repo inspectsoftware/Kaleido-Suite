@@ -411,6 +411,43 @@ mod shots {
     }
 
     #[test]
+    fn alt_and_a_drag_on_a_cut_rolls_it() {
+        let mut state = State::new(PathBuf::from("D:\\Downloads"), PathBuf::from("D:\\Projects"));
+        let one = state.suite.add_media(PathBuf::from("one.mp4"), Some(10.0), (1920, 1080), 30.0, true);
+        let two = state.suite.add_media(PathBuf::from("two.mp4"), Some(10.0), (1920, 1080), 30.0, true);
+        state.suite.add_asset_to_timeline(one, None);
+        state.suite.add_asset_to_timeline(two, None);
+        let s = doc::ticks;
+        let main = &mut state.suite.project_mut().doc.video[0];
+        main.clips[0].duration = s(4.0);
+        (main.clips[1].source_start, main.clips[1].duration) = (s(2.0), s(4.0));
+        main.pack();
+        let mut harness = egui_kittest::Harness::builder().with_size(DESIGN).build_ui_state(
+            |ui, state: &mut State| {
+                kit::install(ui.ctx());
+                draw(ui, state);
+                state.actions.clear();
+            },
+            state,
+        );
+        harness.run_steps(3);
+        let from = harness.get_by_label("one.mp4 end").rect().center();
+        harness.event(Event::ModifiersChanged(Modifiers::ALT));
+        harness.hover_at(from);
+        harness.run_steps(1);
+        harness.drag_at(from);
+        harness.run_steps(1);
+        for step in 1..=4 {
+            harness.hover_at(from + vec2(15.0 * step as f32, 0.0));
+            harness.run_steps(1);
+        }
+        harness.drop_at(from + vec2(60.0, 0.0));
+        harness.run_steps(3);
+        let clips = &harness.state().suite.project().doc.video[0].clips;
+        assert_eq!(clips.iter().map(|c| (c.timeline_start, c.source_start, c.duration)).collect::<Vec<_>>(), [(0, 0, s(5.0)), (s(5.0), s(3.0), s(3.0))]);
+    }
+
+    #[test]
     fn render_suite() {
         let _one_at_a_time = GPU.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shots");

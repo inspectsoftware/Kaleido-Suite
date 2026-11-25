@@ -259,7 +259,14 @@ every codec.
    past existing files and the names of jobs still waiting. Closing the window with a
    job unfinished is refused (with a word in the Exports list); quitting cancels and
    waits up to ten seconds for the running job to delete what it began.
-17. **The installer has no `AppMutex`.** The updater runs the setup with
+17. **Trims are kinds of drag, not tools to pick.** As in Final Cut's and Premiere's
+   modifier shortcuts, the keys held when a drag begins say what it does: Alt on an
+   edge with a clip against it rolls the cut, Alt on a body slips, Ctrl and Alt on a
+   body slides. Each keeps everything else on the track in place and every clip in its
+   source (`Doc::roll`, `slip`, `slide`, built on `paced_drag`). Markers live in the doc
+   (project files went to version 8) and are snapping targets. J/K/L move the playhead
+   on the wall clock and are silent except at normal forward speed.
+18. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

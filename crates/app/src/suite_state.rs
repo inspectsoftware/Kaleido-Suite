@@ -305,7 +305,7 @@ pub struct History {
 
 const UNDO_STEPS: usize = 200;
 const PROJECT_FORMAT: &str = "kaleido-suite-project";
-const PROJECT_VERSION: u64 = 7;
+const PROJECT_VERSION: u64 = 8;
 
 /// One project: its media bin, timeline, playhead and export settings, in a tab of its
 /// own and kept in a file of its own.
@@ -889,6 +889,20 @@ pub struct Drag {
     pub held: Selection,
     pub edge: Edge,
     pub from: Vec<(Selection, Span)>,
+    pub tool: Tool,
+}
+
+/// What a drag does: move or trim, or one of the trims that keep the rest of the track
+/// in place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tool {
+    Move,
+    /// Moves the cut between two clips: `left` grows as `right` shrinks.
+    Roll { left: (Selection, Span), right: (Selection, Span) },
+    /// Shows another part of the clip's source in the same place.
+    Slip,
+    /// Moves the clip between its neighbours, which give and take the time.
+    Slide { before: Option<(Selection, Span)>, after: Option<(Selection, Span)> },
 }
 
 pub struct SuiteState {
@@ -905,6 +919,8 @@ pub struct SuiteState {
     pub dragging_asset: Option<u64>,
     pub drag: Option<Drag>,
     pace_from: Option<(Selection, Ticks, Pace)>,
+    /// The J/K/L speed: negative backwards, 1 normal play.
+    pub shuttle: i8,
     /// Whether dragged clip edges snap to other clips' edges and to the playhead.
     pub snapping: bool,
     /// Files that could not be read when they were last looked for.
@@ -947,6 +963,7 @@ impl SuiteState {
             drag: None,
             snapping: true,
             pace_from: None,
+            shuttle: 1,
             missing: HashSet::new(),
             waveforms: HashMap::new(),
             renaming: None,
@@ -1206,6 +1223,22 @@ impl SuiteState {
             self.mark_dirty();
         }
         done
+    }
+
+    pub fn toggle_marker(&mut self) {
+        let proj = self.project_mut();
+        let at = proj.doc.rate.snap(proj.playhead);
+        proj.doc.toggle_marker(at);
+        self.mark_dirty();
+    }
+
+    /// Moves the playhead to the next or the previous clip edge or marker.
+    pub fn jump_to_edit(&mut self, forward: bool) {
+        let proj = self.project_mut();
+        if let Some(t) = proj.doc.next_edit(proj.playhead, forward) {
+            proj.set_playhead(t);
+            self.mark_dirty();
+        }
     }
 
     pub fn step(&mut self, frames: i64) {
@@ -1595,7 +1628,7 @@ mod tests {
         assert_eq!(project.doc.video[0].clips[0].id, 2);
         assert_eq!(project.doc.audio.iter().map(|t| t.clips.len()).collect::<Vec<_>>(), [1, 1], "overlapping sounds get a track each");
         assert!(project.save(&folder).unwrap(), "it is written again in the new form");
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 7"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 8"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

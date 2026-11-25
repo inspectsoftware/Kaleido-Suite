@@ -78,6 +78,27 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [x] A text clip at the playhead
 - [x] Zoom
 
+## Professional editing
+
+- [x] Roll (Alt and a drag on a cut), slip (Alt and a drag on a clip) and slide (Ctrl,
+      Alt and a drag on a clip), each keeping the rest of the track in place and every
+      clip within its source
+- [x] Timecode: the playhead as hours, minutes, seconds and frames, with drop frames at
+      29.97 and 59.94
+- [x] J, K and L: play backwards or forwards at 1, 2, 4 or 8 times, and stop; normal
+      forward play is heard, the rest is silent
+- [x] Markers on the timeline (M), snapped to; Up and Down step through the clip
+      edges and markers
+- [ ] A source monitor and three-point editing
+- [ ] Nested sequences, several sequences a project
+- [ ] Proxies
+- [ ] Docking panels and shortcuts of one's own
+- [ ] Scopes
+- [ ] An audio mixer with buses and loudness
+- [ ] ProRes and DNxHR (need FFmpeg)
+- [ ] EDL and OTIO
+- [ ] Multicam
+
 ## Preview
 
 - [x] The timeline's picture at the playhead, with colour, effects and text

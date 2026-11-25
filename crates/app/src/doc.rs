@@ -395,6 +395,26 @@ pub fn dragged(edge: Edge, from: Span, delta: Ticks, rate: Rate, source_len: Opt
     }
 }
 
+/// `t` as SMPTE timecode at `rate`: hours, minutes, seconds and frames, counted with
+/// drop frames (`;` before the frames) at 29.97 and 59.94, so the clock keeps to real
+/// time.
+pub fn timecode(t: Ticks, rate: Rate) -> String {
+    let frame = t.max(0) / rate.frame();
+    let base = (rate.fps().round() as i64).max(1);
+    let drop = rate.den == 1001 && (base == 30 || base == 60);
+    let shown = if drop {
+        let dropped = base / 15;
+        let per_ten = base * 600 - dropped * 9;
+        let per_minute = base * 60 - dropped;
+        let (tens, rest) = (frame / per_ten, frame % per_ten);
+        frame + dropped * 9 * tens + if rest > dropped { dropped * ((rest - dropped) / per_minute) } else { 0 }
+    } else {
+        frame
+    };
+    let (ff, ss, mm, hh) = (shown % base, shown / base % 60, shown / base / 60 % 60, shown / base / 3600);
+    format!("{hh:02}:{mm:02}:{ss:02}{}{ff:02}", if drop { ';' } else { ':' })
+}
+
 /// The edge in `targets` nearest to `t`, if one is within `within`.
 pub fn snap_near(t: Ticks, targets: &[Ticks], within: Ticks) -> Option<Ticks> {
     targets.iter().copied().filter(|target| (target - t).abs() <= within).min_by_key(|target| (target - t).abs())
@@ -747,11 +767,14 @@ pub struct Doc {
     pub video: Vec<Track<VideoClip>>,
     pub audio: Vec<Track<AudioClip>>,
     pub text: Vec<Track<TextClip>>,
+    /// Points marked on the timeline, in time order.
+    #[serde(default)]
+    pub markers: Vec<Ticks>,
 }
 
 impl Default for Doc {
     fn default() -> Self {
-        Self { rate: Rate::default(), canvas: Canvas::default(), next_id: 4, media: Vec::new(), video: vec![Track::new(1)], audio: vec![Track::new(2)], text: vec![Track::new(3)] }
+        Self { rate: Rate::default(), canvas: Canvas::default(), next_id: 4, media: Vec::new(), video: vec![Track::new(1)], audio: vec![Track::new(2)], text: vec![Track::new(3)], markers: Vec::new() }
     }
 }
 
@@ -908,10 +931,89 @@ impl Doc {
             .collect()
     }
 
-    /// Every clip's start and end and every beat, but those of the clips in `except`, for
-    /// snapping.
+    /// Adds a marker at `t`, or removes the one there.
+    pub fn toggle_marker(&mut self, t: Ticks) {
+        match self.markers.binary_search(&t) {
+            Ok(at) => drop(self.markers.remove(at)),
+            Err(at) => self.markers.insert(at, t),
+        }
+    }
+
+    /// The nearest clip edge or marker before (`forward` false) or after `t`.
+    pub fn next_edit(&self, t: Ticks, forward: bool) -> Option<Ticks> {
+        let edits = self.edges(&[]).into_iter().chain([self.end()]);
+        if forward { edits.filter(|e| *e > t).min() } else { edits.filter(|e| *e < t).max() }
+    }
+
+    /// Moves the cut between clip `left` and the clip that follows it on its track by
+    /// `delta`: one grows as the other shrinks, both within their sources.
+    pub fn roll(&mut self, left: Selection, from: (Span, Span), right: Selection, delta: Ticks) {
+        let (a, b) = from;
+        let (len_a, len_b) = (self.source_len_of(left), self.source_len_of(right));
+        let (pace_a, pace_b) = (self.pace_of(left), self.pace_of(right));
+        let mut delta = paced_drag(Edge::Right, a, delta, self.rate, len_a, pace_a).end() - a.end();
+        delta = paced_drag(Edge::Left, b, delta, self.rate, len_b, pace_b).start - b.start;
+        let new_a = paced_drag(Edge::Right, a, delta, self.rate, len_a, pace_a);
+        let new_b = paced_drag(Edge::Left, b, delta, self.rate, len_b, pace_b);
+        if new_a.end() == new_b.start {
+            self.set_span(left, new_a);
+            self.set_span(right, new_b);
+        }
+    }
+
+    /// Shows another part of clip `sel`'s source in the same place: dragging right shows
+    /// what came earlier.
+    pub fn slip(&mut self, sel: Selection, from: Span, delta: Ticks) {
+        let (Some(available), pace) = (self.source_len_of(sel), self.pace_of(sel)) else { return };
+        if pace.frozen() {
+            return;
+        }
+        let shift = pace.scale(self.rate.snap(delta)) * if pace.reverse { -1 } else { 1 };
+        let source = (from.source - shift).clamp(0, (available - pace.scale(from.len)).max(0));
+        self.set_span(sel, Span { source, ..from });
+    }
+
+    /// Moves clip `sel` between its neighbours: the clip before it grows or shrinks to
+    /// meet it, the clip after it the other way, so nothing else moves.
+    pub fn slide(&mut self, sel: Selection, from: (Option<(Selection, Span)>, Span, Option<(Selection, Span)>), delta: Ticks) {
+        let (before, span, after) = from;
+        let mut delta = self.rate.snap(delta);
+        if let Some((prev, p)) = before {
+            delta = paced_drag(Edge::Right, p, delta, self.rate, self.source_len_of(prev), self.pace_of(prev)).end() - p.end();
+        } else {
+            delta = delta.max(-span.start);
+        }
+        if let Some((next, n)) = after {
+            delta = paced_drag(Edge::Left, n, delta, self.rate, self.source_len_of(next), self.pace_of(next)).start - n.start;
+        }
+        if let Some((prev, p)) = before {
+            self.set_span(prev, paced_drag(Edge::Right, p, delta, self.rate, self.source_len_of(prev), self.pace_of(prev)));
+        }
+        if let Some((next, n)) = after {
+            self.set_span(next, paced_drag(Edge::Left, n, delta, self.rate, self.source_len_of(next), self.pace_of(next)));
+        }
+        self.set_span(sel, Span { start: span.start + delta, ..span });
+    }
+
+    /// The clips that touch clip `sel` on its track, before and after it.
+    pub fn neighbours(&self, sel: Selection) -> (Option<(Selection, Span)>, Option<(Selection, Span)>) {
+        let Some(span) = self.span_of(sel) else { return (None, None) };
+        let Some(at) = self.track_of(sel) else { return (None, None) };
+        let spans: Vec<(Selection, Span)> = match at.kind {
+            TrackKind::Video => self.video[at.index].clips.iter().map(|c| (Selection::Video(c.id), c.span())).collect(),
+            TrackKind::Audio => self.audio[at.index].clips.iter().map(|c| (Selection::Audio(c.id), c.span())).collect(),
+            TrackKind::Text => self.text[at.index].clips.iter().map(|c| (Selection::Text(c.id), c.span())).collect(),
+        };
+        let before = spans.iter().find(|(s, other)| *s != sel && other.end() == span.start).copied();
+        let after = spans.iter().find(|(s, other)| *s != sel && other.start == span.end()).copied();
+        (before, after)
+    }
+
+    /// Every clip's start and end, every beat and every marker, but those of the clips in
+    /// `except`, for snapping.
     pub fn edges(&self, except: &[u64]) -> Vec<Ticks> {
         let mut edges = vec![0];
+        edges.extend(&self.markers);
         let mut add = |id: u64, span: Span| {
             if !except.contains(&id) {
                 edges.extend([span.start, span.end()]);
@@ -1371,6 +1473,45 @@ mod tests {
         doc.audio[0].clips.push(clip);
         assert!(doc.edges(&[]).contains(&s(10.5)));
         assert!(!doc.edges(&[6]).contains(&s(10.5)), "a clip being moved does not snap to its own beats");
+    }
+
+    #[test]
+    fn timecode_counts_frames_and_drops_them_at_ntsc_rates() {
+        let ntsc = Rate { num: 30000, den: 1001 };
+        assert_eq!(timecode(ntsc.frame() * 1799, ntsc), "00:00:59;29");
+        assert_eq!(timecode(ntsc.frame() * 1800, ntsc), "00:01:00;02", "frames 0 and 1 are dropped at each new minute");
+        assert_eq!(timecode(ntsc.frame() * 17982, ntsc), "00:10:00;00", "but not at each tenth minute");
+        assert_eq!(timecode(s(3661.5), Rate { num: 24, den: 1 }), "01:01:01:12");
+    }
+
+    #[test]
+    fn roll_slip_and_slide_keep_everything_else_in_place() {
+        let mut doc = Doc::default();
+        let mut a = video(1, 0.0, 4.0);
+        let mut b = video(2, 4.0, 4.0);
+        let mut c = video(3, 8.0, 4.0);
+        (a.source_start, b.source_start, c.source_start) = (s(10.0), s(10.0), s(10.0));
+        doc.add_track(TrackKind::Video);
+        doc.video[1].clips = vec![a, b, c];
+        let spans = |doc: &Doc| doc.video[1].clips.iter().map(|c| (c.timeline_start, c.source_start, c.duration)).collect::<Vec<_>>();
+        let (va, vb, vc) = (Selection::Video(1), Selection::Video(2), Selection::Video(3));
+        let at = |doc: &Doc, sel| doc.span_of(sel).unwrap();
+
+        doc.roll(va, (at(&doc, va), at(&doc, vb)), vb, s(1.0));
+        assert_eq!(spans(&doc)[..2], [(0, s(10.0), s(5.0)), (s(5.0), s(11.0), s(3.0))]);
+
+        doc.slip(vc, at(&doc, vc), s(2.0));
+        assert_eq!(spans(&doc)[2], (s(8.0), s(8.0), s(4.0)), "dragged right, it shows what came two seconds earlier");
+
+        let (before, after) = doc.neighbours(vb);
+        doc.slide(vb, (before, at(&doc, vb), after), -s(1.0));
+        assert_eq!(spans(&doc), [(0, s(10.0), s(4.0)), (s(4.0), s(11.0), s(3.0)), (s(7.0), s(7.0), s(5.0))]);
+
+        doc.toggle_marker(s(6.0));
+        assert_eq!(doc.next_edit(s(4.5), true), Some(s(6.0)));
+        assert_eq!(doc.next_edit(s(4.0), false), Some(0));
+        doc.toggle_marker(s(6.0));
+        assert!(doc.markers.is_empty());
     }
 
     #[test]
