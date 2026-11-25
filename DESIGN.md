@@ -61,10 +61,11 @@ beside it.
 
 | Part | File | Notes |
 |---|---|---|
-| Pictures and effects | `fx.rs` | Loads photos through Windows' imaging component (PNG, JPEG, BMP, the first frame of a GIF). Colour (brightness, contrast, saturation, temperature, exposure) and effects (grayscale, sepia, vignette, blur, sharpen) on RGBA pixels, how much of a clip its fades show, a layer's `Transform` and `Blend`, the canvas `Background`, and text drawn with GDI in Segoe UI. |
+| Pictures and effects | `fx.rs` | Loads photos through Windows' imaging component (PNG, JPEG, BMP, the first frame of a GIF). The settings of colour (brightness, contrast, saturation, temperature, exposure), effects (grayscale, sepia, vignette, blur, sharpen) and filters, `.cube` look-up tables (`Lut`), how much of a clip its fades show, a layer's `Transform` and `Blend`, the canvas `Background`, and text drawn with GDI in Segoe UI. |
 | Motion | `motion.rs` | Keyframes (`Key`, `Ease`, `transform_at`, eased with smoothstep) and the transitions between two clips, each giving what it does to the outgoing and the incoming clip at a point of its progress (`Shape`: opacity, a move across, a crop). `TimelineSpec::drawn_at` puts both clips of a transition into the picture, held on their last and first frames past their ends. Text motions are `TextOverlay::at` in `fx.rs`, which also draws the outline (the letters' cover grown by a separable maximum) and the shadow (that blurred and moved). |
-| Compositor | `gpu.rs` | Direct3D 11, on the graphics card or, without one, on Windows' software renderer (WARP). Each layer is uploaded as a texture and drawn as a quad, fitted inside the canvas and then moved, scaled and turned, at its opacity, premultiplied, with one blend state per blend mode, inside its crop (a scissor rectangle, for wipes). A blurred background is the bottom picture drawn to cover an eighth-size target and blurred there in two directions, twice. The canvas is read back as RGBA. Shaders are compiled when it starts (`D3DCompile`). Tested on WARP. |
-| Playback | `play.rs` | The timeline's sound through WASAPI in shared mode, on a thread of its own (`suite-audio`). The output stream stays open, paused, while Suite runs, so Play is heard at once without Windows' fade-in. `AudioClock` says what is being heard, and the preview's pictures follow it; each Play has a token, and an older one can never overwrite a newer one's state (unit tested). With nothing to hear, or no output device, the preview follows the wall clock. |
+| Compositor | `gpu.rs` | Direct3D 11, on the graphics card or, without one, on Windows' software renderer (WARP). Each layer is uploaded as a texture and drawn as a quad, fitted inside the canvas and then moved, scaled and turned, at its opacity, premultiplied, with one blend state per blend mode, inside its crop (a scissor rectangle, for wipes), its pixels graded, sharpened or blurred and looked up in its table on the way. A blurred background is the bottom picture drawn to cover an eighth-size target and blurred there in two directions, twice. The canvas is read back as RGBA. Shaders are compiled when it starts (`D3DCompile`). Tested on WARP. |
+| Sound | `mix.rs` | The timeline's sound as voices: for each audible clip and sound track, its decoded sound (kept per file and track), where it starts, the part it plays, its gain (clip times track) and fades. Playback and the export mix the same voices, so what is heard is what is exported. Waveform peaks, a hundred a second. |
+| Playback | `play.rs` | The timeline's sound through WASAPI in shared mode, on a thread of its own (`suite-audio`), mixing the voices as it writes each buffer; new voices (`remix`) take over where it is, so a change is heard within a buffer. The output stream stays open, paused, while Suite runs, so Play is heard at once without Windows' fade-in. `AudioClock` says what is being heard, and the preview's pictures follow it; each Play has a token, and an older one can never overwrite a newer one's state (unit tested). With nothing to hear, or no output device, the preview follows the wall clock. |
 | Export | `export.rs` | `TimelineSpec`, the plain description of a timeline (its layers from the bottom up, sound and text, and the background), is mixed into one sound buffer and drawn picture by picture by a `Renderer` (decoders, photos and the compositor kept between pictures; the preview has one too, so what is seen is what is exported), then written through `OfflineVideo`. Or one picture as PNG or JPEG, or the sound alone as a 48 kHz stereo WAV. Sizes are made even, the frame rate is held to 1 to 240, progress is reported, and a cancel deletes what was begun. |
 
 ### app (`crates/app`, built)
@@ -228,16 +229,24 @@ every codec.
    source's time, so trimming a clip's start leaves it on the same picture, and both
    pieces of a split keep them. A transition belongs to the clip it leads into, and a
    piece cut off another clip starts without one. Project files went to version 4.
-12. **The installer has no `AppMutex`.** The updater runs the setup with
+12. **Colour and effects run in the compositor's shader.** Each layer's grade,
+   effects and look-up table (a 3D texture, sampled with trilinear filtering) are
+   applied on the graphics card as it is drawn, in the same order the processor used
+   to. Filters are presets of the grade and effects, so a filtered clip can still be
+   adjusted.
+13. **Sound is mixed while it plays.** The player holds voices, not a mixed buffer, so
+   a volume, a mute or a trim changes what is heard without restarting playback. A
+   file's sound tracks are kept apart throughout. Project files went to version 5.
+14. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 
 ## Known limits
 
-- Colour and effects are still worked out on the processor, one layer at a time,
-  before the layer goes to the graphics card; they move onto it with 0.6. The blur and
-  vignette work in the layer's own pixels, so they look slightly different at the
-  preview's size and the export's.
+- The blur and sharpen work in the layer's own pixels, so they look slightly
+  different at the preview's size and the export's.
+- A look-up table's domain is taken as 0 to 1, and only 3D tables are read.
+- A file's sound is decoded whole into memory the first time it is needed.
 - Each picture is read back from the graphics card, for the preview and for the
   encoder alike.
 - Files are read by Windows' decoders, not FFmpeg yet.

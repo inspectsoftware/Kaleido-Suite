@@ -2,11 +2,12 @@
 //! Composites video/photo clips, color grades, effects, text overlays, and mixed
 //! audio tracks into MP4, MOV, PNG, JPG, or WAV.
 use crate::{
-    fx::{Background, ColorGrade, Effects, TextOverlay, Transform, apply_grade_and_effects, composite_text, load_photo},
-    gpu::{Compositor, Layer},
+    fx::{Background, ColorGrade, Effects, Lut, TextOverlay, Transform, composite_text, load_photo},
+    gpu::{Compositor, Layer, Look},
+    mix::{SoundCache, mix, voices},
     motion::{Key, Shape, TransitionKind, transform_at},
 };
-use kaleido_engine::{Codec, Container, OfflineVideo, RateControl, SAMPLE_RATE as RATE, Viewer, decode_full, save_picture};
+use kaleido_engine::{Codec, Container, OfflineVideo, RateControl, SAMPLE_RATE as RATE, Viewer, save_picture};
 use std::{
     collections::HashMap,
     fs::File,
@@ -78,11 +79,18 @@ pub struct VideoClipSpec {
     /// How the clip before it on its track gives way to it, and over how many seconds,
     /// centred on the cut.
     pub transition: Option<(TransitionKind, f32)>,
+    /// A `.cube` look-up table, mixed in at `lut_strength`.
+    pub lut: Option<PathBuf>,
+    pub lut_strength: f32,
+    /// How many sound tracks its file has; its sound plays them all.
+    pub audio_streams: usize,
 }
 
 #[derive(Clone, Debug)]
 pub struct AudioClipSpec {
     pub path: PathBuf,
+    /// Which sound track of the file it plays.
+    pub stream: usize,
     pub timeline_start: f32,
     pub source_start: f32,
     pub duration: f32,
@@ -164,6 +172,7 @@ impl TimelineSpec {
             if !a.muted && a.volume > 1e-4 && a.duration > 0.0 {
                 2u8.hash(&mut h);
                 a.path.hash(&mut h);
+                a.stream.hash(&mut h);
                 a.timeline_start.to_bits().hash(&mut h);
                 a.source_start.to_bits().hash(&mut h);
                 a.duration.to_bits().hash(&mut h);
@@ -179,16 +188,10 @@ impl TimelineSpec {
 /// Mixes the timeline's sound for an export, failing on a clip whose sound cannot
 /// be decoded instead of leaving it silent.
 pub fn mix_timeline_audio(timeline: &TimelineSpec) -> std::result::Result<Vec<[f32; 2]>, String> {
-    let mut cache: HashMap<PathBuf, Vec<[f32; 2]>> = HashMap::new();
+    let mut cache = SoundCache::new();
     let mixed = mix_timeline_audio_cached(timeline, &mut cache);
-    let audible = timeline
-        .video_clips
-        .iter()
-        .filter(|v| !v.is_photo && v.audio_linked && !v.muted && v.volume > 1e-4)
-        .map(|v| &v.path)
-        .chain(timeline.audio_clips.iter().filter(|a| !a.muted && a.volume > 1e-4).map(|a| &a.path));
-    for path in audible {
-        if cache.get(path).is_some_and(|samples| samples.is_empty()) && kaleido_engine::probe(path).is_none_or(|info| info.audio_tracks > 0) {
+    for ((path, _), sound) in &cache {
+        if sound.is_empty() && kaleido_engine::probe(path).is_none_or(|info| info.audio_tracks > 0) {
             return Err(format!("Could not decode the sound of {}", file_name(path)));
         }
     }
@@ -199,66 +202,14 @@ fn file_name(path: &Path) -> String {
     path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned())
 }
 
-/// Mixes all audible clips in `timeline` into a 48 kHz stereo `f32` buffer,
-/// reusing previously decoded audio tracks in `cache` so repeated playback starts instantly.
-pub fn mix_timeline_audio_cached(
-    timeline: &TimelineSpec,
-    cache: &mut HashMap<PathBuf, Vec<[f32; 2]>>,
-) -> Vec<[f32; 2]> {
-    let total_secs = timeline.duration();
-    if total_secs <= 0.0 {
+/// Mixes all audible clips in `timeline` into a 48 kHz stereo `f32` buffer, reusing
+/// the sound already decoded into `cache`.
+pub fn mix_timeline_audio_cached(timeline: &TimelineSpec, cache: &mut SoundCache) -> Vec<[f32; 2]> {
+    let total = timeline.duration();
+    if total <= 0.0 {
         return Vec::new();
     }
-    let has_any = timeline.video_clips.iter().any(|v| !v.is_photo && v.audio_linked && !v.muted && v.volume > 1e-4 && v.duration > 0.0)
-        || timeline.audio_clips.iter().any(|a| !a.muted && a.volume > 1e-4 && a.duration > 0.0);
-    if !has_any {
-        return Vec::new();
-    }
-    let total_frames = ((total_secs as f64) * RATE as f64).ceil() as usize;
-    let mut mix = vec![[0.0f32; 2]; total_frames];
-
-    let mut add_clip = |path: &Path, tl_start: f32, src_start: f32, dur: f32, vol: f32, fade_in: f32, fade_out: f32| {
-        if vol <= 1e-4 || dur <= 0.0 {
-            return;
-        }
-        let decoded = cache.entry(path.to_path_buf()).or_insert_with(|| decode_full(path, 0).unwrap_or_default());
-        if decoded.is_empty() {
-            return;
-        }
-        let dst_start = ((tl_start.max(0.0) as f64) * RATE as f64).round() as usize;
-        let s_start = ((src_start.max(0.0) as f64) * RATE as f64).round() as usize;
-        let frames = ((dur as f64) * RATE as f64).round() as usize;
-        let fi_frames = ((fade_in.max(0.0) as f64) * RATE as f64).round() as usize;
-        let fo_frames = ((fade_out.max(0.0) as f64) * RATE as f64).round() as usize;
-        for i in 0..frames {
-            let di = dst_start + i;
-            let si = s_start + i;
-            if di >= mix.len() || si >= decoded.len() {
-                break;
-            }
-            let mut g = vol;
-            if fi_frames > 0 && i < fi_frames {
-                g *= i as f32 / fi_frames as f32;
-            }
-            if fo_frames > 0 && i + fo_frames > frames {
-                g *= (frames - i) as f32 / fo_frames as f32;
-            }
-            mix[di][0] += decoded[si][0] * g;
-            mix[di][1] += decoded[si][1] * g;
-        }
-    };
-
-    for v in &timeline.video_clips {
-        if !v.is_photo && v.audio_linked && !v.muted {
-            add_clip(&v.path, v.timeline_start, v.source_start, v.duration, v.volume, v.effects.fade_in, v.effects.fade_out);
-        }
-    }
-    for a in &timeline.audio_clips {
-        if !a.muted {
-            add_clip(&a.path, a.timeline_start, a.source_start, a.duration, a.volume, a.fade_in, a.fade_out);
-        }
-    }
-    mix
+    mix(&voices(timeline, cache), ((total as f64) * RATE as f64).ceil() as usize)
 }
 
 /// Draws a timeline's pictures, keeping the files it has open and its compositor from
@@ -267,6 +218,7 @@ pub fn mix_timeline_audio_cached(
 pub struct Renderer {
     viewers: HashMap<PathBuf, Option<Viewer>>,
     photos: HashMap<PathBuf, Option<(usize, usize, Vec<u8>)>>,
+    luts: HashMap<PathBuf, Option<Lut>>,
     gpu: Option<Compositor>,
 }
 
@@ -290,21 +242,31 @@ impl Renderer {
                     .as_mut()
                     .and_then(|v| v.frame_mode(Duration::from_secs_f32((clip.source_start + local_t).max(0.0)), exact))
             };
-            let Some((w, h, mut rgba)) = raw else {
+            let Some((w, h, rgba)) = raw else {
                 undecodable = Some(clip.path.clone());
                 continue;
             };
-            apply_grade_and_effects(&mut rgba, w, h, &clip.grade, &clip.effects);
+            if let Some(file) = &clip.lut {
+                self.luts.entry(file.clone()).or_insert_with(|| Lut::read_cube(file).ok());
+            }
             let mut transform = transform_at(clip.transform, &clip.keys, clip.source_start + local_t);
             transform.x += shape.shift;
             let opacity = transform.opacity * clip.effects.fade_at(local_t, clip.duration) * shape.opacity;
-            pictures.push((w, h, rgba, transform, opacity, shape.crop));
+            pictures.push((w, h, rgba, transform, opacity, shape.crop, clip));
         }
         let gpu = match &mut self.gpu {
             Some(gpu) => gpu,
             None => self.gpu.insert(Compositor::new().map_err(|e| format!("Direct3D could not start: {}", e.message()))?),
         };
-        let layers: Vec<Layer> = pictures.iter().map(|(w, h, rgba, transform, opacity, crop)| Layer { rgba, width: *w, height: *h, transform: *transform, opacity: *opacity, crop: *crop }).collect();
+        let luts = &self.luts;
+        let layers: Vec<Layer> = pictures
+            .iter()
+            .map(|(w, h, rgba, transform, opacity, crop, clip)| {
+                let lut = clip.lut.as_deref().and_then(|file| Some((file, luts.get(file)?.as_ref()?)));
+                let look = Look { grade: clip.grade, effects: clip.effects, lut, lut_strength: clip.lut_strength };
+                Layer { rgba, width: *w, height: *h, transform: *transform, opacity: *opacity, crop: *crop, look }
+            })
+            .collect();
         let mut canvas = gpu.compose(&layers, (width, height), timeline.background).map_err(|e| format!("Could not draw the picture: {}", e.message()))?;
         for tc in &timeline.text_clips {
             if t >= tc.timeline_start && t < tc.timeline_start + tc.duration {
@@ -446,6 +408,9 @@ mod tests {
             track: 0,
             keys: Vec::new(),
             transition,
+            lut: None,
+            lut_strength: 1.0,
+            audio_streams: 1,
         };
         let timeline = TimelineSpec { video_clips: vec![clip(0.0, None), clip(2.0, Some((TransitionKind::Dissolve, 1.0)))], ..TimelineSpec::default() };
         let drawn = |t: f32| timeline.drawn_at(t).iter().map(|(c, shape)| (c.timeline_start, (shape.opacity * 10.0).round())).collect::<Vec<_>>();
@@ -478,6 +443,9 @@ mod tests {
             track: 0,
             keys: Vec::new(),
             transition: None,
+            lut: None,
+            lut_strength: 1.0,
+            audio_streams: 1,
         };
         let timeline = TimelineSpec {
             video_clips: vec![clip(Transform { scale: 0.5, x: 0.25, ..Transform::default() })],

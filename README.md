@@ -31,14 +31,16 @@ Library, which gains an "Open in Kaleido Suite" button in its next release.
 - **Preview** with sound, played in step with the sound's own clock (Space plays and
   pauses). The frame under the playhead can be saved as a PNG.
 - **Colour.** Brightness, contrast, saturation, temperature and exposure for each
-  clip.
+  clip, filters, and `.cube` look-up tables, all on the graphics card.
 - **Effects.** Grayscale, sepia, vignette, blur, sharpen, fade in and fade out.
 - **Text.** Overlays with their own font, size, colour, weight, alignment, position,
   opacity, box, outline and shadow, coming on and going off with a fade, rise, pop or
   typewriter.
 - **Motion.** Keyframes move, scale, turn and fade a layer over time, and clips that
   meet hand over with a dissolve, a fade, a wipe or a slide.
-- **Sound.** Volume and mute for each clip, mixed at 48 kHz stereo.
+- **Sound.** Volume, mute and fades for each clip and volume for each audio track,
+  mixed at 48 kHz stereo as it plays, so changes are heard at once; waveforms; every
+  sound track of a file.
 - **Export.** MP4 or MOV in H.264, HEVC or AV1, each offered only when the PC has a
   hardware encoder for it; the source's size or 4K, 1440p, 1080p, 720p or 480p; 24 to
   120 fps; a bit rate from three presets or typed in, variable or constant, with the

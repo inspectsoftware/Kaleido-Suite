@@ -99,6 +99,18 @@ pub struct MediaAsset {
     pub size: (u32, u32),
     pub fps: f32,
     pub has_audio: bool,
+    /// How many sound tracks the file has (a Kaleido recording can hold the microphone
+    /// and the desktop's sound apart).
+    #[serde(default = "one")]
+    pub audio_tracks: u32,
+}
+
+fn one() -> u32 {
+    1
+}
+
+fn full() -> f32 {
+    1.0
 }
 
 /// A video or photo clip on a video track.
@@ -127,6 +139,11 @@ pub struct VideoClip {
     /// How the clip before it on its track gives way to it.
     #[serde(default)]
     pub transition: Option<Transition>,
+    /// A `.cube` look-up table for its colour, mixed in at `lut_strength`.
+    #[serde(default)]
+    pub lut: Option<PathBuf>,
+    #[serde(default = "full")]
+    pub lut_strength: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -201,6 +218,9 @@ impl VideoClip {
 pub struct AudioClip {
     pub id: u64,
     pub path: PathBuf,
+    /// Which sound track of the file it plays.
+    #[serde(default)]
+    pub stream: usize,
     pub name: String,
     pub timeline_start: Ticks,
     pub source_start: Ticks,
@@ -475,12 +495,15 @@ pub struct Track<C> {
     /// A muted video or audio track plays no sound.
     #[serde(default)]
     pub muted: bool,
+    /// How loud its clips' sound plays, on top of each clip's own volume.
+    #[serde(default = "full")]
+    pub volume: f32,
     pub clips: Vec<C>,
 }
 
 impl<C: Clip> Track<C> {
     pub fn new(id: u64) -> Self {
-        Self { id, hidden: false, muted: false, clips: Vec::new() }
+        Self { id, hidden: false, muted: false, volume: 1.0, clips: Vec::new() }
     }
 
     pub fn end(&self) -> Ticks {
@@ -1077,7 +1100,7 @@ mod tests {
 
     #[test]
     fn overwriting_cuts_splits_or_removes_what_is_under() {
-        let mut track = Track { id: 1, hidden: false, muted: false, clips: vec![text(1, 0.0, 4.0), text(2, 4.0, 2.0), text(3, 6.0, 4.0)] };
+        let mut track = Track { id: 1, hidden: false, muted: false, volume: 1.0, clips: vec![text(1, 0.0, 4.0), text(2, 4.0, 2.0), text(3, 6.0, 4.0)] };
         track.clips.push(text(9, 1.0, 6.0));
         let mut next = 10;
         track.overwrite(9, s(0.1), &mut next);
@@ -1091,7 +1114,7 @@ mod tests {
 
     #[test]
     fn the_main_track_closes_up_and_reorders_by_the_middle() {
-        let mut track = Track { id: 1, hidden: false, muted: false, clips: vec![text(1, 0.0, 2.0), text(2, 5.0, 3.0)] };
+        let mut track = Track { id: 1, hidden: false, muted: false, volume: 1.0, clips: vec![text(1, 0.0, 2.0), text(2, 5.0, 3.0)] };
         track.pack();
         assert_eq!(spans(&track), [(1, 0, s(2.0)), (2, s(2.0), s(3.0))]);
         track.insert_packed(text(3, 0.0, 1.0), s(0.5));
@@ -1146,6 +1169,8 @@ mod tests {
             transform: Transform::default(),
             keys: Vec::new(),
             transition: None,
+            lut: None,
+            lut_strength: 1.0,
         }
     }
 
@@ -1181,8 +1206,8 @@ mod tests {
     fn relinking_points_every_use_at_the_new_file() {
         let mut doc = Doc::default();
         let old = PathBuf::from("D:\\Old\\a.mp4");
-        doc.media.push(MediaAsset { id: 5, path: old.clone(), name: "a.mp4".into(), kind: MediaKind::Video, duration: s(4.0), size: (1920, 1080), fps: 30.0, has_audio: true });
-        doc.audio[0].clips.push(AudioClip { id: 6, path: old.clone(), name: "a.mp4 (Audio)".into(), timeline_start: 0, source_start: 0, duration: s(4.0), max_source_duration: s(4.0), volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0 });
+        doc.media.push(MediaAsset { id: 5, path: old.clone(), name: "a.mp4".into(), kind: MediaKind::Video, duration: s(4.0), size: (1920, 1080), fps: 30.0, has_audio: true, audio_tracks: 1 });
+        doc.audio[0].clips.push(AudioClip { id: 6, path: old.clone(), stream: 0, name: "a.mp4 (Audio)".into(), timeline_start: 0, source_start: 0, duration: s(4.0), max_source_duration: s(4.0), volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0 });
         doc.relink(&old, Path::new("E:\\New\\b.mp4"));
         assert_eq!((doc.media[0].path.as_path(), doc.media[0].name.as_str()), (Path::new("E:\\New\\b.mp4"), "b.mp4"));
         assert_eq!(doc.audio[0].clips[0].path, PathBuf::from("E:\\New\\b.mp4"));

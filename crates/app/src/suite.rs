@@ -12,10 +12,11 @@ use eframe::egui::*;
 use kaleido_engine::{Codec, RateControl};
 use kaleido_suite_media::{
     export::{
-        ExportConfig, TimelineSpec, Renderer, export_still_frame, export_timeline, mix_timeline_audio_cached,
+        ExportConfig, TimelineSpec, Renderer, export_still_frame, export_timeline,
     },
-    fx::{Background, Blend, ColorGrade, Effects, FONTS, TextAlign, TextMotion, Transform, load_photo},
+    fx::{Background, Blend, ColorGrade, Effects, FILTERS, FONTS, TextAlign, TextMotion, Transform, load_photo},
     motion::{Ease, TransitionKind},
+    mix::{SoundCache, Voice, peaks, sound, voices},
     play::{AudioClock, AudioClockState, AudioPlayer},
 };
 use std::{
@@ -38,13 +39,17 @@ pub enum SuiteAsk {
 }
 
 pub enum AudioAsk {
-    Predecode(PathBuf),
+    /// Decodes a file's sound tracks ahead of playing, and measures their waveforms.
+    Predecode(PathBuf, usize),
     Play { token: u64, timeline: TimelineSpec, start_secs: f32 },
+    /// Goes on playing with the timeline's sound as it now is.
+    Remix { timeline: TimelineSpec },
     Pause,
 }
 
 pub enum SuiteFound {
-    AssetLoaded { path: PathBuf, found: bool, duration: Option<f32>, size: (u32, u32), fps: f32, has_audio: bool, thumb: Option<Picture> },
+    AssetLoaded { path: PathBuf, found: bool, duration: Option<f32>, size: (u32, u32), fps: f32, audio_tracks: u32, thumb: Option<Picture> },
+    Peaks { path: PathBuf, stream: usize, peaks: Arc<[f32]> },
     Preview { picture: Picture, undecodable: bool },
     ExportProgress(f32),
     ExportDone(Result<PathBuf, String>),
@@ -72,92 +77,73 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
     {
         let clock = audio_clock.clone();
         let wake_audio = wake.clone();
+        let tx_peaks = tx_out.clone();
         let _ = std::thread::Builder::new()
             .name("suite-mix".into())
             .spawn(move || {
-                let mut audio_cache: HashMap<PathBuf, Vec<[f32; 2]>> = HashMap::new();
-                let mut last_mix: Option<(u64, Arc<[[f32; 2]]>)> = None;
-                let mut audio_player: Option<AudioPlayer> = None;
-                let mut predecodes: VecDeque<PathBuf> = VecDeque::new();
-                let mut pending_ctrl: Option<AudioAsk> = None;
-
-                let enqueue = |msg: AudioAsk, predecodes: &mut VecDeque<PathBuf>, pending_ctrl: &mut Option<AudioAsk>| match msg {
-                    AudioAsk::Predecode(path) => {
-                        if !predecodes.contains(&path) {
-                            predecodes.push_back(path);
+                let mut sounds = SoundCache::new();
+                let mut player: Option<AudioPlayer> = None;
+                let mut predecodes: VecDeque<(PathBuf, usize)> = VecDeque::new();
+                let mut pending: Option<AudioAsk> = None;
+                let enqueue = |msg: AudioAsk, predecodes: &mut VecDeque<(PathBuf, usize)>, pending: &mut Option<AudioAsk>| match (msg, pending.take()) {
+                    (AudioAsk::Predecode(path, streams), before) => {
+                        *pending = before;
+                        for stream in 0..streams.max(1) {
+                            if !predecodes.iter().any(|(p, s)| *p == path && *s == stream) {
+                                predecodes.push_back((path.clone(), stream));
+                            }
                         }
                     }
-                    ctrl => *pending_ctrl = Some(ctrl),
+                    (AudioAsk::Remix { timeline }, Some(AudioAsk::Play { token, start_secs, .. })) => *pending = Some(AudioAsk::Play { token, timeline, start_secs }),
+                    (ctrl, _) => *pending = Some(ctrl),
                 };
-
+                let frames = |secs: f32| ((secs.max(0.0) as f64) * 48_000.0).round() as usize;
                 loop {
-                    if pending_ctrl.is_none() && predecodes.is_empty() {
+                    if pending.is_none() && predecodes.is_empty() {
                         match audio_rx.recv() {
-                            Ok(msg) => enqueue(msg, &mut predecodes, &mut pending_ctrl),
+                            Ok(msg) => enqueue(msg, &mut predecodes, &mut pending),
                             Err(_) => break,
                         }
                     }
                     for msg in audio_rx.try_iter() {
-                        enqueue(msg, &mut predecodes, &mut pending_ctrl);
+                        enqueue(msg, &mut predecodes, &mut pending);
                     }
-
-                    if let Some(ctrl) = pending_ctrl.take() {
-                        match ctrl {
-                            AudioAsk::Play { token, timeline, start_secs } => {
-                                let fp = timeline.audio_fingerprint();
-                                let samples = if let Some((cached_fp, cached)) = &last_mix {
-                                    if *cached_fp == fp {
-                                        cached.clone()
-                                    } else {
-                                        let mixed: Arc<[[f32; 2]]> = mix_timeline_audio_cached(&timeline, &mut audio_cache).into();
-                                        last_mix = Some((fp, mixed.clone()));
-                                        mixed
-                                    }
-                                } else {
-                                    let mixed: Arc<[[f32; 2]]> = mix_timeline_audio_cached(&timeline, &mut audio_cache).into();
-                                    last_mix = Some((fp, mixed.clone()));
-                                    mixed
-                                };
-                                let start_frame = ((start_secs.max(0.0) as f64) * 48_000.0).round() as usize;
-                                let has_audible = !samples.is_empty()
-                                    && start_frame < samples.len()
-                                    && samples[start_frame..].iter().any(|s| s[0].abs() > 1e-6 || s[1].abs() > 1e-6);
-                                if has_audible {
-                                    if !audio_player.as_ref().is_some_and(|p| p.is_alive()) {
-                                        audio_player = Some(AudioPlayer::new(clock.clone()));
-                                    }
-                                    if let Some(player) = audio_player.as_ref().filter(|p| p.is_alive()) {
-                                        player.play(token, samples, start_frame);
-                                    } else {
-                                        clock.set_no_audio(token);
-                                    }
-                                } else {
-                                    if let Some(player) = &audio_player {
+                    if !player.as_ref().is_some_and(AudioPlayer::is_alive) {
+                        player = Some(AudioPlayer::new(clock.clone()));
+                    }
+                    let live = player.as_ref().filter(|p| p.is_alive());
+                    match pending.take() {
+                        Some(AudioAsk::Play { token, timeline, start_secs }) => {
+                            let voices: Arc<[Voice]> = voices(&timeline, &mut sounds).into();
+                            let (start, end) = (frames(start_secs), frames(timeline.duration()));
+                            match live {
+                                Some(player) if voices.iter().any(|v| v.end() > start) => player.play(token, voices, start, end),
+                                _ => {
+                                    if let Some(player) = live {
                                         player.silence();
                                     }
                                     clock.set_no_audio(token);
                                 }
+                            }
+                            wake_audio();
+                        }
+                        Some(AudioAsk::Remix { timeline }) => {
+                            if let Some(player) = live {
+                                player.remix(voices(&timeline, &mut sounds).into(), frames(timeline.duration()));
+                            }
+                        }
+                        Some(AudioAsk::Pause) => match live {
+                            Some(player) => player.pause(),
+                            None => clock.clear(),
+                        },
+                        Some(AudioAsk::Predecode(..)) | None => {
+                            if let Some((path, stream)) = predecodes.pop_front()
+                                && !sounds.contains_key(&(path.clone(), stream))
+                            {
+                                let decoded = sound(&mut sounds, &path, stream);
+                                let _ = tx_peaks.send(SuiteFound::Peaks { path, stream, peaks: peaks(&decoded).into() });
                                 wake_audio();
                             }
-                            AudioAsk::Pause => {
-                                if let Some(player) = &audio_player {
-                                    player.pause();
-                                } else {
-                                    clock.clear();
-                                }
-                            }
-                            AudioAsk::Predecode(_) => {}
-                        }
-                        continue;
-                    }
-
-                    if let Some(path) = predecodes.pop_front() {
-                        if !audio_player.as_ref().is_some_and(|p| p.is_alive()) {
-                            audio_player = Some(AudioPlayer::new(clock.clone()));
-                        }
-                        if !audio_cache.contains_key(&path) {
-                            let samples = kaleido_engine::decode_full(&path, 0).unwrap_or_default();
-                            audio_cache.insert(path, samples);
                         }
                     }
                 }
@@ -189,11 +175,11 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                 match ask {
                     SuiteAsk::LoadAsset(path) => {
                         let kind = MediaKind::from_path(&path);
-                        let (found, duration, size, fps, has_audio, thumb) = match kind {
+                        let (found, duration, size, fps, audio_tracks, thumb) = match kind {
                             MediaKind::Photo => {
                                 let loaded = load_photo(&path, Some((320, 180))).ok();
                                 let full_size = load_photo(&path, None).map(|(w, h, _)| (w as u32, h as u32)).ok();
-                                (full_size.is_some(), Some(5.0), full_size.unwrap_or((0, 0)), 0.0, false, loaded)
+                                (full_size.is_some(), Some(5.0), full_size.unwrap_or((0, 0)), 0.0, 0, loaded)
                             }
                             MediaKind::Audio => {
                                 let samples = kaleido_engine::decode_full(&path, 0).unwrap_or_default();
@@ -202,15 +188,15 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                                 } else {
                                     Some((samples.len() as f32 / 48_000.0).max(0.25))
                                 };
-                                let _ = audio_tx_bg.send(AudioAsk::Predecode(path.clone()));
-                                (dur.is_some(), dur, (0, 0), 0.0, true, None)
+                                let _ = audio_tx_bg.send(AudioAsk::Predecode(path.clone(), 1));
+                                (dur.is_some(), dur, (0, 0), 0.0, 1, None)
                             }
                             MediaKind::Video => {
                                 let info = kaleido_engine::probe(&path);
                                 let thumb = win::thumbnail(&path, 320, 180);
-                                let has_audio = info.as_ref().map_or(true, |i| i.audio_tracks > 0);
-                                if has_audio {
-                                    let _ = audio_tx_bg.send(AudioAsk::Predecode(path.clone()));
+                                let tracks = info.as_ref().map_or(1, |i| i.audio_tracks) as usize;
+                                if tracks > 0 {
+                                    let _ = audio_tx_bg.send(AudioAsk::Predecode(path.clone(), tracks));
                                 }
                                 if let Some(info) = info {
                                     (
@@ -218,15 +204,15 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                                         Some(info.length.as_secs_f32().max(0.5)),
                                         info.size,
                                         info.fps as f32,
-                                        info.audio_tracks > 0,
+                                        info.audio_tracks,
                                         thumb,
                                     )
                                 } else {
-                                    (false, None, (0, 0), 0.0, true, thumb)
+                                    (false, None, (0, 0), 0.0, 1, thumb)
                                 }
                             }
                         };
-                        let _ = tx_out.send(SuiteFound::AssetLoaded { path, found, duration, size, fps, has_audio, thumb });
+                        let _ = tx_out.send(SuiteFound::AssetLoaded { path, found, duration, size, fps, audio_tracks, thumb });
                         wake();
                     }
                     SuiteAsk::RenderPreview { t, exact, timeline, size: (pw, ph) } => {
@@ -275,7 +261,10 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
     };
     for found in worker.rx.try_iter() {
         match found {
-            SuiteFound::AssetLoaded { path, found, duration, size, fps, has_audio, thumb } => {
+            SuiteFound::Peaks { path, stream, peaks } => {
+                s.suite.waveforms.insert((path, stream), peaks);
+            }
+            SuiteFound::AssetLoaded { path, found, duration, size, fps, audio_tracks, thumb } => {
                 if let Some(pic) = thumb {
                     s.suite.thumbs.insert(path.clone(), make_tex("suite-thumb", pic));
                 }
@@ -286,7 +275,7 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
                 s.suite.missing.remove(&path);
                 let length = duration.map(|d| ticks(d as f64));
                 for proj in &mut s.suite.projects {
-                    proj.learn_file(&path, length, size, fps, has_audio);
+                    proj.learn_file(&path, length, size, fps, audio_tracks);
                 }
             }
             SuiteFound::Preview { picture, undecodable } => {
@@ -332,13 +321,18 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
         } else {
             let fp = s.suite.project().audio_fingerprint();
             if s.suite.playing_audio_fp != Some(fp) {
+                let sounding = s.suite.playing_audio_fp.is_some() && matches!(worker.audio_clock.state(s.suite.play_gen), AudioClockState::Playing(_) | AudioClockState::Pending);
                 s.suite.playing_audio_fp = Some(fp);
-                s.suite.play_gen = s.suite.play_gen.wrapping_add(1).max(1);
-                let _ = worker.audio_tx.send(AudioAsk::Play {
-                    token: s.suite.play_gen,
-                    timeline: s.suite.to_timeline_spec(),
-                    start_secs: secs(s.suite.project().playhead),
-                });
+                if sounding {
+                    let _ = worker.audio_tx.send(AudioAsk::Remix { timeline: s.suite.to_timeline_spec() });
+                } else {
+                    s.suite.play_gen = s.suite.play_gen.wrapping_add(1).max(1);
+                    let _ = worker.audio_tx.send(AudioAsk::Play {
+                        token: s.suite.play_gen,
+                        timeline: s.suite.to_timeline_spec(),
+                        start_secs: secs(s.suite.project().playhead),
+                    });
+                }
             }
 
             let mut stop_at_end = false;
@@ -1041,6 +1035,7 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     let body = Rect::from_min_max(pos2(inner.left(), tab_r.bottom() + 8.0), pos2(inner.right() - 6.0, inner.bottom()));
     let mut dirty = false;
     let mut want_detach = false;
+    let mut want_lut = false;
 
     let tab = s.suite.project().inspector_tab;
     let playhead = s.suite.project().playhead;
@@ -1128,6 +1123,16 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
                 }
             }
         } else {
+            let names: Vec<&str> = FILTERS.iter().map(|f| f.0).chain(["Custom"]).collect();
+            let fx = &clip.effects;
+            let current = FILTERS.iter().position(|f| f.1 == clip.grade && f.2 == fx.grayscale && f.3 == fx.sepia && f.4 == fx.vignette).unwrap_or(FILTERS.len());
+            if let Some(pick) = choice_row(ui, "cc-filter", "Filter", &names, current)
+                && let Some((_, grade, grey, sepia, vignette)) = FILTERS.get(pick)
+            {
+                clip.grade = *grade;
+                (clip.effects.grayscale, clip.effects.sepia, clip.effects.vignette) = (*grey, *sepia, *vignette);
+                dirty = true;
+            }
             dirty |= slider_row(ui, "cc-bright", "Brightness", &mut clip.grade.brightness, -1.0, 1.0, |v| format!("{:+.0}", v * 100.0));
             dirty |= slider_row(ui, "cc-cont", "Contrast", &mut clip.grade.contrast, -1.0, 1.0, |v| format!("{:+.0}", v * 100.0));
             dirty |= slider_row(ui, "cc-sat", "Saturation", &mut clip.grade.saturation, -1.0, 1.0, |v| format!("{:+.0}", v * 100.0));
@@ -1137,6 +1142,21 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
             if button(ui, br, "cc-reset", "", "Reset color", false, Kind::Ghost).clicked() {
                 clip.grade = ColorGrade::default();
                 dirty = true;
+            }
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+            ui.painter().text(row.left_center(), Align2::LEFT_CENTER, "Look-up table", f(12.0), DIM);
+            let name = clip.lut.as_ref().and_then(|file| file.file_name()).map(|n| n.to_string_lossy().into_owned());
+            let label = name.as_deref().unwrap_or("Load .cube");
+            let pick_r = Rect::from_min_max(pos2(row.right() - 170.0, row.top() + 1.0), pos2(row.right() - if name.is_some() { 32.0 } else { 0.0 }, row.bottom() - 1.0));
+            if button(ui, pick_r, "cc-lut", "", &elide(ui, label, f(13.5), pick_r.width() - 24.0), false, Kind::Plain).on_hover_text("A 3D .cube table, as Resolve and most colour tools write").clicked() {
+                want_lut = true;
+            }
+            if name.is_some() {
+                if icon_button(ui, Rect::from_min_max(pos2(row.right() - 28.0, row.top()), row.max), "cc-lut-off", ico::CLOSE).on_hover_text("Remove the table").clicked() {
+                    clip.lut = None;
+                    dirty = true;
+                }
+                dirty |= slider_row(ui, "cc-lut-strength", "Table strength", &mut clip.lut_strength, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
             }
         }
 
@@ -1166,6 +1186,9 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     }
     if dirty {
         s.suite.mark_dirty();
+    }
+    if want_lut {
+        s.actions.push(Action::PickLut(id));
     }
     if want_detach && s.suite.detach_audio() {
         s.say("Sound detached onto an audio track", false);
@@ -1286,7 +1309,7 @@ fn audio_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
 
 const TRACK_H: f32 = 38.0;
 const TRACK_GAP: f32 = 2.0;
-const HEAD_W: f32 = 112.0;
+const HEAD_W: f32 = 144.0;
 const RULER_H: f32 = 22.0;
 const SNAP_PX: f32 = 8.0;
 
@@ -1312,9 +1335,10 @@ struct ClipView {
     missing: bool,
     keys: Vec<Ticks>,
     joined: bool,
+    wave: Option<(Arc<[f32]>, Ticks)>,
 }
 
-fn clip_views(doc: &Doc, lane: TrackRef, missing: &HashSet<PathBuf>, shown: impl Fn(Span, u64) -> bool) -> Vec<ClipView> {
+fn clip_views(doc: &Doc, lane: TrackRef, missing: &HashSet<PathBuf>, waveforms: &HashMap<(PathBuf, usize), Arc<[f32]>>, shown: impl Fn(Span, u64) -> bool) -> Vec<ClipView> {
     match lane.kind {
         TrackKind::Video => doc.video[lane.index]
             .clips
@@ -1328,6 +1352,7 @@ fn clip_views(doc: &Doc, lane: TrackRef, missing: &HashSet<PathBuf>, shown: impl
                 missing: missing.contains(&c.path),
                 keys: c.keys.iter().map(|k| c.timeline_start + k.at - c.source_start).filter(|t| *t >= c.timeline_start && *t <= c.timeline_start + c.duration).collect(),
                 joined: c.transition.is_some(),
+                wave: None,
             })
             .collect(),
         TrackKind::Audio => doc.audio[lane.index]
@@ -1342,13 +1367,14 @@ fn clip_views(doc: &Doc, lane: TrackRef, missing: &HashSet<PathBuf>, shown: impl
                 missing: missing.contains(&c.path),
                 keys: Vec::new(),
                 joined: false,
+                wave: waveforms.get(&(c.path.clone(), c.stream)).map(|peaks| (peaks.clone(), c.source_start)),
             })
             .collect(),
         TrackKind::Text => doc.text[lane.index]
             .clips
             .iter()
             .filter(|c| shown(c.span(), c.id))
-            .map(|c| ClipView { sel: Selection::Text(c.id), span: c.span(), label: format!("T: {}", c.overlay.text.lines().next().unwrap_or("Text")), fill: Color32::from_rgb(88, 56, 46), missing: false, keys: Vec::new(), joined: false })
+            .map(|c| ClipView { sel: Selection::Text(c.id), span: c.span(), label: format!("T: {}", c.overlay.text.lines().next().unwrap_or("Text")), fill: Color32::from_rgb(88, 56, 46), missing: false, keys: Vec::new(), joined: false, wave: None })
             .collect(),
     }
 }
@@ -1548,6 +1574,7 @@ fn track_heads(ui: &mut Ui, r: Rect, top: f32, order: &[TrackRef], s: &mut State
         if *lane == TrackRef::MAIN {
             p.text(head.left_center() + vec2(10.0, 8.0), Align2::LEFT_CENTER, "Main", f(10.0), DIM);
         }
+        let icons_left = head.right() - 2.0 - 24.0 * (1 + muted.is_some() as usize + hidden.is_some() as usize) as f32;
         let mut x = head.right() - 2.0;
         let mut slot = |glyph: &str, salt: &str| {
             x -= 24.0;
@@ -1575,6 +1602,14 @@ fn track_heads(ui: &mut Ui, r: Rect, top: f32, order: &[TrackRef], s: &mut State
         if removable && heads.rect_contains_pointer(head) && slot(ico::CLOSE, "tl-remove") {
             remove = Some(*lane);
         }
+        let level = Rect::from_min_max(pos2(head.left() + 34.0, head.center().y - 7.0), pos2(icons_left - 4.0, head.center().y + 7.0));
+        if lane.kind == TrackKind::Audio
+            && level.width() > 12.0
+            && let Some(volume) = slider(&heads, level, ("tl-volume", lane.index), proj.doc.audio[lane.index].volume, 0.0, 2.0)
+        {
+            proj.doc.audio[lane.index].volume = volume;
+            changed = true;
+        }
     }
     if let Some(lane) = remove {
         s.suite.remove_track(lane);
@@ -1600,9 +1635,22 @@ fn lane_clips(ui: &Ui, canvas: Rect, order: &[TrackRef], zoom: f32, s: &mut Stat
                 continue;
             }
         }
-        for view in clip_views(&suite.project().doc, *lane, &suite.missing, |span, id| (span.end() >= lo && span.start <= hi) || held.contains(&id)) {
+        for view in clip_views(&suite.project().doc, *lane, &suite.missing, &suite.waveforms, |span, id| (span.end() >= lo && span.start <= hi) || held.contains(&id)) {
             let rect = clip_rect(canvas.left(), y, TRACK_H, zoom, view.span.start, view.span.len);
             let hit = clip_ui(ui, rect, ("clip", view.sel.id()), view.fill, suite.project().is_selected(view.sel), view.missing, &view.label);
+            if let Some((peaks, from)) = &view.wave {
+                let shown = rect.shrink2(vec2(2.0, 4.0)).intersect(ui.clip_rect());
+                let painter = ui.painter().with_clip_rect(shown);
+                let half = shown.height() / 2.0;
+                let mut x = shown.left().floor();
+                while x < shown.right() {
+                    let at = |x: f32| ((secs(*from) + (x - rect.left()) / zoom) * 100.0).max(0.0) as usize;
+                    let (first, last) = (at(x), at(x + 2.0).max(at(x) + 1));
+                    let loud = peaks.get(first..last.min(peaks.len())).map_or(0.0, |part| part.iter().copied().fold(0.0, f32::max));
+                    painter.vline(x, (shown.center().y - loud.min(1.0) * half)..=(shown.center().y + loud.min(1.0) * half), Stroke::new(1.0, Color32::from_white_alpha(60)));
+                    x += 2.0;
+                }
+            }
             for key in &view.keys {
                 let at = pos2(canvas.left() + secs(*key) * zoom, rect.bottom() - 7.0);
                 ui.painter().add(Shape::convex_polygon(vec![at - vec2(0.0, 4.0), at + vec2(4.0, 0.0), at + vec2(0.0, 4.0), at - vec2(4.0, 0.0)], LIT, Stroke::NONE));

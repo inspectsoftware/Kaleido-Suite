@@ -52,6 +52,63 @@ impl ColorGrade {
     }
 }
 
+/// A 3D colour look-up table: `size`³ colours, red changing fastest, then green, then
+/// blue, each from 0 to 1.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lut {
+    pub size: usize,
+    pub rgb: Vec<[f32; 3]>,
+}
+
+impl Lut {
+    /// The table that changes nothing.
+    pub fn identity() -> Lut {
+        Lut { size: 2, rgb: (0..8).map(|i| [(i & 1) as f32, (i >> 1 & 1) as f32, (i >> 2 & 1) as f32]).collect() }
+    }
+
+    pub fn read_cube(file: &Path) -> std::result::Result<Lut, String> {
+        Self::parse_cube(&std::fs::read_to_string(file).map_err(|e| format!("Could not read {}: {e}", file.display()))?)
+    }
+
+    /// Reads the text of a `.cube` file holding a 3D table, the kind Resolve and most
+    /// colour tools write. Its domain is taken as 0 to 1.
+    pub fn parse_cube(text: &str) -> std::result::Result<Lut, String> {
+        let mut size = 0;
+        let mut rgb = Vec::new();
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            if let Some(n) = line.strip_prefix("LUT_3D_SIZE") {
+                size = n.trim().parse().map_err(|_| format!("{line} is not a table size"))?;
+            } else if line.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                if line.starts_with("LUT_1D") {
+                    return Err("A 1D table cannot be used; Suite reads 3D .cube tables".to_owned());
+                }
+            } else {
+                let values: Vec<f32> = line.split_whitespace().map(str::parse).collect::<std::result::Result<_, _>>().map_err(|_| format!("{line} is not a colour"))?;
+                if let [r, g, b] = values[..] {
+                    rgb.push([r, g, b]);
+                }
+            }
+        }
+        if !(2..=256).contains(&size) || rgb.len() != size * size * size {
+            return Err("This is not a 3D .cube table".to_owned());
+        }
+        Ok(Lut { size, rgb })
+    }
+}
+
+/// Ready-made looks: a name, a grade, and whether the picture goes grey or sepia with a
+/// vignette of some strength.
+pub const FILTERS: [(&str, ColorGrade, bool, bool, f32); 8] = [
+    ("None", ColorGrade { brightness: 0.0, contrast: 0.0, saturation: 0.0, temperature: 0.0, exposure: 0.0 }, false, false, 0.0),
+    ("Vivid", ColorGrade { brightness: 0.0, contrast: 0.18, saturation: 0.35, temperature: 0.0, exposure: 0.05 }, false, false, 0.0),
+    ("Warm", ColorGrade { brightness: 0.02, contrast: 0.05, saturation: 0.1, temperature: 0.45, exposure: 0.0 }, false, false, 0.0),
+    ("Cool", ColorGrade { brightness: 0.0, contrast: 0.08, saturation: -0.05, temperature: -0.45, exposure: 0.0 }, false, false, 0.0),
+    ("Faded", ColorGrade { brightness: 0.12, contrast: -0.3, saturation: -0.3, temperature: 0.1, exposure: 0.0 }, false, false, 0.15),
+    ("Mono", ColorGrade { brightness: 0.0, contrast: 0.1, saturation: 0.0, temperature: 0.0, exposure: 0.0 }, true, false, 0.0),
+    ("Noir", ColorGrade { brightness: -0.05, contrast: 0.45, saturation: 0.0, temperature: 0.0, exposure: -0.1 }, true, false, 0.55),
+    ("Vintage", ColorGrade { brightness: 0.05, contrast: -0.1, saturation: -0.2, temperature: 0.2, exposure: 0.0 }, false, true, 0.35),
+];
+
 /// Non-destructive per-clip visual effects.
 #[derive(Clone, Copy, PartialEq, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -301,148 +358,7 @@ pub fn load_photo(file: &Path, max_size: Option<(u32, u32)>) -> Result<(usize, u
     }
 }
 
-/// Applies color correction and visual effects in place to an RGBA buffer.
-pub fn apply_grade_and_effects(
-    rgba: &mut [u8],
-    w: usize,
-    h: usize,
-    grade: &ColorGrade,
-    fx: &Effects,
-) {
-    if rgba.len() < w * h * 4 || (grade.is_neutral() && !fx.changes_pixels()) {
-        return;
-    }
-
-    if fx.blur >= 0.5 {
-        let radius = (fx.blur.round() as usize).clamp(1, 12);
-        box_blur_rgba(rgba, w, h, radius);
-    } else if fx.sharpen > 1e-3 {
-        let mut blurred = rgba.to_vec();
-        box_blur_rgba(&mut blurred, w, h, 1);
-        let amount = fx.sharpen * 1.6;
-        for (p, b) in rgba.chunks_exact_mut(4).zip(blurred.chunks_exact(4)) {
-            for c in 0..3 {
-                let v = p[c] as f32 + (p[c] as f32 - b[c] as f32) * amount;
-                p[c] = v.clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
-
-    let exp_mul = 2.0f32.powf(grade.exposure);
-    let contrast_mul = 1.0 + grade.contrast;
-    let bright_add = grade.brightness * 0.5;
-    let sat_mul = (1.0 + grade.saturation).max(0.0);
-    let temp_r = 1.0 + grade.temperature * 0.18;
-    let temp_b = 1.0 - grade.temperature * 0.18;
-    let has_vignette = fx.vignette > 1e-4;
-    let inv_w = 1.0 / w.max(1) as f32;
-    let inv_h = 1.0 / h.max(1) as f32;
-
-    for y in 0..h {
-        let ny = (y as f32 + 0.5) * inv_h * 2.0 - 1.0;
-        let ny2 = ny * ny;
-        let row = y * w * 4;
-        for x in 0..w {
-            let i = row + x * 4;
-            let mut r = rgba[i] as f32 / 255.0;
-            let mut g = rgba[i + 1] as f32 / 255.0;
-            let mut b = rgba[i + 2] as f32 / 255.0;
-
-            r = ((r * exp_mul - 0.5) * contrast_mul + 0.5 + bright_add) * temp_r;
-            g = (g * exp_mul - 0.5) * contrast_mul + 0.5 + bright_add;
-            b = ((b * exp_mul - 0.5) * contrast_mul + 0.5 + bright_add) * temp_b;
-
-            if (sat_mul - 1.0).abs() > 1e-4 {
-                let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                r = luma + (r - luma) * sat_mul;
-                g = luma + (g - luma) * sat_mul;
-                b = luma + (b - luma) * sat_mul;
-            }
-
-            if fx.grayscale {
-                let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                (r, g, b) = (luma, luma, luma);
-            }
-            if fx.sepia {
-                let sr = (r * 0.393 + g * 0.769 + b * 0.189).min(1.0);
-                let sg = (r * 0.349 + g * 0.686 + b * 0.168).min(1.0);
-                let sb = (r * 0.272 + g * 0.534 + b * 0.131).min(1.0);
-                (r, g, b) = (sr, sg, sb);
-            }
-            if has_vignette {
-                let nx = (x as f32 + 0.5) * inv_w * 2.0 - 1.0;
-                let dist2 = (nx * nx + ny2) * 0.5;
-                let vig = (1.0 - dist2 * fx.vignette * 1.15).clamp(0.0, 1.0);
-                r *= vig;
-                g *= vig;
-                b *= vig;
-            }
-
-            rgba[i] = (r.clamp(0.0, 1.0) * 255.0) as u8;
-            rgba[i + 1] = (g.clamp(0.0, 1.0) * 255.0) as u8;
-            rgba[i + 2] = (b.clamp(0.0, 1.0) * 255.0) as u8;
-        }
-    }
-}
-
-/// Separable horizontal + vertical box blur on RGBA pixels.
-fn box_blur_rgba(rgba: &mut [u8], w: usize, h: usize, radius: usize) {
-    if w == 0 || h == 0 || radius == 0 {
-        return;
-    }
-    let mut temp = vec![0u8; w * h * 4];
-    let diam = (radius * 2 + 1) as u32;
-    for y in 0..h {
-        let row = y * w;
-        let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
-        for dx in -(radius as isize)..=(radius as isize) {
-            let sx = dx.clamp(0, (w - 1) as isize) as usize;
-            let i = (row + sx) * 4;
-            sr += rgba[i] as u32;
-            sg += rgba[i + 1] as u32;
-            sb += rgba[i + 2] as u32;
-        }
-        for x in 0..w {
-            let o = (row + x) * 4;
-            temp[o] = (sr / diam) as u8;
-            temp[o + 1] = (sg / diam) as u8;
-            temp[o + 2] = (sb / diam) as u8;
-            temp[o + 3] = 255;
-            let add_x = (x + radius + 1).min(w - 1);
-            let sub_x = x.saturating_sub(radius);
-            let ia = (row + add_x) * 4;
-            let is = (row + sub_x) * 4;
-            sr = sr + rgba[ia] as u32 - rgba[is] as u32;
-            sg = sg + rgba[ia + 1] as u32 - rgba[is + 1] as u32;
-            sb = sb + rgba[ia + 2] as u32 - rgba[is + 2] as u32;
-        }
-    }
-    for x in 0..w {
-        let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
-        for dy in -(radius as isize)..=(radius as isize) {
-            let sy = dy.clamp(0, (h - 1) as isize) as usize;
-            let i = (sy * w + x) * 4;
-            sr += temp[i] as u32;
-            sg += temp[i + 1] as u32;
-            sb += temp[i + 2] as u32;
-        }
-        for y in 0..h {
-            let o = (y * w + x) * 4;
-            rgba[o] = (sr / diam) as u8;
-            rgba[o + 1] = (sg / diam) as u8;
-            rgba[o + 2] = (sb / diam) as u8;
-            let add_y = (y + radius + 1).min(h - 1);
-            let sub_y = y.saturating_sub(radius);
-            let ia = (add_y * w + x) * 4;
-            let is = (sub_y * w + x) * 4;
-            sr = sr + temp[ia] as u32 - temp[is] as u32;
-            sg = sg + temp[ia + 1] as u32 - temp[is + 1] as u32;
-            sb = sb + temp[ia + 2] as u32 - temp[is + 2] as u32;
-        }
-    }
-}
-
-/// Renders a `TextOverlay` onto an RGBA canvas using GDI Segoe UI.
+/// Renders a `TextOverlay` onto an RGBA canvas through GDI, in the overlay's font.
 pub fn composite_text(rgba: &mut [u8], w: usize, h: usize, overlay: &TextOverlay) {
     if overlay.text.trim().is_empty() || overlay.opacity <= 1e-3 || w == 0 || h == 0 {
         return;
@@ -643,17 +559,16 @@ mod tests {
     }
 
     #[test]
-    fn color_grade_and_effects_modify_pixels() {
-        let buf = vec![100, 150, 200, 255, 100, 150, 200, 255, 100, 150, 200, 255, 100, 150, 200, 255];
-        let mut gray = buf.clone();
-        apply_grade_and_effects(&mut gray, 2, 2, &ColorGrade::default(), &Effects { grayscale: true, ..Default::default() });
-        assert_eq!(gray[0], gray[1]);
-        assert_eq!(gray[1], gray[2]);
+    fn a_cube_file_is_read_red_first() {
+        let cube = "TITLE \"half\"\n# a comment\nLUT_3D_SIZE 2\nDOMAIN_MIN 0 0 0\n0 0 0\n0.5 0 0\n0 0.5 0\n0.5 0.5 0\n0 0 0.5\n0.5 0 0.5\n0 0.5 0.5\n0.5 0.5 0.5\n";
+        let lut = Lut::parse_cube(cube).unwrap();
+        assert_eq!((lut.size, lut.rgb[1], lut.rgb[7]), (2, [0.5, 0.0, 0.0], [0.5, 0.5, 0.5]));
+        assert!(Lut::parse_cube("LUT_1D_SIZE 2\n0 0 0\n1 1 1\n").is_err());
+        assert!(Lut::parse_cube("LUT_3D_SIZE 2\n0 0 0\n").is_err());
+    }
 
-        let mut bright = buf.clone();
-        apply_grade_and_effects(&mut bright, 2, 2, &ColorGrade { brightness: 0.5, ..Default::default() }, &Effects::default());
-        assert!(bright[0] > buf[0]);
-
+    #[test]
+    fn fades_show_less_of_a_clip_at_its_ends() {
         let fades = Effects { fade_in: 2.0, fade_out: 1.0, ..Default::default() };
         assert_eq!((fades.fade_at(0.0, 5.0), fades.fade_at(1.0, 5.0), fades.fade_at(3.0, 5.0), fades.fade_at(4.5, 5.0)), (0.0, 0.5, 1.0, 0.5));
     }

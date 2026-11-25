@@ -91,11 +91,17 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [ ] Decoding through FFmpeg (separate LGPL DLLs); files are still read by Windows'
       decoders
 - [x] Playing with sound (Space), the pictures following the sound's clock
+- [x] The sound is mixed as it plays: a change of volume, a mute, a fade or a trim is
+      heard at once, without stopping
 - [x] Save the picture under the playhead as a PNG
 
 ## Inspector
 
-- [x] Colour: brightness, contrast, saturation, temperature, exposure, and reset
+- [x] Colour: brightness, contrast, saturation, temperature, exposure, and reset,
+      worked out on the graphics card with the effects
+- [x] Filters: Vivid, Warm, Cool, Faded, Mono, Noir and Vintage
+- [x] Look-up tables: a 3D `.cube` file on any video or photo clip, at a strength of
+      its own
 - [x] Effects: grayscale, sepia, vignette, blur, sharpen, fade in, fade out, and reset
 - [x] Text: the words, font, size, colour, bold, left, centre or right, position,
       opacity, a box behind it, an outline of any width and colour, and a shadow
@@ -106,7 +112,12 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       and shown as marks on the clip; they stay with the picture when it is trimmed
 - [x] Transitions between two clips that meet on a track: dissolve, fade through,
       wipe and slide, over a length of their own, centred on the cut
-- [x] Sound: volume and mute of a video clip and of an audio clip
+- [x] Sound: volume and mute of a video clip and of an audio clip, and the volume of
+      each audio track
+- [x] Waveforms on audio clips
+- [x] Every sound track of a file: a video's sound plays them all, and detaching it
+      puts each on an audio track of its own (a Kaleido recording's microphone and
+      desktop sound)
 
 ## Export
 

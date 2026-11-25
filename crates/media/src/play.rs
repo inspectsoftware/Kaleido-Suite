@@ -2,6 +2,7 @@
 //! Keeps a persistent low-latency WASAPI render stream alive while active so
 //! pressing Play outputs audio immediately without Windows stream-start fade-in,
 //! and publishes an atomic playback clock so video stays in lockstep with audio.
+use crate::mix::Voice;
 use kaleido_engine::SAMPLE_RATE as RATE;
 use std::{
     sync::{
@@ -102,21 +103,21 @@ impl AudioClock {
     }
 }
 
-struct PlayCmd {
-    token: u64,
-    samples: Arc<[[f32; 2]]>,
-    start_frame: usize,
+enum Cmd {
+    Play { token: u64, voices: Arc<[Voice]>, start_frame: usize, end_frame: usize },
+    Mix { voices: Arc<[Voice]>, end_frame: usize },
+    Silence,
 }
 
 enum StreamState {
     Paused,
-    Playing { token: u64, samples: Arc<[[f32; 2]]>, start_frame: usize, pos: f64 },
+    Playing { token: u64, voices: Arc<[Voice]>, start_frame: usize, end_frame: usize, pos: f64 },
 }
 
 /// Persistent WASAPI audio output stream for instant-start, clock-synced Suite playback.
 pub struct AudioPlayer {
     stop: Arc<AtomicBool>,
-    pending: Arc<Mutex<Option<Option<PlayCmd>>>>,
+    pending: Arc<Mutex<Vec<Cmd>>>,
     clock: Arc<AudioClock>,
     thread: Option<JoinHandle<()>>,
 }
@@ -125,7 +126,7 @@ impl AudioPlayer {
     /// Starts the persistent WASAPI output thread in a warm paused state.
     pub fn new(clock: Arc<AudioClock>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let pending = Arc::new(Mutex::new(None));
+        let pending = Arc::new(Mutex::new(Vec::new()));
         let stop_flag = stop.clone();
         let pending_bg = pending.clone();
         let clock_bg = clock.clone();
@@ -138,10 +139,21 @@ impl AudioPlayer {
         Self { stop, pending, clock, thread }
     }
 
-    /// Immediately switches playback to `samples` at `start_frame` on the already-open stream.
-    pub fn play(&self, token: u64, samples: Arc<[[f32; 2]]>, start_frame: usize) {
-        if let Ok(mut guard) = self.pending.lock() {
-            *guard = Some(Some(PlayCmd { token, samples, start_frame }));
+    /// Plays `voices` from timeline frame `start_frame` until `end_frame`, on the
+    /// stream that is already open.
+    pub fn play(&self, token: u64, voices: Arc<[Voice]>, start_frame: usize, end_frame: usize) {
+        self.send(Cmd::Play { token, voices, start_frame, end_frame });
+    }
+
+    /// Goes on playing from where it is, with `voices` in place of the ones it had: a
+    /// change of volume, a mute or a trim is heard within a few milliseconds.
+    pub fn remix(&self, voices: Arc<[Voice]>, end_frame: usize) {
+        self.send(Cmd::Mix { voices, end_frame });
+    }
+
+    fn send(&self, cmd: Cmd) {
+        if let Ok(mut queue) = self.pending.lock() {
+            queue.push(cmd);
         }
     }
 
@@ -153,9 +165,7 @@ impl AudioPlayer {
 
     /// Silences the WASAPI stream without clearing `clock` (used when switching to silent/muted playback).
     pub fn silence(&self) {
-        if let Ok(mut guard) = self.pending.lock() {
-            *guard = Some(None);
-        }
+        self.send(Cmd::Silence);
     }
 
     /// Returns true if the background WASAPI thread is still running.
@@ -191,10 +201,13 @@ unsafe fn write_frames(
         for i in 0..frames {
             let frame = match state {
                 StreamState::Paused => [0.0f32, 0.0f32],
-                StreamState::Playing { samples, pos, .. } => {
-                    let idx = *pos as usize;
+                StreamState::Playing { voices, pos, .. } => {
+                    let frame = *pos as usize;
                     *pos += step;
-                    if idx < samples.len() { samples[idx] } else { [0.0, 0.0] }
+                    voices.iter().fold([0.0, 0.0], |sum, voice| {
+                        let s = voice.at_frame(frame);
+                        [sum[0] + s[0], sum[1] + s[1]]
+                    })
                 }
             };
             let base = ptr.add(i * out_channels * bytes_per_sample);
@@ -222,7 +235,7 @@ unsafe fn write_frames(
 }
 
 fn run_playback(
-    pending: &Mutex<Option<Option<PlayCmd>>>,
+    pending: &Mutex<Vec<Cmd>>,
     clock: &AudioClock,
     stop: &AtomicBool,
 ) -> windows::core::Result<()> {
@@ -266,17 +279,16 @@ fn run_playback(
         client.Start()?;
 
         while !stop.load(Ordering::Relaxed) {
-            if let Ok(mut guard) = pending.lock() {
-                if let Some(cmd) = guard.take() {
-                    state = match cmd {
-                        Some(play) => StreamState::Playing {
-                            token: play.token,
-                            samples: play.samples,
-                            start_frame: play.start_frame,
-                            pos: play.start_frame as f64,
-                        },
-                        None => StreamState::Paused,
-                    };
+            let commands = pending.lock().map(|mut queue| std::mem::take(&mut *queue)).unwrap_or_default();
+            for cmd in commands {
+                match cmd {
+                    Cmd::Play { token, voices, start_frame, end_frame } => state = StreamState::Playing { token, voices, start_frame, end_frame, pos: start_frame as f64 },
+                    Cmd::Mix { voices: new, end_frame: new_end } => {
+                        if let StreamState::Playing { voices, end_frame, .. } = &mut state {
+                            (*voices, *end_frame) = (new, new_end);
+                        }
+                    }
+                    Cmd::Silence => state = StreamState::Paused,
                 }
             }
             let padding = client.GetCurrentPadding()? as usize;
@@ -299,10 +311,10 @@ fn run_playback(
                     } else {
                         0
                     };
-                    if let StreamState::Playing { token, samples, start_frame, pos } = &state {
+                    if let StreamState::Playing { token, start_frame, end_frame, pos, .. } = &state {
                         let buffered = padding + written;
                         let heard = (*pos - buffered as f64 * step).max(*start_frame as f64);
-                        if heard >= samples.len() as f64 {
+                        if heard >= *end_frame as f64 {
                             clock.set_finished(*token);
                             state = StreamState::Paused;
                         } else {

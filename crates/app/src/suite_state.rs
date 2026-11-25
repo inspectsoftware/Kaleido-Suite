@@ -229,7 +229,7 @@ pub struct History {
 
 const UNDO_STEPS: usize = 200;
 const PROJECT_FORMAT: &str = "kaleido-suite-project";
-const PROJECT_VERSION: u64 = 4;
+const PROJECT_VERSION: u64 = 5;
 
 /// One project: its media bin, timeline, playhead and export settings, in a tab of its
 /// own and kept in a file of its own.
@@ -391,6 +391,7 @@ impl SuiteProject {
                 MediaKind::Video => has_audio,
                 MediaKind::Photo => false,
             },
+            audio_tracks: 1,
         });
         id
     }
@@ -415,7 +416,7 @@ impl SuiteProject {
                 if !self.doc.audio[index].is_free(start, len, &[]) {
                     index = self.doc.free_track(TrackKind::Audio, index, start, len);
                 }
-                let clip = AudioClip { id, path: asset.path, name: asset.name, timeline_start: start, source_start: 0, duration: len, max_source_duration: asset.duration, volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0 };
+                let clip = AudioClip { id, path: asset.path, stream: 0, name: asset.name, timeline_start: start, source_start: 0, duration: len, max_source_duration: asset.duration, volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0 };
                 self.doc.audio[index].clips.push(clip);
                 self.doc.audio[index].clips.sort_by_key(|c| c.timeline_start);
                 self.select(Selection::Audio(id));
@@ -440,6 +441,8 @@ impl SuiteProject {
                     transform: Transform::default(),
                     keys: Vec::new(),
                     transition: None,
+                    lut: None,
+                    lut_strength: 1.0,
                 };
                 let mut index = track.min(self.doc.video.len() - 1);
                 if index == 0 {
@@ -496,34 +499,42 @@ impl SuiteProject {
         split
     }
 
-    /// Detaches the sound of the selected video clip onto the first audio track with room
-    /// for it, made if need be.
+    /// Detaches the sound of the selected video clip onto audio tracks with room for it,
+    /// one clip for each sound track of its file, made if need be.
     pub fn detach_audio(&mut self) -> bool {
         let Some(Selection::Video(id)) = self.selected() else { return false };
         let Some(clip) = self.doc.video_clips().find(|c| c.id == id).cloned() else { return false };
         if clip.is_photo || !clip.audio_linked {
             return false;
         }
-        let audio_id = self.doc.alloc_id();
-        let index = self.doc.free_track(TrackKind::Audio, 0, clip.timeline_start, clip.duration);
-        self.doc.audio[index].clips.push(AudioClip {
-            id: audio_id,
-            path: clip.path,
-            name: format!("{} (Audio)", clip.name),
-            timeline_start: clip.timeline_start,
-            source_start: clip.source_start,
-            duration: clip.duration,
-            max_source_duration: clip.max_source_duration,
-            volume: clip.volume,
-            muted: clip.muted,
-            fade_in: clip.effects.fade_in,
-            fade_out: clip.effects.fade_out,
-        });
-        self.doc.audio[index].clips.sort_by_key(|c| c.timeline_start);
+        let streams = self.doc.media.iter().find(|m| m.id == clip.asset_id).map_or(1, |m| m.audio_tracks.max(1)) as usize;
+        let mut detached = Vec::new();
+        let mut index = 0;
+        for stream in 0..streams {
+            let audio_id = self.doc.alloc_id();
+            index = self.doc.free_track(TrackKind::Audio, index, clip.timeline_start, clip.duration);
+            let name = if streams > 1 { format!("{} (Sound {})", clip.name, stream + 1) } else { format!("{} (Audio)", clip.name) };
+            self.doc.audio[index].clips.push(AudioClip {
+                id: audio_id,
+                path: clip.path.clone(),
+                stream,
+                name,
+                timeline_start: clip.timeline_start,
+                source_start: clip.source_start,
+                duration: clip.duration,
+                max_source_duration: clip.max_source_duration,
+                volume: clip.volume,
+                muted: clip.muted,
+                fade_in: clip.effects.fade_in,
+                fade_out: clip.effects.fade_out,
+            });
+            self.doc.audio[index].clips.sort_by_key(|c| c.timeline_start);
+            detached.push(Selection::Audio(audio_id));
+        }
         if let Some(video) = self.doc.video_clip_mut(id) {
             video.audio_linked = false;
         }
-        self.select(Selection::Audio(audio_id));
+        self.selection = detached;
         true
     }
 
@@ -593,7 +604,7 @@ impl SuiteProject {
     /// What reading a file found: its length, picture size, frame rate and whether it
     /// has sound. A clip that played the whole file grows or shrinks to its real length;
     /// a trimmed one keeps its trim. The timeline takes the frame rate of its only video.
-    pub fn learn_file(&mut self, path: &Path, length: Option<Ticks>, size: (u32, u32), fps: f32, has_audio: bool) {
+    pub fn learn_file(&mut self, path: &Path, length: Option<Ticks>, size: (u32, u32), fps: f32, audio_tracks: u32) {
         self.learn(|doc| {
             if let Some(asset) = doc.media.iter_mut().find(|m| m.path == path) {
                 if let Some(length) = length {
@@ -603,7 +614,8 @@ impl SuiteProject {
                     asset.size = size;
                 }
                 asset.fps = fps;
-                asset.has_audio = has_audio;
+                asset.has_audio = audio_tracks > 0;
+                asset.audio_tracks = audio_tracks.max(1);
             }
             let videos: Vec<&Path> = doc.video_clips().filter(|c| !c.is_photo).map(|c| c.path.as_path()).take(2).collect();
             if fps > 0.0 && videos == [path] {
@@ -662,22 +674,25 @@ impl SuiteProject {
             .iter()
             .enumerate()
             .filter(|(_, t)| !t.hidden)
-            .flat_map(|(track, t)| t.clips.iter().map(move |c| (track, t.muted, c)))
-            .map(|(track, track_muted, c)| VideoClipSpec {
+            .flat_map(|(track, t)| t.clips.iter().map(move |c| (track, t, c)))
+            .map(|(track, on, c)| VideoClipSpec {
                 path: c.path.clone(),
                 is_photo: c.is_photo,
                 timeline_start: secs(c.timeline_start),
                 source_start: secs(c.source_start),
                 duration: secs(c.duration),
                 audio_linked: c.audio_linked,
-                volume: c.volume,
-                muted: c.muted || track_muted,
+                volume: c.volume * on.volume,
+                muted: c.muted || on.muted,
                 grade: c.grade,
                 effects: c.effects,
                 transform: c.transform,
                 track,
                 keys: c.motion_keys(),
                 transition: c.transition.map(|t| (t.kind, secs(t.len))),
+                lut: c.lut.clone(),
+                lut_strength: c.lut_strength,
+                audio_streams: self.doc.media.iter().find(|m| m.id == c.asset_id).map_or(1, |m| m.audio_tracks as usize),
             })
             .collect();
         let audio_clips = self
@@ -685,13 +700,14 @@ impl SuiteProject {
             .audio
             .iter()
             .filter(|t| !t.muted)
-            .flat_map(|t| &t.clips)
-            .map(|c| AudioClipSpec {
+            .flat_map(|t| t.clips.iter().map(move |c| (t.volume, c)))
+            .map(|(track_volume, c)| AudioClipSpec {
                 path: c.path.clone(),
+                stream: c.stream,
                 timeline_start: secs(c.timeline_start),
                 source_start: secs(c.source_start),
                 duration: secs(c.duration),
-                volume: c.volume,
+                volume: c.volume * track_volume,
                 muted: c.muted,
                 fade_in: c.fade_in,
                 fade_out: c.fade_out,
@@ -766,6 +782,8 @@ pub struct SuiteState {
     pub snapping: bool,
     /// Files that could not be read when they were last looked for.
     pub missing: HashSet<PathBuf>,
+    /// How loud each file's sound tracks are, a hundred times a second.
+    pub waveforms: HashMap<(PathBuf, usize), std::sync::Arc<[f32]>>,
     pub renaming: Option<usize>,
     pub projects_list: Option<Vec<SavedProject>>,
     /// Export modal open state.
@@ -801,6 +819,7 @@ impl SuiteState {
             drag: None,
             snapping: true,
             missing: HashSet::new(),
+            waveforms: HashMap::new(),
             renaming: None,
             projects_list: None,
             export_open: false,
@@ -1140,6 +1159,23 @@ mod tests {
     }
 
     #[test]
+    fn every_sound_track_of_a_file_is_detached_and_heard() {
+        let mut st = state();
+        let clip = PathBuf::from("recording.mp4");
+        let a = st.add_media(clip.clone(), Some(3.0), (1920, 1080), 30.0, true);
+        let v = st.add_asset_to_timeline(a, Some(0)).unwrap();
+        st.project_mut().learn_file(&clip, Some(s(3.0)), (1920, 1080), 30.0, 2);
+        assert_eq!(st.to_timeline_spec().video_clips[0].audio_streams, 2);
+        st.project_mut().select(Selection::Video(v));
+        assert!(st.detach_audio());
+        let doc = &st.project().doc;
+        assert_eq!(doc.audio.iter().map(|t| t.clips.iter().map(|c| c.stream).collect::<Vec<_>>()).collect::<Vec<_>>(), [vec![0], vec![1]]);
+        assert_eq!(st.project().selection.len(), 2);
+        st.project_mut().doc.audio[1].volume = 0.5;
+        assert_eq!(st.to_timeline_spec().audio_clips.iter().map(|c| (c.stream, c.volume)).collect::<Vec<_>>(), [(0, 1.0), (1, 0.5)]);
+    }
+
+    #[test]
     fn a_muted_track_is_not_heard() {
         let mut st = state();
         let song = st.add_media(PathBuf::from("song.wav"), Some(3.0), (0, 0), 0.0, true);
@@ -1310,8 +1346,8 @@ mod tests {
         let proj = st.project_mut();
         proj.doc.audio[0].clips[0].duration = s(3.0);
 
-        proj.learn_file(&clip, Some(s(20.0)), (3840, 2160), 25.0, true);
-        proj.learn_file(Path::new("song.wav"), Some(s(7.0)), (0, 0), 0.0, true);
+        proj.learn_file(&clip, Some(s(20.0)), (3840, 2160), 25.0, 2);
+        proj.learn_file(Path::new("song.wav"), Some(s(7.0)), (0, 0), 0.0, 1);
         assert_eq!(proj.doc.rate, Rate { num: 25, den: 1 });
         assert_eq!(proj.doc.video[0].clips[0].duration, s(20.0), "the video clip held the whole file");
         assert_eq!(proj.doc.audio_clips().map(|c| (c.duration, c.max_source_duration)).collect::<Vec<_>>(), [(s(3.0), s(20.0)), (s(7.0), s(7.0))]);
@@ -1376,7 +1412,7 @@ mod tests {
         assert_eq!(project.doc.video[0].clips[0].id, 2);
         assert_eq!(project.doc.audio.iter().map(|t| t.clips.len()).collect::<Vec<_>>(), [1, 1], "overlapping sounds get a track each");
         assert!(project.save(&folder).unwrap(), "it is written again in the new form");
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 4"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 5"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

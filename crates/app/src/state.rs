@@ -9,6 +9,7 @@ pub enum Action {
     ImportMedia,
     LoadMedia(PathBuf),
     Relink(u64),
+    PickLut(u64),
     PickExportFolder,
     StartExport,
     CancelExport,

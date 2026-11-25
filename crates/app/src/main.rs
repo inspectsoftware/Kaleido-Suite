@@ -159,6 +159,20 @@ impl App {
                         }
                     }
                 }
+                Action::PickLut(clip) => {
+                    if let Some(table) = win::pick_lut() {
+                        match kaleido_suite_media::fx::Lut::read_cube(&table) {
+                            Ok(_) => {
+                                if let Some(video) = self.state.suite.project_mut().doc.video_clip_mut(clip) {
+                                    video.lut = Some(table);
+                                    video.lut_strength = 1.0;
+                                }
+                                self.state.suite.mark_dirty();
+                            }
+                            Err(why) => self.state.say(why, true),
+                        }
+                    }
+                }
                 Action::PickExportFolder => {
                     let state = &mut self.state;
                     if let Some(folder) = win::pick_folder(&state.suite.project().export.folder) {
@@ -303,6 +317,9 @@ mod shots {
         main.clips[0].set_transform_at(doc::ticks(7.0), kaleido_suite_media::fx::Transform { scale: 1.4, ..Default::default() });
         main.clips[1].transition = Some(doc::Transition { kind: kaleido_suite_media::motion::TransitionKind::Dissolve, len: doc::SECOND });
         state.suite.missing.insert(PathBuf::from("D:\\Videos\\Kaleido\\Cover.png"));
+        let beat: std::sync::Arc<[f32]> = (0..900).map(|i| ((i as f32 * 0.21).sin() * (i as f32 * 0.013).cos()).abs() * 0.9).collect();
+        state.suite.waveforms.insert((PathBuf::from("D:\\Music\\Night Drive.mp3"), 0), beat);
+        state.suite.project_mut().doc.audio[1].volume = 0.7;
         state
     }
 
