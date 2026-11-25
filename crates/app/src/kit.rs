@@ -73,6 +73,7 @@ pub mod ico {
     pub const SOUND: &str = "\u{E767}";
     pub const MUTED: &str = "\u{E74F}";
     pub const LINK: &str = "\u{E71B}";
+    pub const SCOPES: &str = "\u{E9D9}";
     pub const PREVIOUS: &str = "\u{E892}";
     pub const NEXT: &str = "\u{E893}";
     /// Not a glyph: `button` paints a red record dot for this.

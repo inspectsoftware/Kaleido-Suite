@@ -93,10 +93,15 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [ ] Nested sequences, several sequences a project
 - [ ] Proxies
 - [ ] Docking panels and shortcuts of one's own
-- [ ] Scopes
-- [ ] An audio mixer with buses and loudness
+- [x] Scopes: a luma waveform, a vectorscope and an RGB histogram of the picture at
+      the playhead, in place of the inspector
+- [x] Loudness: the mix measured as streaming sites and broadcasters do (EBU R128,
+      integrated, with its peak), and an export brought to -14, -16 or -23 LUFS without
+      passing -1 dBFS
+- [ ] An audio mixer with buses
 - [ ] ProRes and DNxHR (need FFmpeg)
-- [ ] EDL and OTIO
+- [x] EDL (CMX 3600, the main track and the first audio track) and OpenTimelineIO
+      (every video and audio track, with gaps and markers), for other editors
 - [ ] Multicam
 
 ## Preview

@@ -127,6 +127,9 @@ pub struct ExportUiState {
     pub codec: usize,
     pub format: usize,
     pub fps: usize,
+    /// The loudness, in LUFS, the export's sound is brought to; None leaves it as mixed.
+    #[serde(default)]
+    pub loudness: Option<f32>,
 }
 
 impl ExportUiState {
@@ -144,6 +147,7 @@ impl ExportUiState {
             codec: 0,
             format: 0,
             fps: 2,
+            loudness: None,
         }
     }
 
@@ -207,6 +211,7 @@ impl ExportUiState {
             codec,
             format: self.format(),
             fps: self.fps_value(),
+            loudness_target: self.loudness,
         }
     }
 }
@@ -935,6 +940,12 @@ pub struct SuiteState {
     pub jobs: Vec<ExportJob>,
     pub jobs_open: bool,
     pub jobs_anchor: eframe::egui::Pos2,
+    /// Whether the scopes take the inspector's place.
+    pub scopes_open: bool,
+    /// The waveform, vectorscope and histogram of the last preview picture.
+    pub scopes: Option<[eframe::egui::TextureHandle; 3]>,
+    /// The last mix measured: its sound's fingerprint and its loudness.
+    pub measured: Option<(u64, kaleido_suite_media::loudness::Loudness)>,
     next_job: u64,
     /// Current rendered preview frame texture + generation counter to trigger re-render.
     pub preview: Option<eframe::egui::TextureHandle>,
@@ -971,6 +982,9 @@ impl SuiteState {
             export_open: false,
             jobs: Vec::new(),
             jobs_open: false,
+            measured: None,
+            scopes_open: false,
+            scopes: None,
             jobs_anchor: eframe::egui::Pos2::ZERO,
             next_job: 1,
             preview: None,

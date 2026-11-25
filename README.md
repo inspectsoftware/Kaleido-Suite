@@ -36,6 +36,8 @@ Library, which gains an "Open in Kaleido Suite" button in its next release.
 - **Text.** Overlays with their own font, size, colour, weight, alignment, position,
   opacity, box, outline and shadow, coming on and going off with a fade, rise, pop or
   typewriter.
+- **Measure and hand over.** Scopes, loudness measured and normalized on export
+  (EBU R128), and EDL and OpenTimelineIO files for other editors.
 - **Professional trims.** Roll, slip and slide, timecode with drop frames, J/K/L,
   and markers.
 - **Beats.** A song's beats are found on the PC and marked on its clips, and clips

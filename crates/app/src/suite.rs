@@ -12,12 +12,14 @@ use eframe::egui::*;
 use kaleido_engine::{Codec, RateControl};
 use kaleido_suite_media::{
     export::{
-        ExportConfig, TimelineSpec, Renderer, export_still_frame, export_timeline,
+        ExportConfig, TimelineSpec, Renderer, export_still_frame, export_timeline, mix_timeline_audio_cached,
     },
     fx::{Background, Blend, ColorGrade, Effects, FILTERS, FONTS, TextAlign, TextMotion, Transform, load_photo},
     motion::{Ease, SpeedCurve, TransitionKind},
     beats::beats,
+    loudness::{Loudness, measure},
     mix::{SoundCache, Voice, peaks, sound, voices},
+    scopes::{histogram, vectorscope, waveform},
     play::{AudioClock, AudioClockState, AudioPlayer},
 };
 use std::{
@@ -34,7 +36,7 @@ type Picture = (usize, usize, Vec<u8>);
 
 pub enum SuiteAsk {
     LoadAsset(PathBuf),
-    RenderPreview { t: f32, exact: bool, timeline: TimelineSpec, size: (usize, usize) },
+    RenderPreview { t: f32, exact: bool, timeline: TimelineSpec, size: (usize, usize), scopes: bool },
     Export { job: u64, timeline: TimelineSpec, config: ExportConfig, at_secs: f32, cancel: Arc<AtomicBool> },
     ExportFrame { timeline: TimelineSpec, at_secs: f32, width: u32, height: u32, output: PathBuf, jpeg: bool },
 }
@@ -46,6 +48,7 @@ pub enum AudioAsk {
     /// Goes on playing with the timeline's sound as it now is.
     Remix { timeline: TimelineSpec },
     FindBeats(PathBuf),
+    Measure(TimelineSpec),
     Pause,
 }
 
@@ -53,7 +56,8 @@ pub enum SuiteFound {
     AssetLoaded { path: PathBuf, found: bool, duration: Option<f32>, size: (u32, u32), fps: f32, audio_tracks: u32, thumb: Option<Picture> },
     Peaks { path: PathBuf, stream: usize, peaks: Arc<[f32]> },
     Beats { path: PathBuf, beats: Vec<f32> },
-    Preview { picture: Picture, undecodable: bool },
+    Measured(u64, Loudness),
+    Preview { picture: Picture, undecodable: bool, scopes: Option<[Picture; 3]> },
     JobProgress(u64, f32),
     JobDone(u64, Result<PathBuf, String>),
     FrameDone(Result<PathBuf, String>),
@@ -134,6 +138,11 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                             if let Some(player) = live {
                                 player.remix(voices(&timeline, &mut sounds).into(), frames(timeline.duration()));
                             }
+                        }
+                        Some(AudioAsk::Measure(timeline)) => {
+                            let found = measure(&mix_timeline_audio_cached(&timeline, &mut sounds));
+                            let _ = tx_peaks.send(SuiteFound::Measured(timeline.audio_fingerprint(), found));
+                            wake_audio();
                         }
                         Some(AudioAsk::FindBeats(path)) => {
                             let found = beats(&sound(&mut sounds, &path, 0));
@@ -250,9 +259,10 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                         let _ = tx_out.send(SuiteFound::AssetLoaded { path, found, duration, size, fps, audio_tracks, thumb });
                         wake();
                     }
-                    SuiteAsk::RenderPreview { t, exact, timeline, size: (pw, ph) } => {
+                    SuiteAsk::RenderPreview { t, exact, timeline, size: (pw, ph), scopes } => {
                         let (rgba, undecodable) = renderer.render(&timeline, t, pw, ph, exact).unwrap_or_else(|why| (vec![0; pw * ph * 4], Some(PathBuf::from(why))));
-                        let _ = tx_out.send(SuiteFound::Preview { picture: (pw, ph, rgba), undecodable: undecodable.is_some() });
+                        let scopes = scopes.then(|| [waveform(&rgba, pw, ph), vectorscope(&rgba), histogram(&rgba)]);
+                        let _ = tx_out.send(SuiteFound::Preview { picture: (pw, ph, rgba), undecodable: undecodable.is_some(), scopes });
                         wake();
                     }
                     SuiteAsk::Export { job, timeline, config, at_secs, cancel } => {
@@ -284,6 +294,7 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
             SuiteFound::Peaks { path, stream, peaks } => {
                 s.suite.waveforms.insert((path, stream), peaks);
             }
+            SuiteFound::Measured(fingerprint, found) => s.suite.measured = Some((fingerprint, found)),
             SuiteFound::Beats { path, beats } => {
                 let marks: Vec<Ticks> = beats.iter().map(|b| ticks(*b as f64)).collect();
                 for proj in &mut s.suite.projects {
@@ -310,8 +321,11 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
                     proj.learn_file(&path, length, size, fps, audio_tracks);
                 }
             }
-            SuiteFound::Preview { picture, undecodable } => {
+            SuiteFound::Preview { picture, undecodable, scopes } => {
                 s.suite.preview_undecodable = undecodable;
+                if let Some(pictures) = scopes {
+                    s.suite.scopes = Some(pictures.map(|picture| make_tex("suite-scope", picture)));
+                }
                 let image = ColorImage::from_rgba_unmultiplied([picture.0, picture.1], &picture.2);
                 match &mut s.suite.preview {
                     Some(tex) if tex.size() == image.size => tex.set_partial([0, 0], image, TextureOptions::LINEAR),
@@ -450,6 +464,7 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
             exact: s.suite.preview_exact,
             timeline: s.suite.to_timeline_spec(),
             size: (((w as f32 * fit) as usize).max(2), ((h as f32 * fit) as usize).max(2)),
+            scopes: s.suite.scopes_open,
         });
     }
 }
@@ -1093,6 +1108,10 @@ fn preview_panel(ui: &mut Ui, r: Rect, s: &mut State) {
         s.suite.project_mut().export.sync_preset_bitrate(src);
         s.suite.export_open = true;
     }
+    if icon_button(ui, row.right(34.0), "suite-scopes", ico::SCOPES).on_hover_text("Scopes: waveform, vectorscope and histogram").clicked() {
+        s.suite.scopes_open ^= true;
+        s.suite.mark_dirty();
+    }
     let frame_w = button_w(ui, ico::CAMERA, "Export frame", false);
     if button(ui, row.right(frame_w), "suite-export-frame", ico::CAMERA, "Export frame", false, Kind::Ghost)
         .on_hover_text("Save current preview frame as PNG")
@@ -1120,7 +1139,32 @@ fn preview_panel(ui: &mut Ui, r: Rect, s: &mut State) {
 }
 
 /// Top-right tile: Inspector for the selected Video/Photo, Text, or Audio clip.
+fn scopes_panel(ui: &mut Ui, r: Rect, s: &mut State) {
+    let inner = tile(ui, r, "Scopes", "", false);
+    if icon_button(ui, Rect::from_min_size(pos2(inner.right() - 28.0, r.top() + 6.0), vec2(28.0, 28.0)), "scopes-close", ico::CLOSE).on_hover_text("Back to the inspector").clicked() {
+        s.suite.scopes_open = false;
+        return;
+    }
+    let Some(scopes) = &s.suite.scopes else {
+        ui.painter().text(inner.center(), Align2::CENTER_CENTER, "The scopes show once the preview draws", f(12.5), FAINT);
+        return;
+    };
+    let names = ["Waveform", "Vectorscope", "Histogram"];
+    let mut y = inner.top();
+    let tall = (inner.height() - 3.0 * 22.0) / 3.0;
+    for (texture, name) in scopes.iter().zip(names) {
+        ui.painter().text(pos2(inner.left(), y + 9.0), Align2::LEFT_CENTER, name, f(11.5), DIM);
+        let well = Rect::from_min_size(pos2(inner.left(), y + 18.0), vec2(inner.width(), tall - 4.0));
+        ui.painter().rect_filled(well, R - 4.0, SUNK);
+        picture(ui, well.shrink(4.0), texture, 0.0);
+        y = well.bottom() + 4.0;
+    }
+}
+
 fn inspector_panel(ui: &mut Ui, r: Rect, s: &mut State) {
+    if s.suite.scopes_open {
+        return scopes_panel(ui, r, s);
+    }
     let sel = s.suite.project().selected();
     let title = match sel {
         Some(Selection::Video(_)) => "Clip Inspector",
@@ -2255,6 +2299,38 @@ fn export_modal(ui: &mut Ui, full: Rect, s: &mut State) {
             } else if !s.suite.project().export.include_video {
                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
                 ui.painter().text(r.left_center(), Align2::LEFT_CENTER, "Video disabled — timeline audio will export as 48 kHz stereo WAV.", f(12.0), DIM);
+            }
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+            ui.painter().text(r.left_center(), Align2::LEFT_CENTER, "Hand over", f(13.0), TEXT);
+            let mut hand = Row(Rect::from_min_max(pos2(field_x(r), r.top()), r.max));
+            if button(ui, hand.left(110.0), "exp-edl", "", "Save EDL", false, Kind::Ghost).on_hover_text("A CMX 3600 list of the main track and the first audio track, for any editor").clicked() {
+                s.actions.push(Action::HandOver(false));
+            }
+            if button(ui, hand.left(110.0), "exp-otio", "", "Save OTIO", false, Kind::Ghost).on_hover_text("An OpenTimelineIO file of every track, for Resolve, Premiere and others").clicked() {
+                s.actions.push(Action::HandOver(true));
+            }
+            if !s.suite.project().export.format().is_image() {
+                const TARGETS: [(&str, Option<f32>); 4] = [("As mixed", None), ("-14 LUFS · YouTube, Spotify", Some(-14.0)), ("-16 LUFS · podcasts, Apple", Some(-16.0)), ("-23 LUFS · broadcast, EBU R128", Some(-23.0))];
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+                ui.painter().text(r.left_center(), Align2::LEFT_CENTER, "Loudness", f(13.0), TEXT);
+                let names = TARGETS.map(|t| t.0);
+                let at = TARGETS.iter().position(|t| t.1 == s.suite.project().export.loudness).unwrap_or(0);
+                if let Some(pick) = dropdown(ui, Rect::from_min_size(pos2(field_x(r), r.top()), vec2(field_w(r), 32.0)), "exp-loud", &names, at) {
+                    s.suite.project_mut().export.loudness = TARGETS[pick].1;
+                }
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+                let now = match s.suite.measured.filter(|(fingerprint, _)| *fingerprint == s.suite.project().audio_fingerprint()) {
+                    Some((_, found)) => match found.integrated {
+                        Some(lufs) => format!("The mix: {lufs:.1} LUFS, peak {:.1} dBFS", found.peak),
+                        None => "The mix is silent".to_owned(),
+                    },
+                    None => "Not measured as it is now".to_owned(),
+                };
+                ui.painter().text(pos2(field_x(r), r.center().y), Align2::LEFT_CENTER, now, f(12.0), DIM);
+                let measure_r = Rect::from_min_size(pos2(r.right() - 90.0, r.top()), vec2(90.0, 28.0));
+                if button(ui, measure_r, "exp-measure", "", "Measure", false, Kind::Ghost).on_hover_text("Measures the whole mix as streaming sites do (EBU R128)").clicked() {
+                    s.actions.push(Action::MeasureLoudness);
+                }
             }
         });
         fade_scroll(child.painter(), &faded, MODAL);

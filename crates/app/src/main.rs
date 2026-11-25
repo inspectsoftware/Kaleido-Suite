@@ -8,6 +8,7 @@ use std::{
 
 mod doc;
 mod host;
+mod interchange;
 mod kit;
 mod state;
 mod suite;
@@ -158,6 +159,23 @@ impl App {
                             let _ = self.worker.tx.send(suite::SuiteAsk::LoadAsset(path));
                         }
                     }
+                }
+                Action::HandOver(otio) => {
+                    let proj = self.state.suite.project();
+                    let stem = if proj.export.name.trim().is_empty() { proj.name.clone() } else { proj.export.name.trim().to_owned() };
+                    let file = suite_state::free_path(&proj.export.folder.join(format!("{stem}.{}", if otio { "otio" } else { "edl" })));
+                    let text = if otio { interchange::otio(&proj.doc, &proj.name) } else { interchange::edl(&proj.doc, &proj.name) };
+                    let written = std::fs::create_dir_all(&proj.export.folder).and_then(|_| std::fs::write(&file, text));
+                    match written {
+                        Ok(()) => {
+                            self.state.say(format!("Saved {}", file.file_name().unwrap_or_default().to_string_lossy()), false);
+                            win::reveal(&file);
+                        }
+                        Err(why) => self.state.say(format!("Could not save {}: {why}", file.display()), true),
+                    }
+                }
+                Action::MeasureLoudness => {
+                    let _ = self.worker.audio_tx.send(suite::AudioAsk::Measure(self.state.suite.to_timeline_spec()));
                 }
                 Action::FindBeats(path) => {
                     let _ = self.worker.audio_tx.send(suite::AudioAsk::FindBeats(path));
@@ -463,8 +481,12 @@ mod shots {
                     return kit::install(ui.ctx());
                 }
                 if state.suite.preview.is_none() {
-                    let pixels = (0..180usize).flat_map(|y| (0..320usize).map(move |x| Color32::from_rgb((40 + x / 3) as u8, (50 + y / 2) as u8, 110)));
-                    state.suite.preview = Some(ui.ctx().load_texture("preview", ColorImage::new([320, 180], pixels.collect()), TextureOptions::LINEAR));
+                    let pixels: Vec<Color32> = (0..180usize).flat_map(|y| (0..320usize).map(move |x| Color32::from_rgb((40 + x / 3) as u8, (50 + y / 2) as u8, 110))).collect();
+                    let rgba: Vec<u8> = pixels.iter().flat_map(|c| c.to_array()).collect();
+                    use kaleido_suite_media::scopes::{histogram, vectorscope, waveform};
+                    let texture = |(w, h, rgba): (usize, usize, Vec<u8>)| ui.ctx().load_texture("scope", ColorImage::from_rgba_unmultiplied([w, h], &rgba), TextureOptions::LINEAR);
+                    state.suite.scopes = Some([texture(waveform(&rgba, 320, 180)), texture(vectorscope(&rgba)), texture(histogram(&rgba))]);
+                    state.suite.preview = Some(ui.ctx().load_texture("preview", ColorImage::new([320, 180], pixels), TextureOptions::LINEAR));
                 }
                 draw(ui, state);
                 state.actions.clear();
@@ -515,5 +537,11 @@ mod shots {
             suite.jobs_open = true;
         }
         shot_at(vec2(1280.0, 800.0), 1.5, "suite-exports.png");
+        {
+            let suite = &mut state.borrow_mut().suite;
+            suite.jobs_open = false;
+            suite.scopes_open = true;
+        }
+        shot_at(vec2(1280.0, 800.0), 1.5, "suite-scopes.png");
     }
 }

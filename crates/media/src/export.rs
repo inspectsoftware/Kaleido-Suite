@@ -4,6 +4,7 @@
 use crate::{
     fx::{Background, ColorGrade, Effects, Lut, TextOverlay, Transform, composite_text, load_photo},
     gpu::{Compositor, Layer, Look},
+    loudness::{gain_to, measure},
     mix::{SoundCache, mix, voices},
     motion::{Key, Shape, SpeedCurve, TransitionKind, source_offset, transform_at},
 };
@@ -57,6 +58,18 @@ pub struct ExportConfig {
     pub codec: Codec,
     pub format: ExportFormat,
     pub fps: u32,
+    /// Brings the sound to this loudness, in LUFS, without passing -1 dBFS.
+    pub loudness_target: Option<f32>,
+}
+
+/// The timeline's sound for `config`: mixed, then brought to its loudness target.
+fn mixed_for(timeline: &TimelineSpec, config: &ExportConfig) -> std::result::Result<Vec<[f32; 2]>, String> {
+    let mut mixed = mix_timeline_audio(timeline)?;
+    if let Some(target) = config.loudness_target {
+        let gain = 10f32.powf(gain_to(measure(&mixed), target) / 20.0);
+        mixed.iter_mut().for_each(|s| *s = [s[0] * gain, s[1] * gain]);
+    }
+    Ok(mixed)
 }
 
 #[derive(Clone, Debug)]
@@ -350,7 +363,7 @@ pub fn export_timeline(
 
     if !config.include_video || config.format == ExportFormat::Wav {
         progress(0.1);
-        let mixed = mix_timeline_audio(timeline)?;
+        let mixed = mixed_for(timeline, config)?;
         write_wav(&config.output_path, &mixed).map_err(|e| format!("Could not write audio file: {e}"))?;
         progress(1.0);
         return Ok(config.output_path.clone());
@@ -362,7 +375,7 @@ pub fn export_timeline(
     if config.output_path.exists() {
         return Err(format!("{} already exists", file_name(&config.output_path)));
     }
-    let mut video = OfflineVideo::create(&config.output_path, container, config.codec, (width, height), fps, config.bitrate_kbps, config.rate_control, &mix_timeline_audio(timeline)?)?;
+    let mut video = OfflineVideo::create(&config.output_path, container, config.codec, (width, height), fps, config.bitrate_kbps, config.rate_control, &mixed_for(timeline, config)?)?;
 
     let mut renderer = Renderer::default();
     for frame_idx in 0..total_frames {
@@ -518,6 +531,7 @@ mod tests {
             },
             format: ExportFormat::Mp4,
             fps: 30,
+            loudness_target: None,
         };
         let res = export_timeline(&timeline, &cfg, 0.0, |_| {}, Arc::new(AtomicBool::new(false)));
         assert!(res.is_ok(), "export failed: {:?}", res.err());
