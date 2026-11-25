@@ -36,6 +36,7 @@ Library, which gains an "Open in Kaleido Suite" button in its next release.
 - **Text.** Overlays with their own font, size, colour, weight, alignment, position,
   opacity, box, outline and shadow, coming on and going off with a fade, rise, pop or
   typewriter.
+- **Your workspace.** Panels sized by dragging, and every shortcut can be changed.
 - **Sequences.** Several timelines a project, and clips nested into a sequence of
   their own that plays as one clip.
 - **Proxies.** Lighter copies of big videos for a smooth preview, made by the PC's

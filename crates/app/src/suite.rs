@@ -2,6 +2,7 @@
 //! Media bin, live Preview, Inspector (Color, Effects, Text, Audio), multi-track Timeline,
 //! and Export dialog.
 use crate::{
+    keys::{Chord, Command},
     doc::{Aspect, Clip, Doc, Edge, MediaKind, Pace, SECOND, Transition, paced_drag, timecode, Selection, Span, Ticks, TrackKind, TrackRef, secs, snap_near, ticks},
     kit::*,
     state::{Action, State},
@@ -482,23 +483,22 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
 
 /// Main Suite workspace layout.
 pub fn show(ui: &mut Ui, area: Rect, s: &mut State) {
-    if !s.suite.export_open && s.suite.projects_list.is_none() && !ui.ctx().egui_wants_keyboard_input() {
-        let plain = |key: Key| ui.input(|i| i.modifiers.is_none() && i.key_pressed(key));
-        let unchorded = |key: Key| ui.input(|i| !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command && i.key_pressed(key));
-        let command = |key: Key, shift: bool| ui.input(|i| i.modifiers.command && i.modifiers.shift == shift && i.key_pressed(key));
-        if plain(Key::Space) {
+    if !s.suite.export_open && s.suite.projects_list.is_none() && !s.shortcuts_open && !ui.ctx().egui_wants_keyboard_input() {
+        let hits: Vec<Command> = Command::ALL.into_iter().filter(|c| ui.input(|i| s.keys.pressed(*c, i))).collect();
+        let hit = |c: Command| hits.contains(&c);
+        if hit(Command::Play) {
             toggle_playback(s);
         }
-        if plain(Key::S) && s.suite.split_at_playhead() {
+        if hit(Command::Split) && s.suite.split_at_playhead() {
             s.say("Clip split at playhead", false);
         }
-        if plain(Key::Delete) || plain(Key::Backspace) {
+        if hit(Command::Delete) {
             s.suite.delete_selected(false);
         }
-        if ui.input(|i| i.modifiers.shift_only() && (i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace))) {
+        if hit(Command::RippleDelete) {
             s.suite.delete_selected(true);
         }
-        if command(Key::A, false) {
+        if hit(Command::SelectAll) {
             s.suite.project_mut().select_all();
         }
         if let Some(view) = s.suite.source {
@@ -506,63 +506,65 @@ pub fn show(ui: &mut Ui, area: Rect, s: &mut State) {
             let length = s.suite.project().doc.media.iter().find(|m| m.id == view.asset).map_or(0, |m| m.duration);
             let moved = |by: Ticks| (view.at + by).clamp(0, (length - frame).max(0));
             let next = match () {
-                _ if plain(Key::I) => SourceView { mark_in: Some(view.at), ..view },
-                _ if plain(Key::O) => SourceView { mark_out: Some(view.at), ..view },
-                _ if plain(Key::ArrowLeft) => SourceView { at: moved(-frame), ..view },
-                _ if plain(Key::ArrowRight) => SourceView { at: moved(frame), ..view },
+                _ if hit(Command::MarkIn) => SourceView { mark_in: Some(view.at), ..view },
+                _ if hit(Command::MarkOut) => SourceView { mark_out: Some(view.at), ..view },
+                _ if hit(Command::StepBack) => SourceView { at: moved(-frame), ..view },
+                _ if hit(Command::StepForward) => SourceView { at: moved(frame), ..view },
                 _ => view,
             };
             if next != view {
                 s.suite.source = Some(next);
                 s.suite.mark_dirty();
             }
-            if plain(Key::Comma) && s.suite.edit_from_source(true, false) {
+            if hit(Command::Insert) && s.suite.edit_from_source(true, false) {
                 s.say("Inserted at the playhead", false);
             }
-            if plain(Key::Period) && s.suite.edit_from_source(false, false) {
+            if hit(Command::Overwrite) && s.suite.edit_from_source(false, false) {
                 s.say("Put over what was at the playhead", false);
             }
-            if plain(Key::Escape) {
+            if hit(Command::CloseSource) {
                 s.suite.source = None;
                 s.suite.mark_dirty();
             }
-        } else if plain(Key::ArrowLeft) {
-            s.suite.step(-1);
+        } else {
+            if hit(Command::StepBack) {
+                s.suite.step(-1);
+            }
+            if hit(Command::StepForward) {
+                s.suite.step(1);
+            }
         }
-        if plain(Key::ArrowUp) {
+        if hit(Command::PreviousEdit) {
             s.suite.jump_to_edit(false);
         }
-        if plain(Key::ArrowDown) {
+        if hit(Command::NextEdit) {
             s.suite.jump_to_edit(true);
         }
-        if plain(Key::M) {
+        if hit(Command::Marker) {
             s.suite.toggle_marker();
         }
-        if plain(Key::J) {
+        if hit(Command::ShuttleBack) {
             shuttle(s, -1);
         }
-        if plain(Key::K) {
+        if hit(Command::Stop) {
             stop_playing(s);
             s.suite.shuttle = 0;
         }
-        if plain(Key::L) {
+        if hit(Command::ShuttleForward) {
             shuttle(s, 1);
         }
-        if plain(Key::ArrowRight) && s.suite.source.is_none() {
-            s.suite.step(1);
-        }
-        if unchorded(Key::Plus) || unchorded(Key::Equals) {
+        if hit(Command::ZoomIn) {
             let z = (s.suite.project().zoom * 1.2).clamp(20.0, 240.0);
             s.suite.project_mut().zoom = z;
         }
-        if unchorded(Key::Minus) {
+        if hit(Command::ZoomOut) {
             let z = (s.suite.project().zoom / 1.2).clamp(20.0, 240.0);
             s.suite.project_mut().zoom = z;
         }
-        if command(Key::Z, false) {
+        if hit(Command::Undo) {
             undo(s);
         }
-        if command(Key::Z, true) || command(Key::Y, false) {
+        if hit(Command::Redo) {
             redo(s);
         }
     }
@@ -572,12 +574,13 @@ pub fn show(ui: &mut Ui, area: Rect, s: &mut State) {
     project_tabs_bar(ui, tab_bar, s);
 
     let work = Rect::from_min_max(pos2(area.left(), tab_bar.bottom() + GAP), area.max);
-    let timeline_h = (work.height() * 0.34).clamp(200.0, 265.0);
+    let [media_set, inspector_set, timeline_set] = s.layout;
+    let timeline_h = timeline_set.unwrap_or((work.height() * 0.34).clamp(200.0, 265.0)).clamp(160.0, (work.height() - 280.0).max(160.0));
     let top_rect = Rect::from_min_max(work.min, pos2(work.right(), work.bottom() - timeline_h - GAP));
     let timeline_rect = Rect::from_min_max(pos2(work.left(), top_rect.bottom() + GAP), work.max);
 
-    let media_w = (work.width() * 0.22).clamp(230.0, 290.0);
-    let inspector_w = (work.width() * 0.25).clamp(280.0, 340.0);
+    let media_w = media_set.unwrap_or((work.width() * 0.22).clamp(230.0, 290.0)).clamp(200.0, (work.width() * 0.35).max(200.0));
+    let inspector_w = inspector_set.unwrap_or((work.width() * 0.25).clamp(280.0, 340.0)).clamp(260.0, (work.width() * 0.4).max(260.0));
     let media_rect = Rect::from_min_size(top_rect.min, vec2(media_w, top_rect.height()));
     let inspector_rect = Rect::from_min_max(pos2(top_rect.right() - inspector_w, top_rect.top()), top_rect.max);
     let preview_rect = Rect::from_min_max(pos2(media_rect.right() + GAP, top_rect.top()), pos2(inspector_rect.left() - GAP, top_rect.bottom()));
@@ -586,6 +589,25 @@ pub fn show(ui: &mut Ui, area: Rect, s: &mut State) {
     preview_panel(ui, preview_rect, s);
     inspector_panel(ui, inspector_rect, s);
     timeline_panel(ui, timeline_rect, s);
+    let dividers = [
+        (Rect::from_min_max(pos2(media_rect.right(), top_rect.top()), pos2(preview_rect.left(), top_rect.bottom())), 0, media_w, 1.0),
+        (Rect::from_min_max(pos2(preview_rect.right(), top_rect.top()), pos2(inspector_rect.left(), top_rect.bottom())), 1, inspector_w, -1.0),
+        (Rect::from_min_max(pos2(work.left(), top_rect.bottom()), pos2(work.right(), timeline_rect.top())), 2, timeline_h, -1.0),
+    ];
+    for (gap, slot, size, way) in dividers {
+        let across = slot == 2;
+        let handle = ui.interact(gap.expand2(if across { vec2(0.0, 3.0) } else { vec2(3.0, 0.0) }), ui.scope_id().with(("suite-divider", slot)), Sense::click_and_drag());
+        if handle.hovered() || handle.dragged() {
+            ui.ctx().set_cursor_icon(if across { CursorIcon::ResizeVertical } else { CursorIcon::ResizeHorizontal });
+        }
+        let moved = if across { handle.drag_delta().y } else { handle.drag_delta().x };
+        if moved != 0.0 {
+            s.layout[slot] = Some(size + moved * way);
+        }
+        if handle.double_clicked() {
+            s.layout[slot] = None;
+        }
+    }
 
     if let Some(asset_id) = s.suite.dragging_asset {
         if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
@@ -609,6 +631,65 @@ pub fn show(ui: &mut Ui, area: Rect, s: &mut State) {
     }
     if s.suite.jobs_open && !s.suite.jobs.is_empty() {
         jobs_list(ui, s);
+    }
+    if s.shortcuts_open {
+        shortcuts_modal(ui, area, s);
+    }
+}
+
+fn shortcuts_modal(ui: &mut Ui, full: Rect, s: &mut State) {
+    let mut close = false;
+    if let Some(command) = s.capturing {
+        let pressed = ui.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                Event::Key { key, pressed: true, modifiers, .. } if !matches!(key, Key::Escape) => Some(Chord { ctrl: modifiers.ctrl, shift: modifiers.shift, alt: modifiers.alt, key: *key }),
+                _ => None,
+            })
+        });
+        if let Some(chord) = pressed {
+            s.keys.bind(command, chord);
+            s.capturing = None;
+        } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+            s.capturing = None;
+        }
+    }
+    Area::new(ui.scope_id().with("suite-shortcuts-modal")).order(Order::Foreground).fixed_pos(full.min).show(ui.ctx(), |ui| {
+        ui.painter().rect_filled(full, 0.0, Color32::from_black_alpha(170));
+        let modal = Rect::from_center_size(full.center(), vec2(520.0, 640.0f32.min(full.height() - 24.0)));
+        card(ui, modal, MODAL);
+        outline(ui.painter(), modal, R, 1.0, BORDER_HI);
+        let inner = modal.shrink(18.0);
+        let head = Rect::from_min_size(inner.min, vec2(inner.width(), 28.0));
+        ui.painter().text(head.left_center(), Align2::LEFT_CENTER, "Shortcuts", sb(16.0), TEXT);
+        if icon_button(ui, Rect::from_min_size(pos2(head.right() - 28.0, head.top()), vec2(28.0, 28.0)), "shortcuts-close", ico::CLOSE).clicked() || (s.capturing.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
+            close = true;
+        }
+        let reset_w = button_w(ui, "", "Reset all", false);
+        if button(ui, Rect::from_min_size(pos2(head.right() - 36.0 - reset_w, head.top()), vec2(reset_w, 28.0)), "shortcuts-reset", "", "Reset all", false, Kind::Ghost).clicked() {
+            s.keys.reset();
+        }
+        let body = Rect::from_min_max(pos2(inner.left(), head.bottom() + 12.0), inner.max);
+        let mut child = ui.new_child(UiBuilder::new().max_rect(body));
+        child.spacing_mut().item_spacing.y = 3.0;
+        let faded = ScrollArea::vertical().id_salt("suite-shortcuts-scroll").auto_shrink(false).show(&mut child, |ui| {
+            for command in Command::ALL {
+                let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+                let waiting = s.capturing == Some(command);
+                card(ui, row, if waiting { LIFTED } else if resp.hovered() { RAISED } else { INSET });
+                ui.painter().text(row.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, command.name(), f(12.5), TEXT);
+                let keys = if waiting { "Press a key… (Esc: leave it)".to_owned() } else { s.keys.chords(command).iter().map(|c| c.text()).collect::<Vec<_>>().join("  ·  ") };
+                let keys = if keys.is_empty() { "none".to_owned() } else { keys };
+                ui.painter().text(row.right_center() - vec2(12.0, 0.0), Align2::RIGHT_CENTER, keys, mono(12.0), if waiting { TEXT } else { DIM });
+                if resp.on_hover_text("Click, then press the keys to use").clicked() {
+                    s.capturing = Some(command);
+                }
+            }
+        });
+        fade_scroll(child.painter(), &faded, MODAL);
+    });
+    if close {
+        s.shortcuts_open = false;
+        s.capturing = None;
     }
 }
 
@@ -887,6 +968,9 @@ fn project_tabs_bar(ui: &mut Ui, r: Rect, s: &mut State) {
     }
     if icon_button(ui, undo_r, "suite-undo", ico::UNDO).on_hover_text("Undo (Ctrl+Z)").clicked() && can_undo {
         undo(s);
+    }
+    if icon_button(ui, row.right(30.0), "suite-shortcuts", ico::KEYBOARD).on_hover_text("Shortcuts: see them and set your own").clicked() {
+        s.shortcuts_open = true;
     }
     let list_r = row.right(list_w);
     if button(ui, list_r, "suite-projects", ico::FOLDER, "Projects", false, Kind::Ghost).on_hover_text("Open a saved project").clicked() {

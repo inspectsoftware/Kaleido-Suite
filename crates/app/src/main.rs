@@ -9,6 +9,7 @@ use std::{
 mod doc;
 mod host;
 mod interchange;
+mod keys;
 mod kit;
 mod state;
 mod suite;
@@ -482,6 +483,31 @@ mod shots {
     }
 
     #[test]
+    fn a_rebound_shortcut_does_its_command_and_the_old_key_does_not() {
+        let mut state = State::new(PathBuf::new(), PathBuf::new());
+        let one = state.suite.add_media(PathBuf::from("one.mp4"), Some(4.0), (1920, 1080), 30.0, true);
+        state.suite.add_asset_to_timeline(one, None);
+        state.suite.project_mut().selection.clear();
+        state.suite.project_mut().set_playhead(doc::ticks(2.0));
+        state.keys.bind(keys::Command::Split, keys::Chord::parse("Ctrl+K").unwrap());
+        let mut harness = egui_kittest::Harness::builder().with_size(DESIGN).build_ui_state(
+            |ui, state: &mut State| {
+                kit::install(ui.ctx());
+                draw(ui, state);
+                state.actions.clear();
+            },
+            state,
+        );
+        harness.run_steps(2);
+        harness.key_press(Key::S);
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.project().doc.clip_count(), 1, "S no longer splits");
+        harness.key_press_modifiers(Modifiers::CTRL, Key::K);
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.project().doc.clip_count(), 2);
+    }
+
+    #[test]
     fn render_suite() {
         let _one_at_a_time = GPU.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shots");
@@ -570,6 +596,18 @@ mod shots {
         }
         shot_at(vec2(1280.0, 800.0), 1.5, "suite-mixer.png");
         state.borrow_mut().suite.mixer_open = false;
+        {
+            let state = &mut state.borrow_mut();
+            state.shortcuts_open = true;
+            state.capturing = Some(keys::Command::Marker);
+            state.layout = [Some(300.0), Some(300.0), Some(230.0)];
+        }
+        shot_at(vec2(1280.0, 800.0), 1.5, "suite-shortcuts.png");
+        {
+            let state = &mut state.borrow_mut();
+            state.shortcuts_open = false;
+            state.capturing = None;
+        }
         {
             let suite = &mut state.borrow_mut().suite;
             suite.scopes_open = false;

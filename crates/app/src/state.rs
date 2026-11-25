@@ -2,6 +2,7 @@ use crate::{
     suite_state::{SuiteState, saved_projects},
     updater::{UpdateInfo, UpdateState},
 };
+use crate::keys::{Command, Keymap};
 use kaleido_engine::Codec;
 use std::path::{Path, PathBuf};
 
@@ -36,11 +37,18 @@ pub struct State {
     pub codecs: Vec<Codec>,
     pub update: UpdateState,
     pub actions: Vec<Action>,
+    pub keys: Keymap,
+    /// The command waiting for a key in the Shortcuts window.
+    pub capturing: Option<Command>,
+    pub shortcuts_open: bool,
+    /// The media bin's and the inspector's widths and the timeline's height, where the
+    /// user dragged them; none is worked out from the window.
+    pub layout: [Option<f32>; 3],
 }
 
 impl State {
     pub fn new(export_folder: PathBuf, projects_folder: PathBuf) -> Self {
-        Self { suite: SuiteState::new(export_folder), projects_folder, unopened: Vec::new(), t: 0.0, toast: None, codecs: vec![Codec::H264], update: UpdateState::default(), actions: Vec::new() }
+        Self { suite: SuiteState::new(export_folder), projects_folder, unopened: Vec::new(), t: 0.0, toast: None, codecs: vec![Codec::H264], update: UpdateState::default(), actions: Vec::new(), keys: Keymap::default(), capturing: None, shortcuts_open: false, layout: [None; 3] }
     }
 
     /// The settings, and the projects that were open when Suite last closed, in their tabs.
@@ -50,6 +58,12 @@ impl State {
         let folder = setting("export.folder=").next().map_or(default_folder, PathBuf::from);
         let mut state = Self::new(folder, projects_folder);
         state.suite.snapping = setting("snap=").next() != Some("off");
+        state.keys = Keymap::read(&text);
+        if let Some(sizes) = setting("layout=").next() {
+            for (slot, value) in state.layout.iter_mut().zip(sizes.split(',')) {
+                *slot = value.parse().ok();
+            }
+        }
         let mut failed = None;
         let active = setting("active=").next().and_then(|n| n.parse().ok()).unwrap_or(0);
         let mut active_tab = 1;
@@ -88,6 +102,10 @@ impl State {
         let mut text = format!("export.folder={}\n", self.suite.default_export_folder.display());
         if !self.suite.snapping {
             text += "snap=off\n";
+        }
+        text += &self.keys.lines();
+        if self.layout.iter().any(Option::is_some) {
+            text += &format!("layout={}\n", self.layout.map(|v| v.map_or_else(String::new, |v| format!("{v:.0}"))).join(","));
         }
         let kept: Vec<_> = self.suite.projects.iter().enumerate().filter_map(|(i, p)| Some((i, p.file.as_ref()?))).collect();
         for project in kept.iter().map(|(_, p)| *p).chain(&self.unopened) {
@@ -139,6 +157,8 @@ mod tests {
         let mut state = State::new(PathBuf::from("C:\\Downloads"), projects.clone());
         state.suite.default_export_folder = PathBuf::from("D:\\Ünïcode\\Exports");
         state.suite.snapping = false;
+        state.keys.bind(Command::Split, crate::keys::Chord::parse("Ctrl+K").unwrap());
+        state.layout = [Some(260.0), None, Some(300.0)];
         state.suite.add_media(PathBuf::from("one.mp4"), Some(4.0), (1920, 1080), 30.0, true);
         state.suite.project_mut().name = "One".to_owned();
         state.suite.new_project(&[]);
@@ -155,5 +175,7 @@ mod tests {
         assert_eq!(back.suite.project().name, "Three");
         assert!(back.toast.is_none());
         assert!(missing.suite.snapping && !back.suite.snapping);
+        assert_eq!(back.keys.chords(Command::Split)[0].text(), "Ctrl+K");
+        assert_eq!(back.layout, [Some(260.0), None, Some(300.0)]);
     }
 }

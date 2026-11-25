@@ -103,7 +103,11 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       made in the export queue with the PC's encoder and kept in the data folder's
       Proxies; the preview draws from them while "Use proxies" is on, and exports and
       sound always use the files themselves
-- [ ] Docking panels and shortcuts of one's own
+- [x] Panels sized by dragging the gaps between them (a double-click puts one back),
+      kept for the next run; they cannot be moved to other places yet
+- [x] Shortcuts of one's own: every command listed in the Shortcuts window (the
+      keyboard button), rebound by clicking it and pressing the keys, a key taken from
+      the command that had it, reset all; kept in the settings
 - [x] Scopes: a luma waveform, a vectorscope and an RGB histogram of the picture at
       the playhead, in place of the inspector
 - [x] Loudness: the mix measured as streaming sites and broadcasters do (EBU R128,
