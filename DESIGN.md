@@ -140,7 +140,7 @@ The app's files:
 | `state.rs` | The window's plain data, the actions it queues, and the settings file (`export.folder=`). |
 | `doc.rs` | What an edit is made of, with no window code: time in whole ticks, 705,600,000 a second (flicks), which every common frame rate and sound rate divides exactly, and a frame rate for each timeline; the media bin; the tracks (`Track<C>` for each kind of clip, with one set of operations for all three kinds: overwrite, close up, insert into the main track, ripple remove, split); adding and removing tracks, moving a clip between them, snapping targets, relinking, and bringing a version 1 project up to date. Unit tested. |
 | `suite_state.rs` | Projects (one tab each) and the edits a user makes on them: add media to a track, split at the playhead, detach audio, delete or ripple delete the selection, what reading a file teaches; the selection (several clips), undo and redo, the project files, the export dialog's choices and what they come to. Unit tested. |
-| `suite.rs` | Drawing it: the project tabs, the media bin, the preview, the timeline, the inspector (colour, effects, text, sound) and the export dialog. The timeline is one widget for any number of tracks: it draws only the clips in view, and a drag moves or trims, snaps, and changes track by the lane under the pointer. A worker thread (`suite-media`) probes files, makes thumbnails and renders the preview, and starts each export on a thread of its own, so the window never waits on a file. At its start it asks the engine which codecs have a hardware encoder. |
+| `suite.rs` | Drawing it: the project tabs, the media bin, the preview, the timeline, the inspector (colour, effects, text, sound) and the export dialog. The timeline is one widget for any number of tracks: it draws only the clips in view, and a drag moves or trims, snaps, and changes track by the lane under the pointer. A worker thread (`suite-media`) probes files, makes thumbnails and renders the preview, and passes each export to a thread that runs them one after another (`suite-export`), reporting each job's progress by its number, so the window never waits on a file. At its start it asks the engine which codecs have a hardware encoder. |
 | `kit.rs` | The look: colours, fonts and the painted widgets, copied from Kaleido and trimmed to what Suite draws. |
 | `host.rs` | The hidden host window and its messages, above. |
 | `win.rs` | The Windows calls the window needs: the data folder, Downloads, the file and folder pickers, opening a file or a link, showing a file in its folder, thumbnails, whether the window is covered. |
@@ -159,7 +159,7 @@ The app's files:
   deletes a selection of two.
 - **Window**: `cargo test -p kaleido-suite` draws the real window from made-up
   projects, off screen, to `target/shots/suite.png`, the export dialog to
-  `suite-export.png`, the Projects window to `suite-projects.png`, the Layer tab on a 9:16 canvas to `suite-layer.png`, the window at its design size to `suite-view.png`, and at that
+  `suite-export.png`, the Projects window to `suite-projects.png`, the Layer tab on a 9:16 canvas to `suite-layer.png`, the Speed tab to `suite-speed.png`, the Exports list to `suite-exports.png`, the window at its design size to `suite-view.png`, and at that
   size with 0.6 pixels per point to `suite-zoom-small.png`. Look at them when the
   window changes.
 - **Export on real hardware**: `export_synthetic_mp4_succeeds`, marked ignored, writes
@@ -252,7 +252,14 @@ every codec.
    entry by times of the file (like keyframes, they stay on the music when a clip is
    trimmed or slowed), drawn on every clip of it, and added to the snapping targets.
    Project files went to version 7.
-16. **The installer has no `AppMutex`.** The updater runs the setup with
+16. **Exports are a queue.** The dialog closes once an export is queued, and editing
+   goes on: the job holds a copy of the timeline as it was. Jobs run one at a time,
+   since two exports at once would share the hardware encoder and the processor
+   without finishing sooner. A queued job's file name is chosen when it is queued,
+   past existing files and the names of jobs still waiting. Closing the window with a
+   job unfinished is refused (with a word in the Exports list); quitting cancels and
+   waits up to ten seconds for the running job to delete what it began.
+17. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

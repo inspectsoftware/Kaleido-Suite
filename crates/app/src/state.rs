@@ -13,7 +13,7 @@ pub enum Action {
     FindBeats(PathBuf),
     PickExportFolder,
     StartExport,
-    CancelExport,
+    CancelExport(u64),
     ExportFrame,
     PlayAudio,
     StopAudio,

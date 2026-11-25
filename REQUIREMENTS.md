@@ -144,6 +144,13 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [x] The sound alone, as a 48 kHz stereo WAV, when video is turned off
 - [x] The export folder, chosen and kept for the next run; Downloads by default
 - [x] Progress, and cancel, which leaves no file
+- [x] Exports run in the background, one after another, while editing goes on; the
+      Exports list in the top bar shows each one's progress, lets it be cancelled and
+      shows the finished file; queued exports never share a name; closing Suite waits
+      while one runs
+- [x] Presets: YouTube 1080p, YouTube 4K, TikTok, Reels and Shorts (9:16), Instagram
+      square (1:1), a small 720p file and an HEVC master; the dialog shows which preset
+      its settings are
 - [x] An export never replaces a file: when the name is taken it becomes
       `name (2).mp4`, and the dialog shows the name it will use
 - [x] A clip that cannot be decoded (a missing file, a codec Windows lacks) stops the

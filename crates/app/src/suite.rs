@@ -5,7 +5,7 @@ use crate::{
     doc::{Aspect, Clip, Doc, Edge, MediaKind, Pace, SECOND, Transition, paced_drag, Selection, Span, Ticks, TrackKind, TrackRef, secs, snap_near, ticks},
     kit::*,
     state::{Action, State},
-    suite_state::{BitratePreset, Drag, FORMATS, FRAME_RATES, InspectorTab, RESOLUTIONS, SuiteState, free_path, saved_projects},
+    suite_state::{BitratePreset, Drag, FORMATS, FRAME_RATES, InspectorTab, JobState, PRESETS, RESOLUTIONS, SuiteState, free_path, saved_projects},
     win,
 };
 use eframe::egui::*;
@@ -35,7 +35,7 @@ type Picture = (usize, usize, Vec<u8>);
 pub enum SuiteAsk {
     LoadAsset(PathBuf),
     RenderPreview { t: f32, exact: bool, timeline: TimelineSpec, size: (usize, usize) },
-    Export { timeline: TimelineSpec, config: ExportConfig, at_secs: f32, cancel: Arc<AtomicBool> },
+    Export { job: u64, timeline: TimelineSpec, config: ExportConfig, at_secs: f32, cancel: Arc<AtomicBool> },
     ExportFrame { timeline: TimelineSpec, at_secs: f32, width: u32, height: u32, output: PathBuf, jpeg: bool },
 }
 
@@ -54,8 +54,9 @@ pub enum SuiteFound {
     Peaks { path: PathBuf, stream: usize, peaks: Arc<[f32]> },
     Beats { path: PathBuf, beats: Vec<f32> },
     Preview { picture: Picture, undecodable: bool },
-    ExportProgress(f32),
-    ExportDone(Result<PathBuf, String>),
+    JobProgress(u64, f32),
+    JobDone(u64, Result<PathBuf, String>),
+    FrameDone(Result<PathBuf, String>),
     Codecs(Vec<Codec>),
 }
 
@@ -64,7 +65,6 @@ pub struct SuiteWorker {
     pub audio_tx: Sender<AudioAsk>,
     pub audio_clock: Arc<AudioClock>,
     pub rx: Receiver<SuiteFound>,
-    pub export_cancel: Option<Arc<AtomicBool>>,
 }
 
 /// Spawns the background workers: one for media loading, live preview frames, and
@@ -158,6 +158,33 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
             });
     }
 
+    let (exports, queued) = channel::<(u64, TimelineSpec, ExportConfig, f32, Arc<AtomicBool>)>();
+    {
+        let tx_exp = tx_out.clone();
+        let wake_exp = wake.clone();
+        let _ = std::thread::Builder::new().name("suite-export".into()).spawn(move || {
+            for (job, timeline, config, at_secs, cancel) in queued {
+                let res = if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    Err("Export cancelled.".to_owned())
+                } else {
+                    let _ = tx_exp.send(SuiteFound::JobProgress(job, 0.0));
+                    export_timeline(
+                        &timeline,
+                        &config,
+                        at_secs,
+                        |p| {
+                            let _ = tx_exp.send(SuiteFound::JobProgress(job, p));
+                            wake_exp();
+                        },
+                        cancel,
+                    )
+                };
+                let _ = tx_exp.send(SuiteFound::JobDone(job, res));
+                wake_exp();
+            }
+        });
+    }
+
     let audio_tx_bg = audio_tx.clone();
     std::thread::Builder::new()
         .name("suite-media".into())
@@ -228,30 +255,15 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                         let _ = tx_out.send(SuiteFound::Preview { picture: (pw, ph, rgba), undecodable: undecodable.is_some() });
                         wake();
                     }
-                    SuiteAsk::Export { timeline, config, at_secs, cancel } => {
-                        let tx_exp = tx_out.clone();
-                        let wake_exp = wake.clone();
-                        let _ = std::thread::Builder::new().name("suite-export".into()).spawn(move || {
-                            let res = export_timeline(
-                                &timeline,
-                                &config,
-                                at_secs,
-                                |p| {
-                                    let _ = tx_exp.send(SuiteFound::ExportProgress(p));
-                                    wake_exp();
-                                },
-                                cancel,
-                            );
-                            let _ = tx_exp.send(SuiteFound::ExportDone(res));
-                            wake_exp();
-                        });
+                    SuiteAsk::Export { job, timeline, config, at_secs, cancel } => {
+                        let _ = exports.send((job, timeline, config, at_secs, cancel));
                     }
                     SuiteAsk::ExportFrame { timeline, at_secs, width, height, output, jpeg } => {
                         let tx_exp = tx_out.clone();
                         let wake_exp = wake.clone();
                         let _ = std::thread::Builder::new().name("suite-frame-export".into()).spawn(move || {
                             let res = export_still_frame(&timeline, at_secs, width, height, &output, jpeg);
-                            let _ = tx_exp.send(SuiteFound::ExportDone(res));
+                            let _ = tx_exp.send(SuiteFound::FrameDone(res));
                             wake_exp();
                         });
                     }
@@ -259,7 +271,7 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
             }
         })
         .ok();
-    SuiteWorker { tx, audio_tx, audio_clock, rx, export_cancel: None }
+    SuiteWorker { tx, audio_tx, audio_clock, rx }
 }
 
 /// Applies results from `SuiteWorker` into `State` and schedules preview frames when dirty.
@@ -308,25 +320,35 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
                 }
             }
             SuiteFound::Codecs(codecs) => s.codecs = codecs,
-            SuiteFound::ExportProgress(p) => {
-                s.suite.export_progress = Some(p);
-            }
-            SuiteFound::ExportDone(res) => {
-                s.suite.export_progress = None;
-                worker.export_cancel = None;
-                match res {
-                    Ok(path) => {
-                        s.suite.export_open = false;
-                        s.suite.export_error = None;
-                        s.say(format!("Exported {}", path.file_name().unwrap_or_default().to_string_lossy()), false);
-                        win::reveal(&path);
-                    }
-                    Err(why) => {
-                        s.suite.export_error = Some(why.clone());
-                        s.say(why, true);
-                    }
+            SuiteFound::JobProgress(id, p) => {
+                if let Some(job) = s.suite.jobs.iter_mut().find(|j| j.id == id) {
+                    job.state = JobState::Running(p);
                 }
             }
+            SuiteFound::JobDone(id, res) => {
+                let Some(job) = s.suite.jobs.iter_mut().find(|j| j.id == id) else { continue };
+                let name = job.output.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                job.state = match res {
+                    Ok(_) => JobState::Done,
+                    Err(_) if job.cancel.load(std::sync::atomic::Ordering::Relaxed) => JobState::Cancelled,
+                    Err(why) => JobState::Failed(why),
+                };
+                match &job.state {
+                    JobState::Done => s.say(format!("Exported {name}"), false),
+                    JobState::Failed(why) => {
+                        let why = format!("{name}: {why}");
+                        s.say(why, true);
+                    }
+                    _ => {}
+                }
+            }
+            SuiteFound::FrameDone(res) => match res {
+                Ok(path) => {
+                    s.say(format!("Saved {}", path.file_name().unwrap_or_default().to_string_lossy()), false);
+                    win::reveal(&path);
+                }
+                Err(why) => s.say(why, true),
+            },
         }
     }
 
@@ -503,6 +525,9 @@ pub fn show(ui: &mut Ui, area: Rect, s: &mut State) {
     if s.suite.projects_list.is_some() {
         projects_modal(ui, area, s);
     }
+    if s.suite.jobs_open && !s.suite.jobs.is_empty() {
+        jobs_list(ui, s);
+    }
 }
 
 fn stop_playing(s: &mut State) {
@@ -525,6 +550,68 @@ fn redo(s: &mut State) {
     stop_playing(s);
     if !s.suite.redo() {
         s.say("Nothing to redo", false);
+    }
+}
+
+fn jobs_list(ui: &mut Ui, s: &mut State) {
+    let width = 380.0;
+    let at = s.suite.jobs_anchor + vec2(-width, 6.0);
+    let mut cancel = None;
+    let mut forget = None;
+    let area = Area::new(ui.scope_id().with("suite-jobs-list")).order(Order::Foreground).fixed_pos(at).show(ui.ctx(), |ui| {
+        Frame::new().fill(FLOAT).stroke(Stroke::new(1.0, BORDER_HI)).corner_radius(R).inner_margin(8.0).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            for job in s.suite.jobs.iter().rev() {
+                let (row, _) = ui.allocate_exact_size(vec2(width - 16.0, 46.0), Sense::hover());
+                card(ui, row, RAISED);
+                let p = ui.painter();
+                let name = job.output.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                p.text(row.left_top() + vec2(10.0, 12.0), Align2::LEFT_CENTER, elide(ui, &name, sb(12.5), row.width() - 60.0), sb(12.5), TEXT);
+                let (note, colour) = match &job.state {
+                    JobState::Waiting => ("Waiting".to_owned(), DIM),
+                    JobState::Running(p) => (format!("{:.0}%", p * 100.0), DIM),
+                    JobState::Done => ("Done".to_owned(), DIM),
+                    JobState::Cancelled => ("Cancelled".to_owned(), FAINT),
+                    JobState::Failed(why) => (why.clone(), ACCENT),
+                };
+                if let JobState::Running(done) = job.state {
+                    let bar = Rect::from_min_max(pos2(row.left() + 10.0, row.bottom() - 14.0), pos2(row.right() - 84.0, row.bottom() - 10.0));
+                    p.rect_filled(bar, 2.0, SUNK);
+                    p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * done.clamp(0.0, 1.0), bar.height())), 2.0, LIT);
+                    p.text(pos2(bar.right() + 6.0, bar.center().y), Align2::LEFT_CENTER, note, f(11.0), colour);
+                } else {
+                    p.text(row.left_top() + vec2(10.0, 32.0), Align2::LEFT_CENTER, elide(ui, &note, f(11.5), row.width() - 60.0), f(11.5), colour);
+                }
+                let slot = Rect::from_min_size(pos2(row.right() - 36.0, row.center().y - 14.0), vec2(28.0, 28.0));
+                if !job.finished() {
+                    if icon_button(ui, slot, ("job-cancel", job.id), ico::CLOSE).on_hover_text("Cancel this export").clicked() {
+                        cancel = Some(job.id);
+                    }
+                } else if job.state == JobState::Done {
+                    if icon_button(ui, slot, ("job-show", job.id), ico::FOLDER).on_hover_text("Show the file").clicked() {
+                        win::reveal(&job.output);
+                    }
+                } else if icon_button(ui, slot, ("job-forget", job.id), ico::CLOSE).on_hover_text("Take it off the list").clicked() {
+                    forget = Some(job.id);
+                }
+            }
+            if s.suite.jobs.iter().any(|j| j.finished()) {
+                let (row, _) = ui.allocate_exact_size(vec2(width - 16.0, 30.0), Sense::hover());
+                if button(ui, row, "jobs-clear", "", "Clear finished", false, Kind::Ghost).clicked() {
+                    s.suite.jobs.retain(|j| !j.finished());
+                }
+            }
+        });
+    });
+    if let Some(job) = cancel {
+        s.actions.push(Action::CancelExport(job));
+    }
+    if let Some(job) = forget {
+        s.suite.jobs.retain(|j| j.id != job);
+    }
+    let elsewhere = ui.input(|i| i.pointer.any_click()) && !area.response.contains_pointer() && !ui.rect_contains_pointer(Rect::from_center_size(s.suite.jobs_anchor - vec2(60.0, 14.0), vec2(160.0, 30.0)));
+    if elsewhere || ui.input(|i| i.key_pressed(Key::Escape)) {
+        s.suite.jobs_open = false;
     }
 }
 
@@ -722,6 +809,20 @@ fn project_tabs_bar(ui: &mut Ui, r: Rect, s: &mut State) {
     let list_r = row.right(list_w);
     if button(ui, list_r, "suite-projects", ico::FOLDER, "Projects", false, Kind::Ghost).on_hover_text("Open a saved project").clicked() {
         s.suite.projects_list = Some(saved_projects(&s.projects_folder));
+    }
+    if !s.suite.jobs.is_empty() {
+        let running = s.suite.jobs.iter().find_map(|j| if let JobState::Running(p) = j.state { Some(p) } else { None });
+        let waiting = s.suite.jobs.iter().filter(|j| !j.finished()).count();
+        let label = match running {
+            Some(p) if waiting > 1 => format!("Exporting {:.0}% · {} more", p * 100.0, waiting - 1),
+            Some(p) => format!("Exporting {:.0}%", p * 100.0),
+            None => "Exports".to_owned(),
+        };
+        let jobs_r = row.right(button_w(ui, ico::SAVE, &label, false));
+        if button(ui, jobs_r, "suite-jobs", ico::SAVE, &label, false, Kind::Ghost).on_hover_text("The exports of this session").clicked() {
+            s.suite.jobs_open ^= true;
+        }
+        s.suite.jobs_anchor = jobs_r.right_bottom();
     }
 
     if let Some(idx) = close_idx {
@@ -1908,18 +2009,14 @@ fn export_modal(ui: &mut Ui, full: Rect, s: &mut State) {
         card(ui, modal, MODAL);
         outline(ui.painter(), modal, R, 1.0, BORDER_HI);
         let inner = modal.shrink(18.0);
-        let exporting = s.suite.export_progress.is_some();
 
         let head = Rect::from_min_size(inner.min, vec2(inner.width(), 28.0));
         ui.painter().text(head.left_center(), Align2::LEFT_CENTER, "Export", sb(16.0), TEXT);
-        if !exporting
-            && (icon_button(ui, Rect::from_min_size(pos2(head.right() - 28.0, head.top()), vec2(28.0, 28.0)), "exp-close", ico::CLOSE).clicked()
-                || ui.input(|i| i.key_pressed(Key::Escape)))
-        {
+        if icon_button(ui, Rect::from_min_size(pos2(head.right() - 28.0, head.top()), vec2(28.0, 28.0)), "exp-close", ico::CLOSE).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
             s.suite.export_open = false;
         }
 
-        let body = Rect::from_min_max(pos2(inner.left(), head.bottom() + 10.0), pos2(inner.right(), inner.bottom() - if s.suite.export_error.is_some() { 70.0 } else { 48.0 }));
+        let body = Rect::from_min_max(pos2(inner.left(), head.bottom() + 10.0), pos2(inner.right(), inner.bottom() - 48.0));
         let mut child = ui.new_child(UiBuilder::new().max_rect(body));
         child.spacing_mut().item_spacing.y = 8.0;
 
@@ -1929,6 +2026,28 @@ fn export_modal(ui: &mut Ui, full: Rect, s: &mut State) {
         let src_size = s.suite.canvas_size();
 
         let faded = ScrollArea::vertical().id_salt("suite-export-scroll").auto_shrink(false).show(&mut child, |ui| {
+            let aspect = s.suite.project().doc.canvas.aspect;
+            let names: Vec<&str> = PRESETS.iter().map(|p| p.name).chain(["Custom"]).collect();
+            let at = s.suite.project().export.preset(&s.codecs, aspect).unwrap_or(PRESETS.len());
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+            ui.painter().text(r.left_center(), Align2::LEFT_CENTER, "Preset", f(13.0), DIM);
+            let pick_r = Rect::from_min_max(pos2(field_x(r), r.top() + 1.0), pos2(field_x(r) + field_w(r), r.bottom() - 1.0));
+            if let Some(pick) = dropdown(ui, pick_r, "exp-preset", &names, at)
+                && let Some(preset) = PRESETS.get(pick)
+            {
+                let codecs = s.codecs.clone();
+                s.suite.project_mut().export.apply(preset, &codecs);
+                if let Some(shape) = preset.aspect {
+                    s.suite.project_mut().doc.canvas.aspect = shape;
+                    s.suite.mark_dirty();
+                }
+                let canvas = s.suite.canvas_size();
+                s.suite.project_mut().export.sync_preset_bitrate(canvas);
+            }
+            if let Some(shape) = PRESETS.get(at).and_then(|p| p.aspect) {
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+                ui.painter().text(pos2(field_x(r), r.center().y), Align2::LEFT_CENTER, format!("The picture is {} for this preset", shape.name()), f(11.5), DIM);
+            }
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
             ui.painter().text(r.left_center(), Align2::LEFT_CENTER, "Export timeline", f(13.0), DIM);
             ui.painter().text(pos2(field_x(r), r.center().y), Align2::LEFT_CENTER, &s.suite.project().export.timeline_name, f(13.0), TEXT);
@@ -2062,23 +2181,9 @@ fn export_modal(ui: &mut Ui, full: Rect, s: &mut State) {
         });
         fade_scroll(child.painter(), &faded, MODAL);
 
-        if let Some(err) = &s.suite.export_error {
-            let err_r = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 64.0), pos2(inner.right(), inner.bottom() - 42.0));
-            ui.painter().text(err_r.left_center(), Align2::LEFT_CENTER, elide(ui, err, f(12.0), err_r.width()), f(12.0), ACCENT);
-        }
         let foot = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 36.0), inner.max);
         ui.painter().hline(inner.x_range(), foot.top() - 6.0, Stroke::new(1.0, LINE));
-        if let Some(prog) = s.suite.export_progress {
-            let cancel_w = button_w(ui, "", "Cancel", false);
-            let cancel_r = Rect::from_min_size(pos2(foot.right() - cancel_w, foot.top() + 2.0), vec2(cancel_w, 32.0));
-            let bar_r = Rect::from_min_max(pos2(foot.left(), foot.center().y - 5.0), pos2(cancel_r.left() - 12.0, foot.center().y + 5.0));
-            ui.painter().rect_filled(bar_r, 4.0, SUNK);
-            ui.painter().rect_filled(Rect::from_min_size(bar_r.min, vec2(bar_r.width() * prog.clamp(0.0, 1.0), bar_r.height())), 4.0, LIT);
-            ui.painter().text(pos2(bar_r.left(), bar_r.top() - 10.0), Align2::LEFT_CENTER, format!("Exporting {:.0}%", prog * 100.0), f(11.5), DIM);
-            if button(ui, cancel_r, "exp-abort", "", "Cancel", false, Kind::Ghost).clicked() {
-                s.actions.push(Action::CancelExport);
-            }
-        } else {
+        {
             let est_mb = (s.suite.project().export.bitrate_kbps(src_size) as f32 / 8.0) * secs(s.suite.duration()) / 1024.0;
             let est = if s.suite.project().export.format().is_image() {
                 "Still image".to_owned()
@@ -2093,8 +2198,7 @@ fn export_modal(ui: &mut Ui, full: Rect, s: &mut State) {
             if button(ui, can_r, "exp-cancel", "", "Cancel", false, Kind::Ghost).clicked() {
                 s.suite.export_open = false;
             }
-            if button(ui, exp_r, "exp-go", ico::SAVE, "Export", false, Kind::Plain).clicked() {
-                s.suite.export_error = None;
+            if button(ui, exp_r, "exp-go", ico::SAVE, "Export", false, Kind::Plain).on_hover_text("Exports in the background: keep editing while it runs").clicked() {
                 s.actions.push(Action::StartExport);
             }
         }

@@ -2,7 +2,7 @@
 use eframe::egui::*;
 use std::{
     path::PathBuf,
-    sync::{Arc, atomic::Ordering::Relaxed, mpsc::Receiver},
+    sync::{atomic::Ordering::Relaxed, mpsc::Receiver},
     time::Duration,
 };
 
@@ -187,16 +187,18 @@ impl App {
                 Action::StartExport => {
                     let state = &mut self.state;
                     let src_size = state.suite.canvas_size();
-                    let config = state.suite.project().export.to_config(&state.codecs, src_size);
+                    let mut config = state.suite.project().export.to_config(&state.codecs, src_size);
                     let timeline = state.suite.to_timeline_spec();
-                    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    self.worker.export_cancel = Some(cancel.clone());
-                    state.suite.export_progress = Some(0.0);
-                    let _ = self.worker.tx.send(suite::SuiteAsk::Export { timeline, config, at_secs: doc::secs(state.suite.project().playhead), cancel });
+                    let job = state.suite.queue_export(&mut config);
+                    let cancel = state.suite.jobs.iter().find(|j| j.id == job).map(|j| j.cancel.clone()).unwrap_or_default();
+                    let name = config.output_path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    let _ = self.worker.tx.send(suite::SuiteAsk::Export { job, timeline, config, at_secs: doc::secs(state.suite.project().playhead), cancel });
+                    state.suite.export_open = false;
+                    state.say(format!("Exporting {name}: keep editing, it is in Exports"), false);
                 }
-                Action::CancelExport => {
-                    if let Some(flag) = &self.worker.export_cancel {
-                        flag.store(true, Relaxed);
+                Action::CancelExport(job) => {
+                    if let Some(job) = self.state.suite.jobs.iter().find(|j| j.id == job) {
+                        job.cancel.store(true, Relaxed);
                     }
                 }
                 Action::ExportFrame => {
@@ -237,6 +239,23 @@ impl App {
 }
 
 impl App {
+    /// Cancels the exports still queued or running, and waits a little for the running
+    /// one to stop, so it can delete what it began.
+    fn stop_exports(&mut self) {
+        let unfinished = |state: &State| state.suite.jobs.iter().filter(|j| !j.finished()).map(|j| j.id).collect::<Vec<_>>();
+        for job in &self.state.suite.jobs {
+            job.cancel.store(true, Relaxed);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !unfinished(&self.state).is_empty() && std::time::Instant::now() < deadline {
+            if let Ok(suite::SuiteFound::JobDone(id, _)) = self.worker.rx.recv_timeout(Duration::from_millis(100))
+                && let Some(job) = self.state.suite.jobs.iter_mut().find(|j| j.id == id)
+            {
+                job.state = suite_state::JobState::Cancelled;
+            }
+        }
+    }
+
     fn save(&mut self) {
         if self.state.save_projects() {
             self.state.save(&self.settings_file);
@@ -258,9 +277,15 @@ impl eframe::App for App {
         self.state.suite.settle(false);
         self.save();
         self.state.save(&self.settings_file);
+        self.stop_exports();
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        if ui.ctx().input(|i| i.viewport().close_requested()) && self.state.suite.jobs.iter().any(|j| !j.finished()) {
+            ui.ctx().send_viewport_cmd(ViewportCommand::CancelClose);
+            self.state.suite.jobs_open = true;
+            self.state.say("Exports are still running: cancel them in Exports, or wait, then close", true);
+        }
         self.frame(ui);
     }
 }
@@ -437,5 +462,21 @@ mod shots {
             suite.set_pace(doc::Selection::Video(first), doc::Pace { rate: 1.5, reverse: true, curve: None });
         }
         shot_at(vec2(1280.0, 800.0), 1.5, "suite-speed.png");
+        {
+            let suite = &mut state.borrow_mut().suite;
+            for (state, name) in [
+                (suite_state::JobState::Done, "Summer Trip.mp4"),
+                (suite_state::JobState::Failed("Could not decode Cover.png".to_owned()), "Summer Trip (2).mp4"),
+                (suite_state::JobState::Running(0.42), "Summer Trip 4K.mp4"),
+                (suite_state::JobState::Waiting, "Summer Trip vertical.mp4"),
+            ] {
+                let mut config = suite.project().export.to_config(&[kaleido_engine::Codec::H264], (1920, 1080));
+                let id = suite.queue_export(&mut config);
+                let job = suite.jobs.iter_mut().find(|j| j.id == id).unwrap();
+                (job.state, job.output) = (state, PathBuf::from(name));
+            }
+            suite.jobs_open = true;
+        }
+        shot_at(vec2(1280.0, 800.0), 1.5, "suite-exports.png");
     }
 }

@@ -213,12 +213,87 @@ impl ExportUiState {
 
 /// `path` if nothing is there, otherwise the first free `name (2).ext`, `name (3).ext`...
 pub fn free_path(path: &Path) -> PathBuf {
-    if !path.exists() {
+    free_path_beside(path, &[])
+}
+
+/// `path`, or the first of `name (2).ext`, `name (3).ext`… that is neither a file nor in
+/// `taken` (the outputs of exports still waiting to run).
+pub fn free_path_beside(path: &Path, taken: &[PathBuf]) -> PathBuf {
+    let free = |p: &Path| !p.exists() && !taken.iter().any(|t| t == p);
+    if free(path) {
         return path.to_path_buf();
     }
     let stem = path.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
     let ext = path.extension().map_or_else(String::new, |e| format!(".{}", e.to_string_lossy()));
-    (2..).map(|n| path.with_file_name(format!("{stem} ({n}){ext}"))).find(|p| !p.exists()).unwrap_or_else(|| path.to_path_buf())
+    (2..).map(|n| path.with_file_name(format!("{stem} ({n}){ext}"))).find(|p| free(p)).unwrap_or_else(|| path.to_path_buf())
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum JobState {
+    Waiting,
+    Running(f32),
+    Done,
+    Failed(String),
+    Cancelled,
+}
+
+/// One export in the queue: the file it makes, how far it is, and its cancel switch.
+pub struct ExportJob {
+    pub id: u64,
+    pub output: PathBuf,
+    pub state: JobState,
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ExportJob {
+    pub fn finished(&self) -> bool {
+        !matches!(self.state, JobState::Waiting | JobState::Running(_))
+    }
+}
+
+/// A ready-made set of export settings; some also set the picture's shape.
+pub struct Preset {
+    pub name: &'static str,
+    pub format: ExportFormat,
+    pub codec: Codec,
+    pub resolution: usize,
+    pub fps: Option<u32>,
+    pub bitrate: BitratePreset,
+    pub aspect: Option<Aspect>,
+}
+
+pub const PRESETS: [Preset; 6] = [
+    Preset { name: "YouTube 1080p", format: ExportFormat::Mp4, codec: Codec::H264, resolution: 3, fps: None, bitrate: BitratePreset::Recommended, aspect: None },
+    Preset { name: "YouTube 4K", format: ExportFormat::Mp4, codec: Codec::Hevc, resolution: 1, fps: None, bitrate: BitratePreset::Recommended, aspect: None },
+    Preset { name: "TikTok, Reels, Shorts", format: ExportFormat::Mp4, codec: Codec::H264, resolution: 3, fps: Some(30), bitrate: BitratePreset::Recommended, aspect: Some(Aspect::Tall) },
+    Preset { name: "Instagram square", format: ExportFormat::Mp4, codec: Codec::H264, resolution: 3, fps: Some(30), bitrate: BitratePreset::Recommended, aspect: Some(Aspect::Square) },
+    Preset { name: "Small file (720p)", format: ExportFormat::Mp4, codec: Codec::H264, resolution: 4, fps: None, bitrate: BitratePreset::Lower, aspect: None },
+    Preset { name: "HEVC master", format: ExportFormat::Mov, codec: Codec::Hevc, resolution: 0, fps: None, bitrate: BitratePreset::Higher, aspect: None },
+];
+
+impl ExportUiState {
+    /// Takes `preset`'s settings, with the codec it names when this PC can encode it and
+    /// H.264 otherwise.
+    pub fn apply(&mut self, preset: &Preset, codecs: &[Codec]) {
+        self.format = FORMATS.iter().position(|(_, f)| *f == preset.format).unwrap_or(0);
+        self.codec = codecs.iter().position(|c| *c == preset.codec).or_else(|| codecs.iter().position(|c| *c == Codec::H264)).unwrap_or(0);
+        self.resolution = preset.resolution;
+        if let Some(fps) = preset.fps {
+            self.fps = FRAME_RATES.iter().position(|(_, f)| *f == fps).unwrap_or(self.fps);
+        }
+        self.bitrate_preset = preset.bitrate;
+        self.include_video = true;
+    }
+
+    /// Which preset these settings are, if any: one made for the picture's shape first.
+    pub fn preset(&self, codecs: &[Codec], aspect: Aspect) -> Option<usize> {
+        let fits = |p: &Preset| {
+            let mut probe = self.clone();
+            probe.apply(p, codecs);
+            probe.format == self.format && probe.codec == self.codec && probe.resolution == self.resolution && probe.fps == self.fps && probe.bitrate_preset == self.bitrate_preset && self.include_video
+        };
+        PRESETS.iter().position(|p| p.aspect == Some(aspect) && fits(p)).or_else(|| PRESETS.iter().position(|p| p.aspect.is_none() && fits(p)))
+    }
 }
 
 #[derive(Default)]
@@ -840,10 +915,11 @@ pub struct SuiteState {
     pub projects_list: Option<Vec<SavedProject>>,
     /// Export modal open state.
     pub export_open: bool,
-    /// Active background export progress (0.0..=1.0) if running.
-    pub export_progress: Option<f32>,
-    /// Last export error message, shown right inside the Export modal.
-    pub export_error: Option<String>,
+    /// The exports asked for since Suite started, in order; they run one at a time.
+    pub jobs: Vec<ExportJob>,
+    pub jobs_open: bool,
+    pub jobs_anchor: eframe::egui::Pos2,
+    next_job: u64,
     /// Current rendered preview frame texture + generation counter to trigger re-render.
     pub preview: Option<eframe::egui::TextureHandle>,
     pub preview_dirty: bool,
@@ -876,8 +952,10 @@ impl SuiteState {
             renaming: None,
             projects_list: None,
             export_open: false,
-            export_progress: None,
-            export_error: None,
+            jobs: Vec::new(),
+            jobs_open: false,
+            jobs_anchor: eframe::egui::Pos2::ZERO,
+            next_job: 1,
             preview: None,
             preview_dirty: true,
             preview_exact: true,
@@ -1076,6 +1154,17 @@ impl SuiteState {
             self.mark_dirty();
         }
         done
+    }
+
+    /// Puts an export of the open project in the queue: its file named so it takes no
+    /// existing file's name nor that of an export still waiting. Returns the job's id.
+    pub fn queue_export(&mut self, config: &mut ExportConfig) -> u64 {
+        let taken: Vec<PathBuf> = self.jobs.iter().filter(|j| !j.finished()).map(|j| j.output.clone()).collect();
+        config.output_path = free_path_beside(&self.project().export.output_path(), &taken);
+        let id = self.next_job;
+        self.next_job += 1;
+        self.jobs.push(ExportJob { id, output: config.output_path.clone(), state: JobState::Waiting, cancel: Default::default() });
+        id
     }
 
     pub fn freeze_frame(&mut self) -> bool {
@@ -1508,6 +1597,40 @@ mod tests {
         assert!(project.save(&folder).unwrap(), "it is written again in the new form");
         assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 7"));
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn queued_exports_never_share_a_name() {
+        let folder = scratch("queue");
+        let mut st = state();
+        st.project_mut().export.folder = folder.clone();
+        st.project_mut().export.name = "Trip".to_owned();
+        let codecs = [Codec::H264];
+        let mut first = st.project().export.to_config(&codecs, (1920, 1080));
+        let mut second = first.clone();
+        st.queue_export(&mut first);
+        st.queue_export(&mut second);
+        assert_eq!((first.output_path, second.output_path), (folder.join("Trip.mp4"), folder.join("Trip (2).mp4")));
+        st.jobs[0].state = JobState::Done;
+        let mut third = st.project().export.to_config(&codecs, (1920, 1080));
+        st.queue_export(&mut third);
+        assert_eq!(third.output_path, folder.join("Trip.mp4"), "a finished export's name is free again unless its file is there");
+        assert_eq!(st.jobs.iter().map(|j| j.id).collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_preset_sets_the_export_and_is_recognised_again() {
+        let mut st = state();
+        let codecs = [Codec::H264];
+        let export = &mut st.project_mut().export;
+        export.apply(&PRESETS[1], &codecs);
+        assert_eq!((export.codec, export.resolution), (0, 1), "no HEVC encoder here, so H.264 at 4K");
+        assert_eq!(export.preset(&codecs, Aspect::Source), Some(1));
+        export.apply(&PRESETS[2], &codecs);
+        assert_eq!(export.preset(&codecs, Aspect::Tall), Some(2));
+        assert_eq!(export.preset(&codecs, Aspect::Wide), Some(0), "on a wide picture the same settings are YouTube's");
+        export.fps = 5;
+        assert_ne!(export.preset(&codecs, Aspect::Tall), Some(2), "120 fps is not the vertical preset any more");
     }
 
     #[test]
