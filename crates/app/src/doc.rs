@@ -103,6 +103,9 @@ pub struct MediaAsset {
     /// and the desktop's sound apart).
     #[serde(default = "one")]
     pub audio_tracks: u32,
+    /// Its beats, at times of the file, once they were looked for.
+    #[serde(default)]
+    pub beats: Vec<Ticks>,
 }
 
 fn one() -> u32 {
@@ -894,7 +897,19 @@ impl Doc {
         self.video_end().max(self.audio_end()).max(self.text.iter().map(Track::end).max().unwrap_or(0))
     }
 
-    /// Every clip's start and end, but those of the clips in `except`, for snapping.
+    /// Where the beats of audio clip `clip` fall on the timeline.
+    pub fn beats_of(&self, clip: &AudioClip) -> Vec<Ticks> {
+        let Some(asset) = self.media.iter().find(|m| m.path == clip.path) else { return Vec::new() };
+        asset
+            .beats
+            .iter()
+            .filter_map(|beat| Some(clip.timeline_start + clip.pace.local(beat - clip.source_start, clip.duration)?))
+            .filter(|t| *t >= clip.timeline_start && *t <= clip.timeline_start + clip.duration)
+            .collect()
+    }
+
+    /// Every clip's start and end and every beat, but those of the clips in `except`, for
+    /// snapping.
     pub fn edges(&self, except: &[u64]) -> Vec<Ticks> {
         let mut edges = vec![0];
         let mut add = |id: u64, span: Span| {
@@ -905,6 +920,7 @@ impl Doc {
         self.video_clips().for_each(|c| add(c.id, c.span()));
         self.audio_clips().for_each(|c| add(c.id, c.span()));
         self.text_clips().for_each(|c| add(c.id, c.span()));
+        edges.extend(self.audio_clips().filter(|c| !except.contains(&c.id)).flat_map(|c| self.beats_of(c)));
         edges
     }
 
@@ -1347,6 +1363,17 @@ mod tests {
     }
 
     #[test]
+    fn a_song_s_beats_fall_on_its_clips_and_are_snapped_to() {
+        let mut doc = Doc::default();
+        doc.media.push(MediaAsset { id: 5, path: PathBuf::from("song.mp3"), name: "song.mp3".into(), kind: MediaKind::Audio, duration: s(60.0), size: (0, 0), fps: 0.0, has_audio: true, audio_tracks: 1, beats: vec![s(0.5), s(1.0), s(1.5), s(9.0)] });
+        let clip = AudioClip { id: 6, path: PathBuf::from("song.mp3"), stream: 0, name: "song".into(), timeline_start: s(10.0), source_start: s(0.5), duration: s(2.0), max_source_duration: s(60.0), volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0, pace: Pace::default() };
+        assert_eq!(doc.beats_of(&clip), [s(10.0), s(10.5), s(11.0)]);
+        doc.audio[0].clips.push(clip);
+        assert!(doc.edges(&[]).contains(&s(10.5)));
+        assert!(!doc.edges(&[6]).contains(&s(10.5)), "a clip being moved does not snap to its own beats");
+    }
+
+    #[test]
     fn the_piece_after_a_cut_has_no_transition_into_it() {
         let mut track = Track::new(1);
         let mut clip = video(2, 0.0, 4.0);
@@ -1362,7 +1389,7 @@ mod tests {
     fn relinking_points_every_use_at_the_new_file() {
         let mut doc = Doc::default();
         let old = PathBuf::from("D:\\Old\\a.mp4");
-        doc.media.push(MediaAsset { id: 5, path: old.clone(), name: "a.mp4".into(), kind: MediaKind::Video, duration: s(4.0), size: (1920, 1080), fps: 30.0, has_audio: true, audio_tracks: 1 });
+        doc.media.push(MediaAsset { id: 5, path: old.clone(), name: "a.mp4".into(), kind: MediaKind::Video, duration: s(4.0), size: (1920, 1080), fps: 30.0, has_audio: true, audio_tracks: 1, beats: Vec::new() });
         doc.audio[0].clips.push(AudioClip { id: 6, path: old.clone(), stream: 0, name: "a.mp4 (Audio)".into(), timeline_start: 0, source_start: 0, duration: s(4.0), max_source_duration: s(4.0), volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0, pace: Pace::default() });
         doc.relink(&old, Path::new("E:\\New\\b.mp4"));
         assert_eq!((doc.media[0].path.as_path(), doc.media[0].name.as_str()), (Path::new("E:\\New\\b.mp4"), "b.mp4"));

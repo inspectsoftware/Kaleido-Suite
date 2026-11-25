@@ -36,6 +36,8 @@ Library, which gains an "Open in Kaleido Suite" button in its next release.
 - **Text.** Overlays with their own font, size, colour, weight, alignment, position,
   opacity, box, outline and shadow, coming on and going off with a fade, rise, pop or
   typewriter.
+- **Beats.** A song's beats are found on the PC and marked on its clips, and clips
+  snap to them.
 - **Speed.** Clips play faster or slower, backwards, or along a speed curve, and a
   frame can be held.
 - **Motion.** Keyframes move, scale, turn and fade a layer over time, and clips that

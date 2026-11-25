@@ -159,6 +159,9 @@ impl App {
                         }
                     }
                 }
+                Action::FindBeats(path) => {
+                    let _ = self.worker.audio_tx.send(suite::AudioAsk::FindBeats(path));
+                }
                 Action::PickLut(clip) => {
                     if let Some(table) = win::pick_lut() {
                         match kaleido_suite_media::fx::Lut::read_cube(&table) {
@@ -320,6 +323,7 @@ mod shots {
         let beat: std::sync::Arc<[f32]> = (0..900).map(|i| ((i as f32 * 0.21).sin() * (i as f32 * 0.013).cos()).abs() * 0.9).collect();
         state.suite.waveforms.insert((PathBuf::from("D:\\Music\\Night Drive.mp3"), 0), beat);
         state.suite.project_mut().doc.audio[1].volume = 0.7;
+        state.suite.project_mut().doc.media[2].beats = (0..18).map(|i| doc::ticks(i as f64 * 0.5)).collect();
         state
     }
 

@@ -16,6 +16,7 @@ use kaleido_suite_media::{
     },
     fx::{Background, Blend, ColorGrade, Effects, FILTERS, FONTS, TextAlign, TextMotion, Transform, load_photo},
     motion::{Ease, SpeedCurve, TransitionKind},
+    beats::beats,
     mix::{SoundCache, Voice, peaks, sound, voices},
     play::{AudioClock, AudioClockState, AudioPlayer},
 };
@@ -44,12 +45,14 @@ pub enum AudioAsk {
     Play { token: u64, timeline: TimelineSpec, start_secs: f32 },
     /// Goes on playing with the timeline's sound as it now is.
     Remix { timeline: TimelineSpec },
+    FindBeats(PathBuf),
     Pause,
 }
 
 pub enum SuiteFound {
     AssetLoaded { path: PathBuf, found: bool, duration: Option<f32>, size: (u32, u32), fps: f32, audio_tracks: u32, thumb: Option<Picture> },
     Peaks { path: PathBuf, stream: usize, peaks: Arc<[f32]> },
+    Beats { path: PathBuf, beats: Vec<f32> },
     Preview { picture: Picture, undecodable: bool },
     ExportProgress(f32),
     ExportDone(Result<PathBuf, String>),
@@ -131,6 +134,11 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                             if let Some(player) = live {
                                 player.remix(voices(&timeline, &mut sounds).into(), frames(timeline.duration()));
                             }
+                        }
+                        Some(AudioAsk::FindBeats(path)) => {
+                            let found = beats(&sound(&mut sounds, &path, 0));
+                            let _ = tx_peaks.send(SuiteFound::Beats { path, beats: found });
+                            wake_audio();
                         }
                         Some(AudioAsk::Pause) => match live {
                             Some(player) => player.pause(),
@@ -263,6 +271,18 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
         match found {
             SuiteFound::Peaks { path, stream, peaks } => {
                 s.suite.waveforms.insert((path, stream), peaks);
+            }
+            SuiteFound::Beats { path, beats } => {
+                let marks: Vec<Ticks> = beats.iter().map(|b| ticks(*b as f64)).collect();
+                for proj in &mut s.suite.projects {
+                    proj.learn(|doc| doc.media.iter_mut().filter(|m| m.path == path).for_each(|m| m.beats = marks.clone()));
+                }
+                if marks.is_empty() {
+                    s.say("No steady beat found in this sound", true);
+                } else {
+                    s.say(format!("Found {} beats; clips snap to them", marks.len()), false);
+                }
+                s.suite.mark_dirty();
             }
             SuiteFound::AssetLoaded { path, found, duration, size, fps, audio_tracks, thumb } => {
                 if let Some(pic) = thumb {
@@ -1328,6 +1348,14 @@ fn audio_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     if let Some(pace) = paced {
         s.suite.set_pace(Selection::Audio(id), pace);
     }
+    let Some(path) = s.suite.project().doc.audio_clips().find(|c| c.id == id).map(|c| c.path.clone()) else { return };
+    let found = s.suite.project().doc.media.iter().find(|m| m.path == path).map_or(0, |m| m.beats.len());
+    let (row, _) = child.allocate_exact_size(vec2(child.available_width(), 32.0), Sense::hover());
+    let label = if found > 0 { format!("{found} beats marked") } else { "Find the beats".to_owned() };
+    if button(&child, row, "a-beats", "", &label, false, Kind::Plain).on_hover_text("Marks the beats of the song on its clips; moved clips snap to them").clicked() {
+        s.actions.push(Action::FindBeats(path));
+        s.say("Listening for the beat…", false);
+    }
 }
 
 const TRACK_H: f32 = 38.0;
@@ -1402,6 +1430,7 @@ struct ClipView {
     keys: Vec<Ticks>,
     joined: bool,
     wave: Option<(Arc<[f32]>, Ticks)>,
+    beats: Vec<Ticks>,
 }
 
 fn clip_views(doc: &Doc, lane: TrackRef, missing: &HashSet<PathBuf>, waveforms: &HashMap<(PathBuf, usize), Arc<[f32]>>, shown: impl Fn(Span, u64) -> bool) -> Vec<ClipView> {
@@ -1419,6 +1448,7 @@ fn clip_views(doc: &Doc, lane: TrackRef, missing: &HashSet<PathBuf>, waveforms: 
                 keys: c.keys.iter().filter_map(|k| Some(c.timeline_start + c.pace.local(k.at - c.source_start, c.duration)?)).filter(|t| *t >= c.timeline_start && *t <= c.timeline_start + c.duration).collect(),
                 joined: c.transition.is_some(),
                 wave: None,
+                beats: Vec::new(),
             })
             .collect(),
         TrackKind::Audio => doc.audio[lane.index]
@@ -1434,13 +1464,14 @@ fn clip_views(doc: &Doc, lane: TrackRef, missing: &HashSet<PathBuf>, waveforms: 
                 keys: Vec::new(),
                 joined: false,
                 wave: waveforms.get(&(c.path.clone(), c.stream)).map(|peaks| (peaks.clone(), c.source_start)),
+                beats: doc.beats_of(c),
             })
             .collect(),
         TrackKind::Text => doc.text[lane.index]
             .clips
             .iter()
             .filter(|c| shown(c.span(), c.id))
-            .map(|c| ClipView { sel: Selection::Text(c.id), span: c.span(), label: format!("T: {}", c.overlay.text.lines().next().unwrap_or("Text")), fill: Color32::from_rgb(88, 56, 46), missing: false, keys: Vec::new(), joined: false, wave: None })
+            .map(|c| ClipView { sel: Selection::Text(c.id), span: c.span(), label: format!("T: {}", c.overlay.text.lines().next().unwrap_or("Text")), fill: Color32::from_rgb(88, 56, 46), missing: false, keys: Vec::new(), joined: false, wave: None, beats: Vec::new() })
             .collect(),
     }
 }
@@ -1716,6 +1747,10 @@ fn lane_clips(ui: &Ui, canvas: Rect, order: &[TrackRef], zoom: f32, s: &mut Stat
                     painter.vline(x, (shown.center().y - loud.min(1.0) * half)..=(shown.center().y + loud.min(1.0) * half), Stroke::new(1.0, Color32::from_white_alpha(60)));
                     x += 2.0;
                 }
+            }
+            for beat in &view.beats {
+                let x = canvas.left() + secs(*beat) * zoom;
+                ui.painter().vline(x, (rect.top() + 2.0)..=(rect.top() + 9.0), Stroke::new(1.5, LIT));
             }
             for key in &view.keys {
                 let at = pos2(canvas.left() + secs(*key) * zoom, rect.bottom() - 7.0);
