@@ -4,7 +4,7 @@
 //! the start with no gaps.
 use kaleido_suite_media::{
     fx::{Background, ColorGrade, Effects, TextOverlay, Transform},
-    motion::{Ease, Key, TransitionKind, transform_at},
+    motion::{Ease, Key, SpeedCurve, TransitionKind, source_offset, transform_at},
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -139,6 +139,8 @@ pub struct VideoClip {
     /// How the clip before it on its track gives way to it.
     #[serde(default)]
     pub transition: Option<Transition>,
+    #[serde(default)]
+    pub pace: Pace,
     /// A `.cube` look-up table for its colour, mixed in at `lut_strength`.
     #[serde(default)]
     pub lut: Option<PathBuf>,
@@ -163,7 +165,7 @@ pub struct Transition {
 impl VideoClip {
     /// The time of its source at timeline time `t`, held inside the clip.
     pub fn source_at(&self, t: Ticks) -> Ticks {
-        self.source_start + (t - self.timeline_start).clamp(0, (self.duration - 1).max(0))
+        self.source_start + self.pace.offset((t - self.timeline_start).clamp(0, (self.duration - 1).max(0)), self.duration)
     }
 
     pub fn motion_keys(&self) -> Vec<Key> {
@@ -230,6 +232,66 @@ pub struct AudioClip {
     pub muted: bool,
     pub fade_in: f32,
     pub fade_out: f32,
+    #[serde(default)]
+    pub pace: Pace,
+}
+
+/// How fast a clip plays its source: `rate` times (zero holds one frame), backwards
+/// when `reverse`, shaped by `curve`. Its length on the timeline is the part of the
+/// source it plays over `rate`.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Pace {
+    pub rate: f32,
+    pub reverse: bool,
+    pub curve: Option<SpeedCurve>,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self { rate: 1.0, reverse: false, curve: None }
+    }
+}
+
+impl Pace {
+    pub fn frozen(self) -> bool {
+        self.rate <= 0.0
+    }
+
+    /// How much source `t` of timeline plays.
+    pub fn scale(self, t: Ticks) -> Ticks {
+        (t as f64 * self.rate as f64).round() as Ticks
+    }
+
+    /// How far into the source a clip `len` long is `local` into it.
+    pub fn offset(self, local: Ticks, len: Ticks) -> Ticks {
+        ticks(source_offset(secs(local), secs(len), self.rate, self.reverse, self.curve) as f64)
+    }
+
+    /// Where on a clip `len` long its source plays `at` (from the clip's source start),
+    /// for a steady pace.
+    pub fn local(self, at: Ticks, len: Ticks) -> Option<Ticks> {
+        if self.frozen() || self.curve.is_some() {
+            return None;
+        }
+        let forward = (at as f64 / self.rate as f64).round() as Ticks;
+        Some(if self.reverse { len - forward } else { forward })
+    }
+}
+
+/// Where a clip lands when dragged, as `dragged` says, for a clip that plays its source
+/// at `pace`: a faster clip reaches the end of its source sooner, and a reversed one
+/// is trimmed at the other end of it.
+pub fn paced_drag(edge: Edge, from: Span, delta: Ticks, rate: Rate, source_len: Option<Ticks>, pace: Pace) -> Span {
+    let Some(available) = source_len.filter(|_| !pace.frozen()) else { return dragged(edge, from, delta, rate, None) };
+    if pace.rate == 1.0 && !pace.reverse {
+        return dragged(edge, from, delta, rate, Some(available));
+    }
+    let on_timeline = |t: Ticks| (t as f64 / pace.rate as f64).round() as Ticks;
+    let total = on_timeline(available);
+    let mirror = |source: Ticks, len: Ticks| if pace.reverse { total - source - len } else { source };
+    let to = dragged(edge, Span { source: mirror(on_timeline(from.source), from.len), ..from }, delta, rate, Some(total));
+    Span { source: pace.scale(mirror(to.source, to.len)), ..to }
 }
 
 /// A text overlay clip on a text track.
@@ -396,18 +458,30 @@ pub trait Clip: Clone {
     /// The length of the file it plays, for a clip that plays a part of one.
     fn source_len(&self) -> Option<Ticks>;
 
+    fn pace(&self) -> Pace {
+        Pace::default()
+    }
+
+    fn set_pace(&mut self, _pace: Pace) {}
+
     /// The clip with its first `by` cut off: it starts later and, when it plays a file,
     /// plays it from later.
     fn without_head(&self, by: Ticks) -> Self {
         let mut rest = self.clone();
-        let span = self.span();
-        let source = if self.source_len().is_some() { span.source + by } else { span.source };
+        let (span, pace) = (self.span(), self.pace());
+        let moves = self.source_len().is_some() && !pace.reverse;
+        let source = if moves { span.source + pace.scale(by) } else { span.source };
         rest.set_span(Span { start: span.start + by, source, len: span.len - by });
+        rest.set_pace(Pace { curve: None, ..pace });
         rest
     }
 
-    fn set_len(&mut self, len: Ticks) {
-        self.set_span(Span { len, ..self.span() });
+    /// Keeps the first `len` of the clip.
+    fn keep_head(&mut self, len: Ticks) {
+        let (span, pace) = (self.span(), self.pace());
+        let source = if self.source_len().is_some() && pace.reverse { span.source + pace.scale(span.len - len) } else { span.source };
+        self.set_span(Span { len, source, ..span });
+        self.set_pace(Pace { curve: None, ..pace });
     }
 
     /// Forgets what tied the clip to the one before it, once it is a new piece cut off
@@ -436,6 +510,14 @@ impl Clip for VideoClip {
         (!self.is_photo).then_some(self.max_source_duration)
     }
 
+    fn pace(&self) -> Pace {
+        self.pace
+    }
+
+    fn set_pace(&mut self, pace: Pace) {
+        self.pace = pace;
+    }
+
     fn begins_anew(&mut self) {
         self.transition = None;
     }
@@ -460,6 +542,14 @@ impl Clip for AudioClip {
 
     fn source_len(&self) -> Option<Ticks> {
         Some(self.max_source_duration)
+    }
+
+    fn pace(&self) -> Pace {
+        self.pace
+    }
+
+    fn set_pace(&mut self, pace: Pace) {
+        self.pace = pace;
     }
 }
 
@@ -588,7 +678,7 @@ impl<C: Clip> Track<C> {
             }
             if under.start < over.start {
                 let mut head = clip.clone();
-                head.set_len(over.start - under.start);
+                head.keep_head(over.start - under.start);
                 if head.span().len >= min_piece {
                     kept.push(head);
                 }
@@ -635,7 +725,7 @@ impl<C: Clip> Track<C> {
         let mut after = self.clips[idx].without_head(at - span.start);
         after.set_id(new_id);
         after.begins_anew();
-        self.clips[idx].set_len(at - span.start);
+        self.clips[idx].keep_head(at - span.start);
         self.clips.insert(idx + 1, after);
         true
     }
@@ -746,6 +836,32 @@ impl Doc {
             TrackKind::Audio => self.audio.iter().find_map(|t| t.get(id)).map(Clip::span),
             TrackKind::Text => self.text.iter().find_map(|t| t.get(id)).map(Clip::span),
         }
+    }
+
+    pub fn pace_of(&self, sel: Selection) -> Pace {
+        let id = sel.id();
+        match sel.kind() {
+            TrackKind::Video => self.video.iter().find_map(|t| t.get(id)).map_or_else(Pace::default, Clip::pace),
+            TrackKind::Audio => self.audio.iter().find_map(|t| t.get(id)).map_or_else(Pace::default, Clip::pace),
+            TrackKind::Text => Pace::default(),
+        }
+    }
+
+    /// Plays clip `sel` at `pace`, keeping the part of its source it played at `from`
+    /// (its length and pace when the change began): faster makes it shorter, slower
+    /// longer. A held frame keeps its length.
+    pub fn set_pace(&mut self, sel: Selection, from: (Ticks, Pace), pace: Pace) {
+        let Some(span) = self.span_of(sel) else { return };
+        let (was, old) = from;
+        let len = if old.frozen() || pace.frozen() { span.len } else { self.rate.floor((was as f64 * old.rate as f64 / pace.rate as f64) as Ticks).max(self.frame()) };
+        let id = sel.id();
+        match sel.kind() {
+            TrackKind::Video => self.video_clip_mut(id).map(|c| c.pace = pace),
+            TrackKind::Audio => self.audio_clip_mut(id).map(|c| c.pace = pace),
+            TrackKind::Text => None,
+        };
+        self.set_span(sel, Span { len, ..span });
+        self.settle_clip(sel);
     }
 
     pub fn source_len_of(&self, sel: Selection) -> Option<Ticks> {
@@ -1169,6 +1285,7 @@ mod tests {
             transform: Transform::default(),
             keys: Vec::new(),
             transition: None,
+            pace: Pace::default(),
             lut: None,
             lut_strength: 1.0,
         }
@@ -1191,6 +1308,45 @@ mod tests {
     }
 
     #[test]
+    fn a_faster_or_reversed_clip_is_trimmed_within_its_source() {
+        let rate = Rate::default();
+        let double = Pace { rate: 2.0, ..Pace::default() };
+        let from = Span { start: 0, source: 0, len: s(1.0) };
+        assert_eq!(paced_drag(Edge::Right, from, s(20.0), rate, Some(s(10.0)), double).len, s(5.0), "ten seconds of source last five at double speed");
+        let back = Pace { reverse: true, ..Pace::default() };
+        let from = Span { start: s(2.0), source: 0, len: s(2.0) };
+        assert_eq!(paced_drag(Edge::Left, from, -s(1.0), rate, Some(s(10.0)), back), Span { start: s(1.0), source: 0, len: s(3.0) }, "a reversed clip grows at the top of its source");
+        assert_eq!(paced_drag(Edge::Right, from, -s(0.5), rate, Some(s(10.0)), back), Span { start: s(2.0), source: s(0.5), len: s(1.5) });
+        let held = Pace { rate: 0.0, ..Pace::default() };
+        assert_eq!(paced_drag(Edge::Right, from, s(30.0), rate, Some(s(10.0)), held).len, s(32.0), "a held frame lasts as long as it is made to");
+    }
+
+    #[test]
+    fn a_reversed_clip_cut_in_two_keeps_each_part_of_its_source() {
+        let mut track = Track::new(1);
+        let mut clip = video(2, 0.0, 4.0);
+        clip.pace.reverse = true;
+        track.clips.push(clip);
+        assert!(track.split(2, s(1.0), 3));
+        assert_eq!(track.clips.iter().map(|c| (c.source_start, c.duration)).collect::<Vec<_>>(), [(s(3.0), s(1.0)), (0, s(3.0))]);
+        assert!((s(4.0) - track.clips[0].source_at(0)).abs() < s(0.002), "it starts at the top of its source");
+    }
+
+    #[test]
+    fn a_new_speed_keeps_the_source_the_clip_plays() {
+        let mut doc = Doc::default();
+        doc.audio[0].clips.push(AudioClip { id: 9, path: PathBuf::from("a.wav"), stream: 0, name: "a".into(), timeline_start: 0, source_start: 0, duration: s(4.0), max_source_duration: s(60.0), volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0, pace: Pace::default() });
+        let sel = Selection::Audio(9);
+        let from = (s(4.0), Pace::default());
+        for step in 1..=20 {
+            doc.set_pace(sel, from, Pace { rate: 1.0 + step as f32 * 0.05, ..Pace::default() });
+        }
+        assert_eq!(doc.span_of(sel).unwrap().len, s(2.0));
+        doc.set_pace(sel, (s(2.0), Pace { rate: 2.0, ..Pace::default() }), Pace { rate: 0.5, ..Pace::default() });
+        assert_eq!(doc.span_of(sel).unwrap().len, s(8.0));
+    }
+
+    #[test]
     fn the_piece_after_a_cut_has_no_transition_into_it() {
         let mut track = Track::new(1);
         let mut clip = video(2, 0.0, 4.0);
@@ -1207,7 +1363,7 @@ mod tests {
         let mut doc = Doc::default();
         let old = PathBuf::from("D:\\Old\\a.mp4");
         doc.media.push(MediaAsset { id: 5, path: old.clone(), name: "a.mp4".into(), kind: MediaKind::Video, duration: s(4.0), size: (1920, 1080), fps: 30.0, has_audio: true, audio_tracks: 1 });
-        doc.audio[0].clips.push(AudioClip { id: 6, path: old.clone(), stream: 0, name: "a.mp4 (Audio)".into(), timeline_start: 0, source_start: 0, duration: s(4.0), max_source_duration: s(4.0), volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0 });
+        doc.audio[0].clips.push(AudioClip { id: 6, path: old.clone(), stream: 0, name: "a.mp4 (Audio)".into(), timeline_start: 0, source_start: 0, duration: s(4.0), max_source_duration: s(4.0), volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0, pace: Pace::default() });
         doc.relink(&old, Path::new("E:\\New\\b.mp4"));
         assert_eq!((doc.media[0].path.as_path(), doc.media[0].name.as_str()), (Path::new("E:\\New\\b.mp4"), "b.mp4"));
         assert_eq!(doc.audio[0].clips[0].path, PathBuf::from("E:\\New\\b.mp4"));

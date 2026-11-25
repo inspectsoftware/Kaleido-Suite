@@ -425,5 +425,13 @@ mod shots {
             suite.project_mut().doc.canvas.aspect = doc::Aspect::Tall;
         }
         shot_at(vec2(1280.0, 800.0), 1.5, "suite-layer.png");
+        {
+            let suite = &mut state.borrow_mut().suite;
+            suite.project_mut().inspector_tab = suite_state::InspectorTab::Speed;
+            suite.project_mut().doc.canvas.aspect = doc::Aspect::Source;
+            let first = suite.project().doc.video[0].clips[0].id;
+            suite.set_pace(doc::Selection::Video(first), doc::Pace { rate: 1.5, reverse: true, curve: None });
+        }
+        shot_at(vec2(1280.0, 800.0), 1.5, "suite-speed.png");
     }
 }

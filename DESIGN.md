@@ -62,7 +62,7 @@ beside it.
 | Part | File | Notes |
 |---|---|---|
 | Pictures and effects | `fx.rs` | Loads photos through Windows' imaging component (PNG, JPEG, BMP, the first frame of a GIF). The settings of colour (brightness, contrast, saturation, temperature, exposure), effects (grayscale, sepia, vignette, blur, sharpen) and filters, `.cube` look-up tables (`Lut`), how much of a clip its fades show, a layer's `Transform` and `Blend`, the canvas `Background`, and text drawn with GDI in Segoe UI. |
-| Motion | `motion.rs` | Keyframes (`Key`, `Ease`, `transform_at`, eased with smoothstep) and the transitions between two clips, each giving what it does to the outgoing and the incoming clip at a point of its progress (`Shape`: opacity, a move across, a crop). `TimelineSpec::drawn_at` puts both clips of a transition into the picture, held on their last and first frames past their ends. Text motions are `TextOverlay::at` in `fx.rs`, which also draws the outline (the letters' cover grown by a separable maximum) and the shadow (that blurred and moved). |
+| Motion | `motion.rs` | Speed curves and `source_offset` (how far into its source a clip is at a time of it, at its speed, backwards or along its curve), keyframes (`Key`, `Ease`, `transform_at`, eased with smoothstep) and the transitions between two clips, each giving what it does to the outgoing and the incoming clip at a point of its progress (`Shape`: opacity, a move across, a crop). `TimelineSpec::drawn_at` puts both clips of a transition into the picture, held on their last and first frames past their ends. Text motions are `TextOverlay::at` in `fx.rs`, which also draws the outline (the letters' cover grown by a separable maximum) and the shadow (that blurred and moved). |
 | Compositor | `gpu.rs` | Direct3D 11, on the graphics card or, without one, on Windows' software renderer (WARP). Each layer is uploaded as a texture and drawn as a quad, fitted inside the canvas and then moved, scaled and turned, at its opacity, premultiplied, with one blend state per blend mode, inside its crop (a scissor rectangle, for wipes), its pixels graded, sharpened or blurred and looked up in its table on the way. A blurred background is the bottom picture drawn to cover an eighth-size target and blurred there in two directions, twice. The canvas is read back as RGBA. Shaders are compiled when it starts (`D3DCompile`). Tested on WARP. |
 | Sound | `mix.rs` | The timeline's sound as voices: for each audible clip and sound track, its decoded sound (kept per file and track), where it starts, the part it plays, its gain (clip times track) and fades. Playback and the export mix the same voices, so what is heard is what is exported. Waveform peaks, a hundred a second. |
 | Playback | `play.rs` | The timeline's sound through WASAPI in shared mode, on a thread of its own (`suite-audio`), mixing the voices as it writes each buffer; new voices (`remix`) take over where it is, so a change is heard within a buffer. The output stream stays open, paused, while Suite runs, so Play is heard at once without Windows' fade-in. `AudioClock` says what is being heard, and the preview's pictures follow it; each Play has a token, and an older one can never overwrite a newer one's state (unit tested). With nothing to hear, or no output device, the preview follows the wall clock. |
@@ -237,7 +237,17 @@ every codec.
 13. **Sound is mixed while it plays.** The player holds voices, not a mixed buffer, so
    a volume, a mute or a trim changes what is heard without restarting playback. A
    file's sound tracks are kept apart throughout. Project files went to version 5.
-14. **The installer has no `AppMutex`.** The updater runs the setup with
+14. **Speed is a pace on the clip, not a new length of source.** A clip keeps the part
+   of its source it plays; its pace (rate, backwards, curve) says how that part is
+   spread over its time on the timeline, so changing the speed changes its length.
+   A rate of zero holds one frame. A speed curve only moves time around inside the
+   clip (each curve is scaled to play as much source as the steady speed), so trims
+   and limits work the same with or without one. Trimming a reversed clip trims the
+   other end of its source; cutting a clip with a curve leaves both pieces at its
+   steady speed. A change of speed made with a slider is worked out from the clip as
+   it was when the slider was taken, so lengths do not drift. Project files went to
+   version 6.
+15. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 
@@ -247,6 +257,8 @@ every codec.
   different at the preview's size and the export's.
 - A look-up table's domain is taken as 0 to 1, and only 3D tables are read.
 - A file's sound is decoded whole into memory the first time it is needed.
+- A reversed clip plays backwards by seeking to each frame, so its preview is slow;
+  its export is right. Sound at another speed changes pitch.
 - Each picture is read back from the graphics card, for the preview and for the
   encoder alike.
 - Files are read by Windows' decoders, not FFmpeg yet.

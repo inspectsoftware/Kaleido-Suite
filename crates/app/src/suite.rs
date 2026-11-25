@@ -2,7 +2,7 @@
 //! Media bin, live Preview, Inspector (Color, Effects, Text, Audio), multi-track Timeline,
 //! and Export dialog.
 use crate::{
-    doc::{Aspect, Clip, Doc, Edge, MediaKind, SECOND, Transition, Selection, Span, Ticks, TrackKind, TrackRef, dragged, secs, snap_near, ticks},
+    doc::{Aspect, Clip, Doc, Edge, MediaKind, Pace, SECOND, Transition, paced_drag, Selection, Span, Ticks, TrackKind, TrackRef, secs, snap_near, ticks},
     kit::*,
     state::{Action, State},
     suite_state::{BitratePreset, Drag, FORMATS, FRAME_RATES, InspectorTab, RESOLUTIONS, SuiteState, free_path, saved_projects},
@@ -15,7 +15,7 @@ use kaleido_suite_media::{
         ExportConfig, TimelineSpec, Renderer, export_still_frame, export_timeline,
     },
     fx::{Background, Blend, ColorGrade, Effects, FILTERS, FONTS, TextAlign, TextMotion, Transform, load_photo},
-    motion::{Ease, TransitionKind},
+    motion::{Ease, SpeedCurve, TransitionKind},
     mix::{SoundCache, Voice, peaks, sound, voices},
     play::{AudioClock, AudioClockState, AudioPlayer},
 };
@@ -1026,9 +1026,9 @@ fn toggle_row(ui: &mut Ui, salt: impl Salt, label: &str, on: &mut bool) -> bool 
 
 fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     let tab_r = Rect::from_min_size(inner.min, vec2(inner.width(), 28.0));
-    let tabs = [InspectorTab::Color, InspectorTab::Effects, InspectorTab::Layer];
+    let tabs = [InspectorTab::Color, InspectorTab::Effects, InspectorTab::Layer, InspectorTab::Speed];
     let tab_idx = tabs.iter().position(|t| *t == s.suite.project().inspector_tab).unwrap_or(0);
-    if let Some(pick) = segmented(ui, tab_r, "suite-insp-tabs", &["Color", "Effects", "Layer"], tab_idx) {
+    if let Some(pick) = segmented(ui, tab_r, "suite-insp-tabs", &["Color", "Effects", "Layer", "Speed"], tab_idx) {
         s.suite.project_mut().inspector_tab = tabs[pick];
     }
 
@@ -1036,6 +1036,8 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     let mut dirty = false;
     let mut want_detach = false;
     let mut want_lut = false;
+    let mut want_freeze = false;
+    let mut paced = None;
 
     let tab = s.suite.project().inspector_tab;
     let playhead = s.suite.project().playhead;
@@ -1045,7 +1047,18 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     child.spacing_mut().item_spacing.y = 4.0;
     let faded = ScrollArea::vertical().id_salt("suite-insp-scroll").auto_shrink(false).show(&mut child, |ui| {
         ui.set_max_width((body.width() - 12.0).max(120.0));
-        if tab == InspectorTab::Layer {
+        if tab == InspectorTab::Speed {
+            if clip.is_photo {
+                let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+                ui.painter().text(row.left_center(), Align2::LEFT_CENTER, "A photo has no speed: trim it to change how long it shows", f(12.0), DIM);
+            } else {
+                paced = pace_rows(ui, "v-pace", clip.pace);
+                let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+                if button(ui, row, "v-freeze", "", "Hold the frame at the playhead", false, Kind::Plain).on_hover_text("Splits the clip at the playhead and holds that picture for two seconds").clicked() {
+                    want_freeze = true;
+                }
+            }
+        } else if tab == InspectorTab::Layer {
             let source = clip.source_at(playhead);
             let on_key = clip.key_at(source);
             let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
@@ -1190,6 +1203,12 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     if want_lut {
         s.actions.push(Action::PickLut(id));
     }
+    if let Some(pace) = paced {
+        s.suite.set_pace(Selection::Video(id), pace);
+    }
+    if want_freeze && !s.suite.freeze_frame() {
+        s.say("Move the playhead onto the video clip to hold a frame of it", true);
+    }
     if want_detach && s.suite.detach_audio() {
         s.say("Sound detached onto an audio track", false);
     }
@@ -1302,8 +1321,12 @@ fn audio_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     dirty |= toggle_row(&mut child, "a-mute", "Mute", &mut ac.muted);
     dirty |= slider_row(&mut child, "a-fi", "Fade In", &mut ac.fade_in, 0.0, 3.0, |v| format!("{:.1} s", v));
     dirty |= slider_row(&mut child, "a-fo", "Fade Out", &mut ac.fade_out, 0.0, 3.0, |v| format!("{:.1} s", v));
+    let paced = pace_rows(&mut child, "a-pace", ac.pace);
     if dirty {
         s.suite.mark_dirty();
+    }
+    if let Some(pace) = paced {
+        s.suite.set_pace(Selection::Audio(id), pace);
     }
 }
 
@@ -1312,6 +1335,49 @@ const TRACK_GAP: f32 = 2.0;
 const HEAD_W: f32 = 144.0;
 const RULER_H: f32 = 22.0;
 const SNAP_PX: f32 = 8.0;
+
+fn pace_note(pace: Pace) -> String {
+    let mut note = String::new();
+    if pace.frozen() {
+        return " · held frame".to_owned();
+    }
+    if pace.rate != 1.0 {
+        note += &format!(" · {}×", trim_number(pace.rate));
+    }
+    if let Some(curve) = pace.curve {
+        note += &format!(" · {}", curve.name());
+    }
+    if pace.reverse {
+        note += " · reversed";
+    }
+    note
+}
+
+fn trim_number(value: f32) -> String {
+    let text = format!("{value:.2}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// The speed, reverse and curve rows of the inspector. Returns the pace it was set to.
+fn pace_rows(ui: &mut Ui, salt: &str, pace: Pace) -> Option<Pace> {
+    let mut next = pace;
+    if pace.frozen() {
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+        ui.painter().text(row.left_center(), Align2::LEFT_CENTER, "A held frame: it shows one picture for as long as it lasts", f(12.0), DIM);
+        return None;
+    }
+    let mut rate = pace.rate;
+    if slider_row(ui, (salt, "speed"), "Speed", &mut rate, 0.1, 8.0, |v| format!("{}×", trim_number(v))) {
+        next.rate = (rate * 20.0).round() / 20.0;
+    }
+    toggle_row(ui, (salt, "reverse"), "Play backwards", &mut next.reverse);
+    let names: Vec<&str> = ["Steady"].into_iter().chain(SpeedCurve::ALL.map(SpeedCurve::name)).collect();
+    let at = pace.curve.and_then(|c| SpeedCurve::ALL.iter().position(|k| *k == c)).map_or(0, |i| i + 1);
+    if let Some(pick) = choice_row(ui, (salt, "curve"), "Speed curve", &names, at) {
+        next.curve = pick.checked_sub(1).map(|i| SpeedCurve::ALL[i]);
+    }
+    (next != pace).then_some(next)
+}
 
 fn lane_order(doc: &Doc) -> Vec<TrackRef> {
     let refs = |kind, count: usize| (0..count).map(move |index| TrackRef { kind, index });
@@ -1347,10 +1413,10 @@ fn clip_views(doc: &Doc, lane: TrackRef, missing: &HashSet<PathBuf>, waveforms: 
             .map(|c| ClipView {
                 sel: Selection::Video(c.id),
                 span: c.span(),
-                label: format!("{}{}", c.name, if !c.is_photo && !c.audio_linked { " · no sound" } else { "" }),
+                label: format!("{}{}{}", c.name, pace_note(c.pace), if !c.is_photo && !c.audio_linked && !c.pace.frozen() { " · no sound" } else { "" }),
                 fill: if c.is_photo { Color32::from_rgb(52, 64, 82) } else { Color32::from_rgb(56, 56, 62) },
                 missing: missing.contains(&c.path),
-                keys: c.keys.iter().map(|k| c.timeline_start + k.at - c.source_start).filter(|t| *t >= c.timeline_start && *t <= c.timeline_start + c.duration).collect(),
+                keys: c.keys.iter().filter_map(|k| Some(c.timeline_start + c.pace.local(k.at - c.source_start, c.duration)?)).filter(|t| *t >= c.timeline_start && *t <= c.timeline_start + c.duration).collect(),
                 joined: c.transition.is_some(),
                 wave: None,
             })
@@ -1362,7 +1428,7 @@ fn clip_views(doc: &Doc, lane: TrackRef, missing: &HashSet<PathBuf>, waveforms: 
             .map(|c| ClipView {
                 sel: Selection::Audio(c.id),
                 span: c.span(),
-                label: c.name.clone(),
+                label: format!("{}{}", c.name, pace_note(c.pace)),
                 fill: if c.muted { Color32::from_rgb(44, 44, 44) } else { Color32::from_rgb(36, 74, 68) },
                 missing: missing.contains(&c.path),
                 keys: Vec::new(),
@@ -1725,10 +1791,10 @@ fn drag_clips(ui: &Ui, canvas: Rect, order: &[TrackRef], zoom: f32, suite: &mut 
     };
     match drag.edge {
         Edge::Left | Edge::Right => {
-            let source_len = doc.source_len_of(drag.held);
-            let rough = dragged(drag.edge, from, delta, rate, source_len);
+            let (source_len, pace) = (doc.source_len_of(drag.held), doc.pace_of(drag.held));
+            let rough = paced_drag(drag.edge, from, delta, rate, source_len, pace);
             let edge = if drag.edge == Edge::Left { rough.start } else { rough.end() };
-            let to = dragged(drag.edge, from, delta + pull(&[edge]), rate, source_len);
+            let to = paced_drag(drag.edge, from, delta + pull(&[edge]), rate, source_len, pace);
             doc.set_span(drag.held, to);
             if doc.track_of(drag.held) == Some(TrackRef::MAIN) {
                 doc.video[0].pack();

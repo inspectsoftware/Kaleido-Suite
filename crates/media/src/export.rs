@@ -5,7 +5,7 @@ use crate::{
     fx::{Background, ColorGrade, Effects, Lut, TextOverlay, Transform, composite_text, load_photo},
     gpu::{Compositor, Layer, Look},
     mix::{SoundCache, mix, voices},
-    motion::{Key, Shape, TransitionKind, transform_at},
+    motion::{Key, Shape, SpeedCurve, TransitionKind, source_offset, transform_at},
 };
 use kaleido_engine::{Codec, Container, OfflineVideo, RateControl, SAMPLE_RATE as RATE, Viewer, save_picture};
 use std::{
@@ -84,6 +84,28 @@ pub struct VideoClipSpec {
     pub lut_strength: f32,
     /// How many sound tracks its file has; its sound plays them all.
     pub audio_streams: usize,
+    pub speed: Speed,
+}
+
+/// How fast a clip plays its source: `rate` times (zero holds one frame), backwards
+/// when `reverse`, shaped by `curve`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Speed {
+    pub rate: f32,
+    pub reverse: bool,
+    pub curve: Option<SpeedCurve>,
+}
+
+impl Default for Speed {
+    fn default() -> Self {
+        Self { rate: 1.0, reverse: false, curve: None }
+    }
+}
+
+impl Speed {
+    pub fn offset(&self, local: f32, duration: f32) -> f32 {
+        source_offset(local, duration, self.rate, self.reverse, self.curve)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -91,6 +113,7 @@ pub struct AudioClipSpec {
     pub path: PathBuf,
     /// Which sound track of the file it plays.
     pub stream: usize,
+    pub speed: Speed,
     pub timeline_start: f32,
     pub source_start: f32,
     pub duration: f32,
@@ -164,6 +187,8 @@ impl TimelineSpec {
                 v.source_start.to_bits().hash(&mut h);
                 v.duration.to_bits().hash(&mut h);
                 v.volume.to_bits().hash(&mut h);
+                v.speed.rate.to_bits().hash(&mut h);
+                (v.speed.reverse, v.speed.curve.map(|c| c as u8), v.audio_streams).hash(&mut h);
                 v.effects.fade_in.to_bits().hash(&mut h);
                 v.effects.fade_out.to_bits().hash(&mut h);
             }
@@ -177,6 +202,8 @@ impl TimelineSpec {
                 a.source_start.to_bits().hash(&mut h);
                 a.duration.to_bits().hash(&mut h);
                 a.volume.to_bits().hash(&mut h);
+                a.speed.rate.to_bits().hash(&mut h);
+                (a.speed.reverse, a.speed.curve.map(|c| c as u8)).hash(&mut h);
                 a.fade_in.to_bits().hash(&mut h);
                 a.fade_out.to_bits().hash(&mut h);
             }
@@ -240,7 +267,7 @@ impl Renderer {
                     .entry(clip.path.clone())
                     .or_insert_with(|| Viewer::open_within(&clip.path, (width as u32, height as u32)))
                     .as_mut()
-                    .and_then(|v| v.frame_mode(Duration::from_secs_f32((clip.source_start + local_t).max(0.0)), exact))
+                    .and_then(|v| v.frame_mode(Duration::from_secs_f32((clip.source_start + clip.speed.offset(local_t, clip.duration)).max(0.0)), exact))
             };
             let Some((w, h, rgba)) = raw else {
                 undecodable = Some(clip.path.clone());
@@ -249,7 +276,7 @@ impl Renderer {
             if let Some(file) = &clip.lut {
                 self.luts.entry(file.clone()).or_insert_with(|| Lut::read_cube(file).ok());
             }
-            let mut transform = transform_at(clip.transform, &clip.keys, clip.source_start + local_t);
+            let mut transform = transform_at(clip.transform, &clip.keys, clip.source_start + clip.speed.offset(local_t, clip.duration));
             transform.x += shape.shift;
             let opacity = transform.opacity * clip.effects.fade_at(local_t, clip.duration) * shape.opacity;
             pictures.push((w, h, rgba, transform, opacity, shape.crop, clip));
@@ -411,6 +438,7 @@ mod tests {
             lut: None,
             lut_strength: 1.0,
             audio_streams: 1,
+            speed: Speed::default(),
         };
         let timeline = TimelineSpec { video_clips: vec![clip(0.0, None), clip(2.0, Some((TransitionKind::Dissolve, 1.0)))], ..TimelineSpec::default() };
         let drawn = |t: f32| timeline.drawn_at(t).iter().map(|(c, shape)| (c.timeline_start, (shape.opacity * 10.0).round())).collect::<Vec<_>>();
@@ -446,6 +474,7 @@ mod tests {
             lut: None,
             lut_strength: 1.0,
             audio_streams: 1,
+            speed: Speed::default(),
         };
         let timeline = TimelineSpec {
             video_clips: vec![clip(Transform { scale: 0.5, x: 0.25, ..Transform::default() })],

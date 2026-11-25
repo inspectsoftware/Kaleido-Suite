@@ -51,6 +51,68 @@ pub fn transform_at(base: Transform, keys: &[Key], at: f32) -> Transform {
     }
 }
 
+/// How a clip's speed changes across it. Each curve is scaled so the clip plays as
+/// much of its source as it would at a steady speed: it only moves time around within
+/// the clip.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum SpeedCurve {
+    /// Slow at the start, fast at the end.
+    RampUp,
+    /// Fast at the start, slow at the end.
+    RampDown,
+    /// Slow at both ends, fast in the middle.
+    Montage,
+    /// Fast at both ends, slow in the middle.
+    Hero,
+    /// Like Hero, slower still in the middle.
+    Bullet,
+}
+
+impl SpeedCurve {
+    pub const ALL: [SpeedCurve; 5] = [SpeedCurve::RampUp, SpeedCurve::RampDown, SpeedCurve::Montage, SpeedCurve::Hero, SpeedCurve::Bullet];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SpeedCurve::RampUp => "Ramp up",
+            SpeedCurve::RampDown => "Ramp down",
+            SpeedCurve::Montage => "Montage",
+            SpeedCurve::Hero => "Hero",
+            SpeedCurve::Bullet => "Bullet",
+        }
+    }
+
+    /// The speed `a + b·u` or `a + b·sin(πu)`, `u` from 0 to 1 across the clip, as `(a, b, bump)`.
+    fn shape(self) -> (f32, f32, bool) {
+        match self {
+            SpeedCurve::RampUp => (0.25, 1.5, false),
+            SpeedCurve::RampDown => (1.75, -1.5, false),
+            SpeedCurve::Montage => (0.3634, 1.0, true),
+            SpeedCurve::Hero => (1.7639, -1.2, true),
+            SpeedCurve::Bullet => (1.9549, -1.5, true),
+        }
+    }
+
+    /// How much of the clip's source has played `u` of the way through it, from 0 to 1:
+    /// the speed's integral up to `u` over its integral across the whole clip.
+    pub fn progress(self, u: f32) -> f32 {
+        use std::f32::consts::PI;
+        let (a, b, bump) = self.shape();
+        let area = |u: f32| if bump { a * u + b / PI * (1.0 - (PI * u).cos()) } else { a * u + b * u * u / 2.0 };
+        (area(u.clamp(0.0, 1.0)) / area(1.0)).clamp(0.0, 1.0)
+    }
+}
+
+/// How far into its source a clip is `local` seconds into it: at `speed` times (zero
+/// holds its first frame), backwards when `reverse`, shaped by `curve`.
+pub fn source_offset(local: f32, duration: f32, speed: f32, reverse: bool, curve: Option<SpeedCurve>) -> f32 {
+    let span = duration * speed;
+    let played = match curve {
+        Some(curve) if duration > 0.0 => curve.progress(local / duration) * span,
+        _ => local * speed,
+    };
+    if reverse { (span - played - 0.001).max(0.0) } else { played }
+}
+
 /// How one clip gives way to the next on its track.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum TransitionKind {
@@ -118,6 +180,19 @@ mod tests {
         assert_eq!(transform_at(Transform::default(), &keys, 2.0).x, 0.5);
         assert!((transform_at(Transform::default(), &keys, 3.5).x - 0.84375).abs() < 1e-5);
         assert_eq!(transform_at(Transform::default(), &keys, 9.0).x, 0.0);
+    }
+
+    #[test]
+    fn speed_reverse_and_curves_move_through_the_source() {
+        assert_eq!(source_offset(2.0, 4.0, 2.0, false, None), 4.0);
+        assert!((source_offset(1.0, 4.0, 0.5, true, None) - 1.5).abs() < 0.002, "backwards, a hair inside the part it plays");
+        assert_eq!(source_offset(3.0, 4.0, 0.0, false, None), 0.0);
+        for curve in SpeedCurve::ALL {
+            assert!((curve.progress(1.0) - 1.0).abs() < 1e-5 && curve.progress(0.0) == 0.0, "{curve:?}");
+            assert!((0..=10).map(|i| curve.progress(i as f32 / 10.0)).collect::<Vec<_>>().windows(2).all(|w| w[1] > w[0]), "{curve:?} always moves forward");
+        }
+        assert!(SpeedCurve::RampUp.progress(0.5) < 0.5 && SpeedCurve::RampDown.progress(0.5) > 0.5);
+        assert!((source_offset(4.0, 4.0, 1.5, false, Some(SpeedCurve::Hero)) - 6.0).abs() < 1e-4, "a curve plays the same source as a steady speed");
     }
 
     #[test]

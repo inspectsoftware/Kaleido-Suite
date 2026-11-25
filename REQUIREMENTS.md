@@ -114,6 +114,11 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       wipe and slide, over a length of their own, centred on the cut
 - [x] Sound: volume and mute of a video clip and of an audio clip, and the volume of
       each audio track
+- [x] Speed: any video or audio clip at 0.1× to 8×, keeping the part of its source it
+      plays (its length changes), played backwards, or shaped by a speed curve (ramp
+      up, ramp down, montage, hero, bullet); the sound changes pitch with it
+- [x] Freeze frame: the picture under the playhead held for two seconds between the
+      two halves of its clip
 - [x] Waveforms on audio clips
 - [x] Every sound track of a file: a video's sound plays them all, and detaching it
       puts each on an audio track of its own (a Kaleido recording's microphone and

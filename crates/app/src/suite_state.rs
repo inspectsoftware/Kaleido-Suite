@@ -3,7 +3,7 @@
 //! and the project files they are kept in.
 use kaleido_engine::{Codec, RateControl};
 use kaleido_suite_media::{
-    export::{AudioClipSpec, ExportConfig, ExportFormat, TextClipSpec, TimelineSpec, VideoClipSpec},
+    export::{AudioClipSpec, ExportConfig, ExportFormat, Speed, TextClipSpec, TimelineSpec, VideoClipSpec},
     fx::{ColorGrade, Effects, TextOverlay, Transform},
 };
 use crate::doc::*;
@@ -20,6 +20,7 @@ pub enum InspectorTab {
     Color,
     Effects,
     Layer,
+    Speed,
     Text,
 }
 
@@ -229,7 +230,7 @@ pub struct History {
 
 const UNDO_STEPS: usize = 200;
 const PROJECT_FORMAT: &str = "kaleido-suite-project";
-const PROJECT_VERSION: u64 = 5;
+const PROJECT_VERSION: u64 = 6;
 
 /// One project: its media bin, timeline, playhead and export settings, in a tab of its
 /// own and kept in a file of its own.
@@ -416,7 +417,7 @@ impl SuiteProject {
                 if !self.doc.audio[index].is_free(start, len, &[]) {
                     index = self.doc.free_track(TrackKind::Audio, index, start, len);
                 }
-                let clip = AudioClip { id, path: asset.path, stream: 0, name: asset.name, timeline_start: start, source_start: 0, duration: len, max_source_duration: asset.duration, volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0 };
+                let clip = AudioClip { id, path: asset.path, stream: 0, name: asset.name, timeline_start: start, source_start: 0, duration: len, max_source_duration: asset.duration, volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0, pace: Pace::default() };
                 self.doc.audio[index].clips.push(clip);
                 self.doc.audio[index].clips.sort_by_key(|c| c.timeline_start);
                 self.select(Selection::Audio(id));
@@ -441,6 +442,7 @@ impl SuiteProject {
                     transform: Transform::default(),
                     keys: Vec::new(),
                     transition: None,
+                    pace: Pace::default(),
                     lut: None,
                     lut_strength: 1.0,
                 };
@@ -527,6 +529,7 @@ impl SuiteProject {
                 muted: clip.muted,
                 fade_in: clip.effects.fade_in,
                 fade_out: clip.effects.fade_out,
+                pace: clip.pace,
             });
             self.doc.audio[index].clips.sort_by_key(|c| c.timeline_start);
             detached.push(Selection::Audio(audio_id));
@@ -535,6 +538,47 @@ impl SuiteProject {
             video.audio_linked = false;
         }
         self.selection = detached;
+        true
+    }
+
+    /// Holds the frame under the playhead for two seconds: the selected video clip, or
+    /// the picture under the playhead, is split there and the held frame goes between
+    /// the two pieces, pushing what follows on its track later.
+    pub fn freeze_frame(&mut self) -> bool {
+        let t = self.doc.rate.snap(self.playhead);
+        let under = |c: &VideoClip| !c.is_photo && t >= c.timeline_start && t < c.timeline_start + c.duration;
+        let chosen = match self.selected() {
+            Some(Selection::Video(id)) => self.doc.video_clips().find(|c| c.id == id && under(c)).cloned(),
+            _ => self.doc.video.iter().rev().find_map(|track| track.clips.iter().find(|c| under(c))).cloned(),
+        };
+        let Some(clip) = chosen else { return false };
+        let Some(at) = self.doc.track_of(Selection::Video(clip.id)) else { return false };
+        let len = self.doc.rate.floor(2 * SECOND);
+        if t > clip.timeline_start {
+            self.doc.split(Selection::Video(clip.id), t);
+        }
+        let id = self.doc.alloc_id();
+        let held = VideoClip {
+            id,
+            timeline_start: t,
+            source_start: clip.source_at(t),
+            duration: len,
+            pace: Pace { rate: 0.0, reverse: false, curve: None },
+            audio_linked: false,
+            transition: None,
+            ..clip
+        };
+        let track = &mut self.doc.video[at.index];
+        if at.index == 0 {
+            track.insert_packed(held, t);
+        } else {
+            for later in track.clips.iter_mut().filter(|c| c.timeline_start >= t) {
+                later.timeline_start += len;
+            }
+            track.clips.push(held);
+            track.clips.sort_by_key(|c| c.timeline_start);
+        }
+        self.select(Selection::Video(id));
         true
     }
 
@@ -624,13 +668,13 @@ impl SuiteProject {
             let (Some(length), rate) = (length, doc.rate) else { return };
             let whole = |source: Ticks, len: Ticks, max: Ticks| source == 0 && len == rate.floor(max).max(rate.frame());
             let fitted = rate.floor(length).max(rate.frame());
-            for clip in doc.video.iter_mut().flat_map(|t| &mut t.clips).filter(|c| c.path == path && !c.is_photo && c.max_source_duration != length) {
+            for clip in doc.video.iter_mut().flat_map(|t| &mut t.clips).filter(|c| c.path == path && !c.is_photo && c.max_source_duration != length && c.pace == Pace::default()) {
                 if whole(clip.source_start, clip.duration, clip.max_source_duration) {
                     clip.duration = fitted;
                 }
                 clip.max_source_duration = length;
             }
-            for clip in doc.audio.iter_mut().flat_map(|t| &mut t.clips).filter(|c| c.path == path && c.max_source_duration != length) {
+            for clip in doc.audio.iter_mut().flat_map(|t| &mut t.clips).filter(|c| c.path == path && c.max_source_duration != length && c.pace == Pace::default()) {
                 if whole(clip.source_start, clip.duration, clip.max_source_duration) {
                     clip.duration = fitted;
                 }
@@ -693,6 +737,7 @@ impl SuiteProject {
                 lut: c.lut.clone(),
                 lut_strength: c.lut_strength,
                 audio_streams: self.doc.media.iter().find(|m| m.id == c.asset_id).map_or(1, |m| m.audio_tracks as usize),
+                speed: speed(c.pace),
             })
             .collect();
         let audio_clips = self
@@ -702,6 +747,7 @@ impl SuiteProject {
             .filter(|t| !t.muted)
             .flat_map(|t| t.clips.iter().map(move |c| (t.volume, c)))
             .map(|(track_volume, c)| AudioClipSpec {
+                speed: speed(c.pace),
                 path: c.path.clone(),
                 stream: c.stream,
                 timeline_start: secs(c.timeline_start),
@@ -723,6 +769,10 @@ impl SuiteProject {
             .collect();
         TimelineSpec { video_clips, audio_clips, text_clips, background: self.doc.canvas.background }
     }
+}
+
+fn speed(pace: Pace) -> Speed {
+    Speed { rate: pace.rate, reverse: pace.reverse, curve: pace.curve }
 }
 
 /// A project listed in the Projects window, read from its file.
@@ -778,6 +828,7 @@ pub struct SuiteState {
     /// Asset ID currently being dragged from the Media bin toward the Timeline.
     pub dragging_asset: Option<u64>,
     pub drag: Option<Drag>,
+    pace_from: Option<(Selection, Ticks, Pace)>,
     /// Whether dragged clip edges snap to other clips' edges and to the playhead.
     pub snapping: bool,
     /// Files that could not be read when they were last looked for.
@@ -818,6 +869,7 @@ impl SuiteState {
             dragging_asset: None,
             drag: None,
             snapping: true,
+            pace_from: None,
             missing: HashSet::new(),
             waveforms: HashMap::new(),
             renaming: None,
@@ -922,6 +974,9 @@ impl SuiteState {
     /// Called once a frame: while nothing is held (a drag, a slider, a text being
     /// typed), the changes made since the last call become one undo step.
     pub fn settle(&mut self, busy: bool) {
+        if !busy {
+            self.pace_from = None;
+        }
         if busy || self.settled_revision == self.preview_revision {
             return;
         }
@@ -1020,6 +1075,31 @@ impl SuiteState {
             self.mark_dirty();
         }
         done
+    }
+
+    pub fn freeze_frame(&mut self) -> bool {
+        let done = self.project_mut().freeze_frame();
+        if done {
+            self.mark_dirty();
+        }
+        done
+    }
+
+    /// Sets the pace of clip `sel`. While one gesture goes on (a slider held), every
+    /// change starts from the clip as it was when the gesture began, so its length
+    /// does not drift by a rounding each frame.
+    pub fn set_pace(&mut self, sel: Selection, pace: Pace) {
+        let doc = &self.project().doc;
+        let from = match self.pace_from {
+            Some((held, len, was)) if held == sel => (len, was),
+            _ => match doc.span_of(sel) {
+                Some(span) => (span.len, doc.pace_of(sel)),
+                None => return,
+            },
+        };
+        self.pace_from = Some((sel, from.0, from.1));
+        self.project_mut().doc.set_pace(sel, from, pace);
+        self.mark_dirty();
     }
 
     pub fn detach_audio(&mut self) -> bool {
@@ -1173,6 +1253,19 @@ mod tests {
         assert_eq!(st.project().selection.len(), 2);
         st.project_mut().doc.audio[1].volume = 0.5;
         assert_eq!(st.to_timeline_spec().audio_clips.iter().map(|c| (c.stream, c.volume)).collect::<Vec<_>>(), [(0, 1.0), (1, 0.5)]);
+    }
+
+    #[test]
+    fn a_held_frame_goes_between_the_two_pieces_of_its_clip() {
+        let mut st = state();
+        let a = st.add_media(PathBuf::from("clip.mp4"), Some(4.0), (1920, 1080), 30.0, true);
+        st.add_asset_to_timeline(a, None);
+        st.project_mut().set_playhead(s(1.0));
+        assert!(st.freeze_frame());
+        let main = &st.project().doc.video[0].clips;
+        assert_eq!(main.iter().map(|c| (c.timeline_start, c.source_start, c.duration, c.pace.rate)).collect::<Vec<_>>(), [(0, 0, s(1.0), 1.0), (s(1.0), s(1.0), s(2.0), 0.0), (s(3.0), s(1.0), s(3.0), 1.0)]);
+        assert_eq!(st.to_timeline_spec().video_clips[1].speed.rate, 0.0);
+        assert!(!st.to_timeline_spec().video_clips[1].audio_linked);
     }
 
     #[test]
@@ -1412,7 +1505,7 @@ mod tests {
         assert_eq!(project.doc.video[0].clips[0].id, 2);
         assert_eq!(project.doc.audio.iter().map(|t| t.clips.len()).collect::<Vec<_>>(), [1, 1], "overlapping sounds get a track each");
         assert!(project.save(&folder).unwrap(), "it is written again in the new form");
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 5"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 6"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

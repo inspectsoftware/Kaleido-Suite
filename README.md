@@ -36,6 +36,8 @@ Library, which gains an "Open in Kaleido Suite" button in its next release.
 - **Text.** Overlays with their own font, size, colour, weight, alignment, position,
   opacity, box, outline and shadow, coming on and going off with a fade, rise, pop or
   typewriter.
+- **Speed.** Clips play faster or slower, backwards, or along a speed curve, and a
+  frame can be held.
 - **Motion.** Keyframes move, scale, turn and fade a layer over time, and clips that
   meet hand over with a dissolve, a fade, a wipe or a slide.
 - **Sound.** Volume, mute and fades for each clip and volume for each audio track,
