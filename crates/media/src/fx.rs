@@ -17,7 +17,7 @@ use windows::{
         },
         System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
     },
-    core::{HSTRING, Interface, Result, w},
+    core::{HSTRING, Interface, Result},
 };
 
 /// Non-destructive per-clip color correction parameters.
@@ -170,6 +170,78 @@ pub struct TextOverlay {
     pub y: f32,
     pub align: TextAlign,
     pub opacity: f32,
+    /// The font's family name, as Windows knows it.
+    pub font: String,
+    /// A line around each letter, in this colour.
+    pub outline: Option<[u8; 4]>,
+    /// The outline's width in pixels at 1080p.
+    pub outline_width: f32,
+    /// A soft dark copy of the text behind it, down and to the right.
+    pub shadow: bool,
+    pub motion_in: TextMotion,
+    pub motion_out: TextMotion,
+    /// How long each of the two motions takes, in seconds.
+    pub motion_secs: f32,
+}
+
+/// How text comes on or goes off.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum TextMotion {
+    #[default]
+    None,
+    Fade,
+    /// Fades in while rising into place.
+    Rise,
+    /// Fades in while growing into place.
+    Pop,
+    /// Letters appear one after another.
+    Typewriter,
+}
+
+impl TextMotion {
+    pub const ALL: [TextMotion; 5] = [TextMotion::None, TextMotion::Fade, TextMotion::Rise, TextMotion::Pop, TextMotion::Typewriter];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TextMotion::None => "None",
+            TextMotion::Fade => "Fade",
+            TextMotion::Rise => "Rise",
+            TextMotion::Pop => "Pop",
+            TextMotion::Typewriter => "Typewriter",
+        }
+    }
+}
+
+pub const FONTS: [&str; 8] = ["Segoe UI", "Arial", "Bahnschrift", "Georgia", "Impact", "Consolas", "Comic Sans MS", "Times New Roman"];
+
+impl TextOverlay {
+    /// The text as it shows `t` seconds into a clip `len` seconds long, part way through
+    /// its motion in or out.
+    pub fn at(&self, t: f32, len: f32) -> TextOverlay {
+        let mut shown = self.clone();
+        let secs = self.motion_secs.max(0.05);
+        for (motion, left) in [(self.motion_in, t), (self.motion_out, len - t)] {
+            let raw = (left / secs).clamp(0.0, 1.0);
+            let q = raw * raw * (3.0 - 2.0 * raw);
+            match motion {
+                TextMotion::None => {}
+                TextMotion::Fade => shown.opacity *= q,
+                TextMotion::Rise => {
+                    shown.opacity *= q;
+                    shown.y += (1.0 - q) * 0.06;
+                }
+                TextMotion::Pop => {
+                    shown.opacity *= q;
+                    shown.font_size *= 0.6 + 0.4 * q;
+                }
+                TextMotion::Typewriter => {
+                    let count = shown.text.chars().count();
+                    shown.text = shown.text.chars().take((raw * count as f32).ceil() as usize).collect();
+                }
+            }
+        }
+        shown
+    }
 }
 
 impl Default for TextOverlay {
@@ -184,6 +256,13 @@ impl Default for TextOverlay {
             y: 0.82,
             align: TextAlign::Center,
             opacity: 1.0,
+            font: FONTS[0].to_owned(),
+            outline: None,
+            outline_width: 3.0,
+            shadow: false,
+            motion_in: TextMotion::None,
+            motion_out: TextMotion::None,
+            motion_secs: 0.5,
         }
     }
 }
@@ -416,7 +495,7 @@ pub fn composite_text(rgba: &mut [u8], w: usize, h: usize, overlay: &TextOverlay
             CLIP_DEFAULT_PRECIS,
             CLEARTYPE_QUALITY,
             (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            w!("Segoe UI"),
+            &HSTRING::from(overlay.font.as_str()),
         );
         let old_font = SelectObject(dc, font.into());
         SetBkMode(dc, TRANSPARENT);
@@ -466,30 +545,48 @@ pub fn composite_text(rgba: &mut [u8], w: usize, h: usize, overlay: &TextOverlay
                 }
             }
 
-            let [tr, tg, tb, ta] = overlay.color;
-            let base_alpha = (ta as f32 / 255.0) * overlay.opacity;
-            for gy in 0..th {
-                let dy = oy + gy as isize;
-                if dy < 0 || dy >= h as isize {
-                    continue;
-                }
-                for gx in 0..tw {
-                    let dx = ox + gx as isize;
-                    if dx < 0 || dx >= w as isize {
-                        continue;
-                    }
-                    let si = ((min_y + gy) * box_w as usize + (min_x + gx)) * 4;
-                    let cov = (pixels[si] as u32 + pixels[si + 1] as u32 + pixels[si + 2] as u32) as f32 / (3.0 * 255.0);
-                    let a = cov * base_alpha;
-                    if a > 0.002 {
-                        let o = (dy as usize * w + dx as usize) * 4;
-                        let inv = 1.0 - a;
-                        rgba[o] = (rgba[o] as f32 * inv + tr as f32 * a) as u8;
-                        rgba[o + 1] = (rgba[o + 1] as f32 * inv + tg as f32 * a) as u8;
-                        rgba[o + 2] = (rgba[o + 2] as f32 * inv + tb as f32 * a) as u8;
-                    }
+            let ring = if overlay.outline.is_some() { (overlay.outline_width * scale).round().clamp(1.0, 40.0) as usize } else { 0 };
+            let drop = if overlay.shadow { (px_height as f32 * 0.06).round().max(2.0) as usize } else { 0 };
+            let pad = ring + drop * 2;
+            let (gw, gh) = (tw + pad * 2, th + pad * 2);
+            let mut glyphs = vec![0f32; gw * gh];
+            for y in 0..th {
+                for x in 0..tw {
+                    let si = ((min_y + y) * box_w as usize + min_x + x) * 4;
+                    glyphs[(y + pad) * gw + x + pad] = (pixels[si] as f32 + pixels[si + 1] as f32 + pixels[si + 2] as f32) / (3.0 * 255.0);
                 }
             }
+            let mut paint = |mask: &[f32], at: (isize, isize), [r, g, b, a]: [u8; 4], strength: f32| {
+                let alpha = a as f32 / 255.0 * strength;
+                for (my, row) in mask.chunks_exact(gw).enumerate() {
+                    let dy = at.1 + my as isize;
+                    if dy < 0 || dy >= h as isize {
+                        continue;
+                    }
+                    for (mx, cover) in row.iter().enumerate() {
+                        let dx = at.0 + mx as isize;
+                        let a = cover * alpha;
+                        if dx < 0 || dx >= w as isize || a <= 0.002 {
+                            continue;
+                        }
+                        let o = (dy as usize * w + dx as usize) * 4;
+                        let keep = 1.0 - a;
+                        rgba[o] = (rgba[o] as f32 * keep + r as f32 * a) as u8;
+                        rgba[o + 1] = (rgba[o + 1] as f32 * keep + g as f32 * a) as u8;
+                        rgba[o + 2] = (rgba[o + 2] as f32 * keep + b as f32 * a) as u8;
+                    }
+                }
+            };
+            let at = (ox - pad as isize, oy - pad as isize);
+            let outlined = if ring > 0 { spread(&glyphs, gw, gh, ring) } else { glyphs.clone() };
+            if drop > 0 {
+                let shadow = soften(&outlined, gw, gh, drop);
+                paint(&shadow, (at.0 + drop as isize, at.1 + drop as isize), [0, 0, 0, 255], 0.6 * overlay.opacity);
+            }
+            if let Some(color) = overlay.outline {
+                paint(&outlined, at, color, overlay.opacity);
+            }
+            paint(&glyphs, at, overlay.color, overlay.opacity);
         }
 
         SelectObject(dc, old_font);
@@ -500,9 +597,50 @@ pub fn composite_text(rgba: &mut [u8], w: usize, h: usize, overlay: &TextOverlay
     }
 }
 
+/// `mask` grown by `reach` pixels each way: each pixel takes the most cover near it.
+fn spread(mask: &[f32], w: usize, h: usize, reach: usize) -> Vec<f32> {
+    let across: Vec<f32> = (0..w * h).map(|i| (i % w).saturating_sub(reach)..=(i % w + reach).min(w - 1)).zip(0..).map(|(xs, i)| xs.map(|x| mask[i / w * w + x]).fold(0.0, f32::max)).collect();
+    (0..w * h).map(|i| ((i / w).saturating_sub(reach)..=(i / w + reach).min(h - 1)).map(|y| across[y * w + i % w]).fold(0.0, f32::max)).collect()
+}
+
+/// `mask` blurred by `reach` pixels each way.
+fn soften(mask: &[f32], w: usize, h: usize, reach: usize) -> Vec<f32> {
+    let mean = |values: &mut dyn Iterator<Item = f32>| {
+        let (sum, count) = values.fold((0.0, 0.0), |(s, n), v| (s + v, n + 1.0));
+        sum / count
+    };
+    let across: Vec<f32> = (0..w * h).map(|i| mean(&mut ((i % w).saturating_sub(reach)..=(i % w + reach).min(w - 1)).map(|x| mask[i / w * w + x]))).collect();
+    (0..w * h).map(|i| mean(&mut ((i / w).saturating_sub(reach)..=(i / w + reach).min(h - 1)).map(|y| across[y * w + i % w]))).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_comes_on_and_goes_off_with_its_motions() {
+        let text = TextOverlay { text: "Hello".into(), motion_in: TextMotion::Typewriter, motion_out: TextMotion::Rise, motion_secs: 1.0, ..TextOverlay::default() };
+        assert_eq!(text.at(0.5, 10.0).text, "Hel");
+        let leaving = text.at(9.5, 10.0);
+        assert_eq!((leaving.text.as_str(), leaving.opacity), ("Hello", 0.5));
+        assert!(leaving.y > text.y);
+        assert_eq!(text.at(5.0, 10.0), text);
+    }
+
+    #[test]
+    fn an_outline_and_a_shadow_draw_around_the_text() {
+        let blank = vec![40u8; 960 * 540 * 4];
+        let plain = TextOverlay { text: "I".into(), bg_color: None, y: 0.5, ..TextOverlay::default() };
+        let styled = TextOverlay { outline: Some([255, 0, 0, 255]), outline_width: 6.0, shadow: true, ..plain.clone() };
+        let (mut a, mut b) = (blank.clone(), blank.clone());
+        composite_text(&mut a, 960, 540, &plain);
+        composite_text(&mut b, 960, 540, &styled);
+        let red = |px: &[u8]| px.chunks_exact(4).filter(|p| p[0] > 150 && p[1] < 80).count();
+        let changed = |px: &[u8]| px.chunks_exact(4).filter(|p| p[0] != 40).count();
+        assert_eq!(red(&a), 0);
+        assert!(red(&b) > 50, "a red ring around the letter");
+        assert!(changed(&b) > changed(&a));
+    }
 
     #[test]
     fn color_grade_and_effects_modify_pixels() {

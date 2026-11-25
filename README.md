@@ -33,8 +33,11 @@ Library, which gains an "Open in Kaleido Suite" button in its next release.
 - **Colour.** Brightness, contrast, saturation, temperature and exposure for each
   clip.
 - **Effects.** Grayscale, sepia, vignette, blur, sharpen, fade in and fade out.
-- **Text.** Overlays with their own size, colour, weight, alignment, position,
-  opacity and a box behind them.
+- **Text.** Overlays with their own font, size, colour, weight, alignment, position,
+  opacity, box, outline and shadow, coming on and going off with a fade, rise, pop or
+  typewriter.
+- **Motion.** Keyframes move, scale, turn and fade a layer over time, and clips that
+  meet hand over with a dissolve, a fade, a wipe or a slide.
 - **Sound.** Volume and mute for each clip, mixed at 48 kHz stereo.
 - **Export.** MP4 or MOV in H.264, HEVC or AV1, each offered only when the PC has a
   hardware encoder for it; the source's size or 4K, 1440p, 1080p, 720p or 480p; 24 to

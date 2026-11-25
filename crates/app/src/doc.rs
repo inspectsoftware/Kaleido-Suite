@@ -2,7 +2,10 @@
 //! and the tracks of the timeline with the edits on them. Clips on a track never
 //! overlap, and the main track (V1) is magnetic: its clips follow one another from
 //! the start with no gaps.
-use kaleido_suite_media::fx::{Background, ColorGrade, Effects, TextOverlay, Transform};
+use kaleido_suite_media::{
+    fx::{Background, ColorGrade, Effects, TextOverlay, Transform},
+    motion::{Ease, Key, TransitionKind, transform_at},
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -117,6 +120,80 @@ pub struct VideoClip {
     pub effects: Effects,
     #[serde(default)]
     pub transform: Transform,
+    /// The transform over time, in time order. Each keyframe is at a time of the source,
+    /// so it stays with the picture when the clip is trimmed.
+    #[serde(default)]
+    pub keys: Vec<Keyframe>,
+    /// How the clip before it on its track gives way to it.
+    #[serde(default)]
+    pub transition: Option<Transition>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Keyframe {
+    pub at: Ticks,
+    pub transform: Transform,
+    #[serde(default)]
+    pub ease: Ease,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Transition {
+    pub kind: TransitionKind,
+    pub len: Ticks,
+}
+
+impl VideoClip {
+    /// The time of its source at timeline time `t`, held inside the clip.
+    pub fn source_at(&self, t: Ticks) -> Ticks {
+        self.source_start + (t - self.timeline_start).clamp(0, (self.duration - 1).max(0))
+    }
+
+    pub fn motion_keys(&self) -> Vec<Key> {
+        self.keys.iter().map(|k| Key { at: secs(k.at), transform: k.transform, ease: k.ease }).collect()
+    }
+
+    pub fn transform_at(&self, source: Ticks) -> Transform {
+        transform_at(self.transform, &self.motion_keys(), secs(source))
+    }
+
+    /// Where the keyframe at `source` is, if there is one there.
+    pub fn key_at(&self, source: Ticks) -> Option<usize> {
+        self.keys.iter().position(|k| k.at == source)
+    }
+
+    /// Sets the transform: without keyframes, for the whole clip; with them, as a
+    /// keyframe at `source`, added there if need be.
+    pub fn set_transform_at(&mut self, source: Ticks, transform: Transform) {
+        if self.keys.is_empty() {
+            self.transform = transform;
+            return;
+        }
+        self.add_key(source);
+        if let Some(i) = self.key_at(source) {
+            self.keys[i].transform = transform;
+        }
+    }
+
+    /// Adds a keyframe at `source` holding the transform shown there.
+    pub fn add_key(&mut self, source: Ticks) {
+        if self.key_at(source).is_none() {
+            let transform = self.transform_at(source);
+            self.keys.push(Keyframe { at: source, transform, ease: Ease::default() });
+            self.keys.sort_by_key(|k| k.at);
+        }
+    }
+
+    /// Removes the keyframe at `source`. The last one to go leaves its transform for the
+    /// whole clip.
+    pub fn remove_key(&mut self, source: Ticks) {
+        if let Some(i) = self.key_at(source) {
+            let gone = self.keys.remove(i);
+            if self.keys.is_empty() {
+                self.transform = gone.transform;
+            }
+        }
+    }
 }
 
 /// A sound clip on an audio track: an imported sound, or a video's detached sound.
@@ -312,6 +389,10 @@ pub trait Clip: Clone {
     fn set_len(&mut self, len: Ticks) {
         self.set_span(Span { len, ..self.span() });
     }
+
+    /// Forgets what tied the clip to the one before it, once it is a new piece cut off
+    /// another clip.
+    fn begins_anew(&mut self) {}
 }
 
 impl Clip for VideoClip {
@@ -333,6 +414,10 @@ impl Clip for VideoClip {
 
     fn source_len(&self) -> Option<Ticks> {
         (!self.is_photo).then_some(self.max_source_duration)
+    }
+
+    fn begins_anew(&mut self) {
+        self.transition = None;
     }
 }
 
@@ -487,6 +572,7 @@ impl<C: Clip> Track<C> {
             }
             if under.end() > over.end() {
                 let mut tail = clip.without_head(over.end() - under.start);
+                tail.begins_anew();
                 if under.start < over.start {
                     tail.set_id(*next_id);
                     *next_id += 1;
@@ -525,6 +611,7 @@ impl<C: Clip> Track<C> {
         let span = self.clips[idx].span();
         let mut after = self.clips[idx].without_head(at - span.start);
         after.set_id(new_id);
+        after.begins_anew();
         self.clips[idx].set_len(at - span.start);
         self.clips.insert(idx + 1, after);
         true
@@ -1038,6 +1125,56 @@ mod tests {
         assert!(doc.remove_track(TrackRef { kind: TrackKind::Text, index: 1 }));
         assert!(doc.remove_track(v2));
         assert_eq!((doc.video.len(), doc.text.len()), (1, 1));
+    }
+
+    fn video(id: u64, start: f64, len: f64) -> VideoClip {
+        VideoClip {
+            id,
+            asset_id: 1,
+            path: PathBuf::from("a.mp4"),
+            name: "a.mp4".into(),
+            is_photo: false,
+            timeline_start: s(start),
+            source_start: 0,
+            duration: s(len),
+            max_source_duration: s(60.0),
+            audio_linked: true,
+            volume: 1.0,
+            muted: false,
+            grade: ColorGrade::default(),
+            effects: Effects::default(),
+            transform: Transform::default(),
+            keys: Vec::new(),
+            transition: None,
+        }
+    }
+
+    #[test]
+    fn keyframes_hold_the_transform_at_their_times_of_the_source() {
+        let mut clip = video(1, 10.0, 4.0);
+        let moved = |x: f32| Transform { x, ..Transform::default() };
+        clip.set_transform_at(s(1.0), moved(0.2));
+        assert_eq!((clip.transform.x, clip.keys.len()), (0.2, 0), "without keyframes it is the whole clip's");
+        clip.add_key(s(1.0));
+        clip.set_transform_at(s(3.0), moved(0.8));
+        assert_eq!(clip.keys.iter().map(|k| (k.at, k.transform.x)).collect::<Vec<_>>(), [(s(1.0), 0.2), (s(3.0), 0.8)]);
+        assert_eq!(clip.transform_at(s(2.0)).x, 0.5);
+        assert_eq!(clip.source_at(s(12.0)), s(2.0));
+        clip.remove_key(s(1.0));
+        clip.remove_key(s(3.0));
+        assert_eq!((clip.transform.x, clip.keys.len()), (0.8, 0), "the last keyframe's transform stays");
+    }
+
+    #[test]
+    fn the_piece_after_a_cut_has_no_transition_into_it() {
+        let mut track = Track::new(1);
+        let mut clip = video(2, 0.0, 4.0);
+        clip.transition = Some(Transition { kind: TransitionKind::Dissolve, len: s(0.5) });
+        clip.keys.push(Keyframe { at: s(1.0), transform: Transform::default(), ease: Ease::Smooth });
+        track.clips.push(clip);
+        assert!(track.split(2, s(2.0), 3));
+        assert!(track.clips[0].transition.is_some() && track.clips[1].transition.is_none());
+        assert_eq!(track.clips[1].keys, track.clips[0].keys, "keyframes are by source time, so both pieces keep them");
     }
 
     #[test]

@@ -229,7 +229,7 @@ pub struct History {
 
 const UNDO_STEPS: usize = 200;
 const PROJECT_FORMAT: &str = "kaleido-suite-project";
-const PROJECT_VERSION: u64 = 3;
+const PROJECT_VERSION: u64 = 4;
 
 /// One project: its media bin, timeline, playhead and export settings, in a tab of its
 /// own and kept in a file of its own.
@@ -438,6 +438,8 @@ impl SuiteProject {
                     grade: ColorGrade::default(),
                     effects: Effects::default(),
                     transform: Transform::default(),
+                    keys: Vec::new(),
+                    transition: None,
                 };
                 let mut index = track.min(self.doc.video.len() - 1);
                 if index == 0 {
@@ -658,9 +660,10 @@ impl SuiteProject {
             .doc
             .video
             .iter()
-            .filter(|t| !t.hidden)
-            .flat_map(|t| t.clips.iter().map(move |c| (t.muted, c)))
-            .map(|(track_muted, c)| VideoClipSpec {
+            .enumerate()
+            .filter(|(_, t)| !t.hidden)
+            .flat_map(|(track, t)| t.clips.iter().map(move |c| (track, t.muted, c)))
+            .map(|(track, track_muted, c)| VideoClipSpec {
                 path: c.path.clone(),
                 is_photo: c.is_photo,
                 timeline_start: secs(c.timeline_start),
@@ -672,6 +675,9 @@ impl SuiteProject {
                 grade: c.grade,
                 effects: c.effects,
                 transform: c.transform,
+                track,
+                keys: c.motion_keys(),
+                transition: c.transition.map(|t| (t.kind, secs(t.len))),
             })
             .collect();
         let audio_clips = self
@@ -1370,7 +1376,7 @@ mod tests {
         assert_eq!(project.doc.video[0].clips[0].id, 2);
         assert_eq!(project.doc.audio.iter().map(|t| t.clips.len()).collect::<Vec<_>>(), [1, 1], "overlapping sounds get a track each");
         assert!(project.save(&folder).unwrap(), "it is written again in the new form");
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 3"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 4"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

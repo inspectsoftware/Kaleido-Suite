@@ -42,6 +42,8 @@ float4 blur(Vertex v) : SV_Target {
 }
 ";
 
+pub const WHOLE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+
 /// One picture to draw: its pixels, where it goes, and how much of it shows.
 pub struct Layer<'a> {
     pub rgba: &'a [u8],
@@ -50,6 +52,8 @@ pub struct Layer<'a> {
     pub transform: Transform,
     /// The transform's opacity times anything else that fades the layer.
     pub opacity: f32,
+    /// The part of the canvas it may draw on: left, top, right, bottom, from 0 to 1.
+    pub crop: [f32; 4],
 }
 
 struct Surface {
@@ -147,7 +151,7 @@ impl Compositor {
                 ..Default::default()
             };
             device.CreateSamplerState(&sampling, Some(&mut sampler))?;
-            let raster = D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, DepthClipEnable: true.into(), ..Default::default() };
+            let raster = D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, DepthClipEnable: true.into(), ScissorEnable: true.into(), ..Default::default() };
             device.CreateRasterizerState(&raster, Some(&mut rasterizer))?;
             let buffer = D3D11_BUFFER_DESC { ByteWidth: 48, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() };
             device.CreateBuffer(&buffer, None, Some(&mut constants))?;
@@ -216,12 +220,15 @@ impl Compositor {
         texture.ok_or_else(windows::core::Error::empty)
     }
 
-    fn draw(&self, target: &Surface, source: &ID3D11ShaderResourceView, shader: &ID3D11PixelShader, blend: &ID3D11BlendState, constants: [f32; 12]) {
+    fn draw(&self, target: &Surface, source: &ID3D11ShaderResourceView, shader: &ID3D11PixelShader, blend: &ID3D11BlendState, constants: [f32; 12], crop: [f32; 4]) {
+        let (w, h) = (target.size.0 as f32, target.size.1 as f32);
+        let scissor = windows::Win32::Foundation::RECT { left: (crop[0] * w).round() as i32, top: (crop[1] * h).round() as i32, right: (crop[2] * w).round() as i32, bottom: (crop[3] * h).round() as i32 };
         unsafe {
             let context = &self.context;
             context.PSSetShaderResources(0, Some(&[None]));
             context.OMSetRenderTargets(Some(&[target.target.clone()]), None);
-            context.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: target.size.0 as f32, Height: target.size.1 as f32, MaxDepth: 1.0, ..Default::default() }]));
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: w, Height: h, MaxDepth: 1.0, ..Default::default() }]));
+            context.RSSetScissorRects(Some(&[scissor]));
             context.UpdateSubresource(&self.constants, 0, None, constants.as_ptr().cast(), 0, 0);
             context.PSSetShader(shader, None);
             context.OMSetBlendState(blend, None, u32::MAX);
@@ -271,17 +278,17 @@ impl Compositor {
         {
             unsafe { self.context.ClearRenderTargetView(a.target.as_ref(), &[0.0, 0.0, 0.0, 1.0]) };
             let (matrix, offset) = placement(bottom.width, bottom.height, a.size, &Transform::default(), true);
-            self.draw(a, &self.sources[0].view, &self.layer, &self.blends[0], [matrix[0], matrix[1], matrix[2], matrix[3], offset[0], offset[1], 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+            self.draw(a, &self.sources[0].view, &self.layer, &self.blends[0], [matrix[0], matrix[1], matrix[2], matrix[3], offset[0], offset[1], 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], WHOLE);
             let step = (1.0 / a.size.0 as f32, 1.0 / a.size.1 as f32);
             for _ in 0..2 {
                 let mut horizontal = whole(1.0);
                 horizontal[8] = step.0;
-                self.draw(b, &a.view, &self.blur, &self.blends[0], horizontal);
+                self.draw(b, &a.view, &self.blur, &self.blends[0], horizontal, WHOLE);
                 let mut vertical = whole(1.0);
                 vertical[9] = step.1;
-                self.draw(a, &b.view, &self.blur, &self.blends[0], vertical);
+                self.draw(a, &b.view, &self.blur, &self.blends[0], vertical, WHOLE);
             }
-            self.draw(canvas, &a.view, &self.layer, &self.blends[0], whole(1.0));
+            self.draw(canvas, &a.view, &self.layer, &self.blends[0], whole(1.0), WHOLE);
         }
         for (i, layer) in layers.iter().enumerate() {
             let (matrix, offset) = placement(layer.width, layer.height, size, &layer.transform, false);
@@ -291,7 +298,7 @@ impl Compositor {
                 Blend::Screen => 2,
                 Blend::Multiply => 3,
             }];
-            self.draw(canvas, &self.sources[i].view, &self.layer, blend, [matrix[0], matrix[1], matrix[2], matrix[3], offset[0], offset[1], layer.opacity.clamp(0.0, 1.0), 0.0, 0.0, 0.0, 0.0, 0.0]);
+            self.draw(canvas, &self.sources[i].view, &self.layer, blend, [matrix[0], matrix[1], matrix[2], matrix[3], offset[0], offset[1], layer.opacity.clamp(0.0, 1.0), 0.0, 0.0, 0.0, 0.0, 0.0], layer.crop);
         }
         let mut out = vec![0u8; size.0 * size.1 * 4];
         unsafe {
@@ -337,15 +344,15 @@ mod tests {
         let blue = solid(10, 10, [0, 0, 255, 255]);
         let small = Transform { x: 0.25, y: 0.5, scale: 0.4, ..Transform::default() };
         let layers = [
-            Layer { rgba: &red, width: 16, height: 9, transform: Transform::default(), opacity: 1.0 },
-            Layer { rgba: &blue, width: 10, height: 10, transform: small, opacity: 0.5 },
+            Layer { rgba: &red, width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: WHOLE },
+            Layer { rgba: &blue, width: 10, height: 10, transform: small, opacity: 0.5, crop: WHOLE },
         ];
         let out = gpu.compose(&layers, (160, 90), Background::Black).unwrap();
         assert!(near(at(&out, 160, 150, 45), [255, 0, 0]), "the red picture fills a canvas of its shape");
         assert!(near(at(&out, 160, 40, 45), [128, 0, 128]), "half the blue over the red, a quarter of the way across");
         assert!(near(at(&out, 160, 90, 45), [255, 0, 0]), "the scaled-down blue does not reach the middle");
 
-        let added = [Layer { rgba: &red, width: 16, height: 9, transform: Transform::default(), opacity: 1.0 }, Layer { rgba: &blue, width: 10, height: 10, transform: Transform { blend: Blend::Add, scale: 4.0, ..Transform::default() }, opacity: 1.0 }];
+        let added = [Layer { rgba: &red, width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: WHOLE }, Layer { rgba: &blue, width: 10, height: 10, transform: Transform { blend: Blend::Add, scale: 4.0, ..Transform::default() }, opacity: 1.0, crop: WHOLE }];
         assert!(near(at(&gpu.compose(&added, (160, 90), Background::Black).unwrap(), 160, 80, 45), [255, 0, 255]));
     }
 
@@ -353,7 +360,7 @@ mod tests {
     fn a_picture_of_another_shape_shows_the_background_beside_it() {
         let mut gpu = Compositor::software().unwrap();
         let green = solid(9, 16, [0, 200, 0, 255]);
-        let layers = [Layer { rgba: &green, width: 9, height: 16, transform: Transform::default(), opacity: 1.0 }];
+        let layers = [Layer { rgba: &green, width: 9, height: 16, transform: Transform::default(), opacity: 1.0, crop: WHOLE }];
         let black = gpu.compose(&layers, (160, 90), Background::Black).unwrap();
         assert!(near(at(&black, 160, 5, 45), [0, 0, 0]));
         assert!(near(at(&black, 160, 80, 45), [0, 200, 0]));
@@ -361,6 +368,19 @@ mod tests {
         assert!(near(at(&white, 160, 5, 45), [255, 255, 255]));
         let blurred = gpu.compose(&layers, (160, 90), Background::Blur).unwrap();
         assert!(at(&blurred, 160, 5, 45)[1] > 100, "the blurred picture fills the sides");
+    }
+
+    #[test]
+    fn a_cropped_layer_draws_only_inside_its_crop() {
+        let mut gpu = Compositor::software().unwrap();
+        let (red, blue) = (solid(16, 9, [255, 0, 0, 255]), solid(16, 9, [0, 0, 255, 255]));
+        let layers = [
+            Layer { rgba: &red, width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: WHOLE },
+            Layer { rgba: &blue, width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: [0.0, 0.0, 0.5, 1.0] },
+        ];
+        let out = gpu.compose(&layers, (160, 90), Background::Black).unwrap();
+        assert!(near(at(&out, 160, 40, 45), [0, 0, 255]));
+        assert!(near(at(&out, 160, 120, 45), [255, 0, 0]));
     }
 
     #[test]

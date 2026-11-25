@@ -298,6 +298,10 @@ mod shots {
         state.suite.detach_audio();
         state.suite.add_asset(song, 1, Some(doc::ticks(2.0)));
         state.suite.project_mut().select(doc::Selection::Video(first));
+        let main = &mut state.suite.project_mut().doc.video[0];
+        main.clips[0].add_key(doc::ticks(2.0));
+        main.clips[0].set_transform_at(doc::ticks(7.0), kaleido_suite_media::fx::Transform { scale: 1.4, ..Default::default() });
+        main.clips[1].transition = Some(doc::Transition { kind: kaleido_suite_media::motion::TransitionKind::Dissolve, len: doc::SECOND });
         state.suite.missing.insert(PathBuf::from("D:\\Videos\\Kaleido\\Cover.png"));
         state
     }

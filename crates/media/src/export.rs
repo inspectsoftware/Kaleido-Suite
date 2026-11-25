@@ -4,6 +4,7 @@
 use crate::{
     fx::{Background, ColorGrade, Effects, TextOverlay, Transform, apply_grade_and_effects, composite_text, load_photo},
     gpu::{Compositor, Layer},
+    motion::{Key, Shape, TransitionKind, transform_at},
 };
 use kaleido_engine::{Codec, Container, OfflineVideo, RateControl, SAMPLE_RATE as RATE, Viewer, decode_full, save_picture};
 use std::{
@@ -70,6 +71,13 @@ pub struct VideoClipSpec {
     pub grade: ColorGrade,
     pub effects: Effects,
     pub transform: Transform,
+    /// The video track it is on, from the main track up.
+    pub track: usize,
+    /// Its transform over time, by seconds of its source, in time order.
+    pub keys: Vec<Key>,
+    /// How the clip before it on its track gives way to it, and over how many seconds,
+    /// centred on the cut.
+    pub transition: Option<(TransitionKind, f32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -101,6 +109,32 @@ pub struct TimelineSpec {
 }
 
 impl TimelineSpec {
+    /// The video clips drawn at `t`, from the bottom up, each with what a transition
+    /// does to it. Across a transition both clips are drawn, each held on its last or
+    /// first frame past its own end.
+    pub fn drawn_at(&self, t: f32) -> Vec<(&VideoClipSpec, Shape)> {
+        let clips = &self.video_clips;
+        let mut drawn: Vec<(usize, Shape)> = clips.iter().enumerate().filter(|(_, c)| t >= c.timeline_start && t < c.timeline_start + c.duration).map(|(i, _)| (i, Shape::default())).collect();
+        if drawn.is_empty()
+            && let Some(last) = clips.iter().rposition(|c| t >= c.timeline_start && t <= c.timeline_start + c.duration + 1e-3)
+        {
+            drawn.push((last, Shape::default()));
+        }
+        for (into, clip) in clips.iter().enumerate().skip(1) {
+            let Some((kind, len)) = clip.transition.filter(|(_, len)| *len > 0.0) else { continue };
+            let from = &clips[into - 1];
+            let progress = (t - (clip.timeline_start - len / 2.0)) / len;
+            if from.track != clip.track || (from.timeline_start + from.duration - clip.timeline_start).abs() > 1e-3 || !(0.0..1.0).contains(&progress) {
+                continue;
+            }
+            let at = drawn.iter().position(|(i, _)| *i == into - 1 || *i == into).unwrap_or(drawn.len());
+            drawn.retain(|(i, _)| *i != into - 1 && *i != into);
+            let (out, inn) = kind.shapes(progress);
+            drawn.splice(at.min(drawn.len())..at.min(drawn.len()), [(into - 1, out), (into, inn)]);
+        }
+        drawn.into_iter().map(|(i, shape)| (&clips[i], shape)).collect()
+    }
+
     pub fn duration(&self) -> f32 {
         let v = self.video_clips.iter().map(|c| c.timeline_start + c.duration).fold(0.0f32, f32::max);
         let a = self.audio_clips.iter().map(|c| c.timeline_start + c.duration).fold(0.0f32, f32::max);
@@ -243,14 +277,10 @@ impl Renderer {
     /// or a video without a decoder for its codec). Fails only when Direct3D cannot
     /// start.
     pub fn render(&mut self, timeline: &TimelineSpec, t: f32, width: usize, height: usize, exact: bool) -> std::result::Result<(Vec<u8>, Option<PathBuf>), String> {
-        let mut showing: Vec<&VideoClipSpec> = timeline.video_clips.iter().filter(|c| t >= c.timeline_start && t < c.timeline_start + c.duration).collect();
-        if showing.is_empty() {
-            showing.extend(timeline.video_clips.iter().rfind(|c| t >= c.timeline_start && t <= c.timeline_start + c.duration + 1e-3));
-        }
         let mut undecodable = None;
-        let mut pictures = Vec::with_capacity(showing.len());
-        for clip in showing {
-            let local_t = (t - clip.timeline_start).max(0.0);
+        let mut pictures = Vec::new();
+        for (clip, shape) in timeline.drawn_at(t) {
+            let local_t = (t - clip.timeline_start).clamp(0.0, (clip.duration - 1e-3).max(0.0));
             let raw = if clip.is_photo {
                 self.photos.entry(clip.path.clone()).or_insert_with(|| load_photo(&clip.path, Some((width as u32, height as u32))).ok()).clone()
             } else {
@@ -265,17 +295,20 @@ impl Renderer {
                 continue;
             };
             apply_grade_and_effects(&mut rgba, w, h, &clip.grade, &clip.effects);
-            pictures.push((w, h, rgba, clip.transform, clip.transform.opacity * clip.effects.fade_at(local_t, clip.duration)));
+            let mut transform = transform_at(clip.transform, &clip.keys, clip.source_start + local_t);
+            transform.x += shape.shift;
+            let opacity = transform.opacity * clip.effects.fade_at(local_t, clip.duration) * shape.opacity;
+            pictures.push((w, h, rgba, transform, opacity, shape.crop));
         }
         let gpu = match &mut self.gpu {
             Some(gpu) => gpu,
             None => self.gpu.insert(Compositor::new().map_err(|e| format!("Direct3D could not start: {}", e.message()))?),
         };
-        let layers: Vec<Layer> = pictures.iter().map(|(w, h, rgba, transform, opacity)| Layer { rgba, width: *w, height: *h, transform: *transform, opacity: *opacity }).collect();
+        let layers: Vec<Layer> = pictures.iter().map(|(w, h, rgba, transform, opacity, crop)| Layer { rgba, width: *w, height: *h, transform: *transform, opacity: *opacity, crop: *crop }).collect();
         let mut canvas = gpu.compose(&layers, (width, height), timeline.background).map_err(|e| format!("Could not draw the picture: {}", e.message()))?;
         for tc in &timeline.text_clips {
             if t >= tc.timeline_start && t < tc.timeline_start + tc.duration {
-                composite_text(&mut canvas, width, height, &tc.overlay);
+                composite_text(&mut canvas, width, height, &tc.overlay.at(t - tc.timeline_start, tc.duration));
             }
         }
         Ok((canvas, undecodable))
@@ -397,6 +430,32 @@ mod tests {
     use crate::fx::TextOverlay;
 
     #[test]
+    fn both_clips_are_drawn_across_a_transition() {
+        let clip = |start: f32, transition: Option<(TransitionKind, f32)>| VideoClipSpec {
+            path: PathBuf::from(format!("{start}.png")),
+            is_photo: true,
+            timeline_start: start,
+            source_start: 0.0,
+            duration: 2.0,
+            audio_linked: false,
+            volume: 1.0,
+            muted: false,
+            grade: ColorGrade::default(),
+            effects: Effects::default(),
+            transform: Transform::default(),
+            track: 0,
+            keys: Vec::new(),
+            transition,
+        };
+        let timeline = TimelineSpec { video_clips: vec![clip(0.0, None), clip(2.0, Some((TransitionKind::Dissolve, 1.0)))], ..TimelineSpec::default() };
+        let drawn = |t: f32| timeline.drawn_at(t).iter().map(|(c, shape)| (c.timeline_start, (shape.opacity * 10.0).round())).collect::<Vec<_>>();
+        assert_eq!(drawn(1.4), [(0.0, 10.0)]);
+        assert_eq!(drawn(1.6), [(0.0, 10.0), (2.0, 1.0)]);
+        assert_eq!(drawn(2.4), [(0.0, 10.0), (2.0, 9.0)]);
+        assert_eq!(drawn(2.6), [(2.0, 10.0)]);
+    }
+
+    #[test]
     fn a_still_frame_draws_its_layers_where_they_were_put() {
         let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/still-test");
@@ -416,6 +475,9 @@ mod tests {
             grade: ColorGrade::default(),
             effects: Effects::default(),
             transform,
+            track: 0,
+            keys: Vec::new(),
+            transition: None,
         };
         let timeline = TimelineSpec {
             video_clips: vec![clip(Transform { scale: 0.5, x: 0.25, ..Transform::default() })],

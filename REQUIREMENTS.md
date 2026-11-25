@@ -97,8 +97,15 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 
 - [x] Colour: brightness, contrast, saturation, temperature, exposure, and reset
 - [x] Effects: grayscale, sepia, vignette, blur, sharpen, fade in, fade out, and reset
-- [x] Text: the words, size, colour, bold, left, centre or right, position, opacity,
-      and a box behind it
+- [x] Text: the words, font, size, colour, bold, left, centre or right, position,
+      opacity, a box behind it, an outline of any width and colour, and a shadow
+- [x] Text motions: each text clip comes on and goes off with a fade, a rise, a pop or
+      a typewriter, over a length of its own
+- [x] Keyframes: a layer's position, scale, rotation and opacity animated between
+      keyframes, eased or linear, added and removed at the playhead, stepped through,
+      and shown as marks on the clip; they stay with the picture when it is trimmed
+- [x] Transitions between two clips that meet on a track: dissolve, fade through,
+      wipe and slide, over a length of their own, centred on the cut
 - [x] Sound: volume and mute of a video clip and of an audio clip
 
 ## Export

@@ -62,7 +62,8 @@ beside it.
 | Part | File | Notes |
 |---|---|---|
 | Pictures and effects | `fx.rs` | Loads photos through Windows' imaging component (PNG, JPEG, BMP, the first frame of a GIF). Colour (brightness, contrast, saturation, temperature, exposure) and effects (grayscale, sepia, vignette, blur, sharpen) on RGBA pixels, how much of a clip its fades show, a layer's `Transform` and `Blend`, the canvas `Background`, and text drawn with GDI in Segoe UI. |
-| Compositor | `gpu.rs` | Direct3D 11, on the graphics card or, without one, on Windows' software renderer (WARP). Each layer is uploaded as a texture and drawn as a quad, fitted inside the canvas and then moved, scaled and turned, at its opacity, premultiplied, with one blend state per blend mode. A blurred background is the bottom picture drawn to cover an eighth-size target and blurred there in two directions, twice. The canvas is read back as RGBA. Shaders are compiled when it starts (`D3DCompile`). Tested on WARP. |
+| Motion | `motion.rs` | Keyframes (`Key`, `Ease`, `transform_at`, eased with smoothstep) and the transitions between two clips, each giving what it does to the outgoing and the incoming clip at a point of its progress (`Shape`: opacity, a move across, a crop). `TimelineSpec::drawn_at` puts both clips of a transition into the picture, held on their last and first frames past their ends. Text motions are `TextOverlay::at` in `fx.rs`, which also draws the outline (the letters' cover grown by a separable maximum) and the shadow (that blurred and moved). |
+| Compositor | `gpu.rs` | Direct3D 11, on the graphics card or, without one, on Windows' software renderer (WARP). Each layer is uploaded as a texture and drawn as a quad, fitted inside the canvas and then moved, scaled and turned, at its opacity, premultiplied, with one blend state per blend mode, inside its crop (a scissor rectangle, for wipes). A blurred background is the bottom picture drawn to cover an eighth-size target and blurred there in two directions, twice. The canvas is read back as RGBA. Shaders are compiled when it starts (`D3DCompile`). Tested on WARP. |
 | Playback | `play.rs` | The timeline's sound through WASAPI in shared mode, on a thread of its own (`suite-audio`). The output stream stays open, paused, while Suite runs, so Play is heard at once without Windows' fade-in. `AudioClock` says what is being heard, and the preview's pictures follow it; each Play has a token, and an older one can never overwrite a newer one's state (unit tested). With nothing to hear, or no output device, the preview follows the wall clock. |
 | Export | `export.rs` | `TimelineSpec`, the plain description of a timeline (its layers from the bottom up, sound and text, and the background), is mixed into one sound buffer and drawn picture by picture by a `Renderer` (decoders, photos and the compositor kept between pictures; the preview has one too, so what is seen is what is exported), then written through `OfflineVideo`. Or one picture as PNG or JPEG, or the sound alone as a 48 kHz stereo WAV. Sizes are made even, the frame rate is held to 1 to 240, progress is reported, and a cancel deletes what was begun. |
 
@@ -221,7 +222,13 @@ every codec.
    doc a canvas. A version 2 file reads as is (no transform, the source's shape);
    the version number keeps an older Suite from opening a layered project and
    dropping what it does not know.
-11. **The installer has no `AppMutex`.** The updater runs the setup with
+11. **Keyframes hold a whole transform, at a time of the source.** As in CapCut, a
+   keyframe keeps every layer setting at once, and editing a layer that has
+   keyframes edits (or adds) the one at the playhead. A keyframe is placed by the
+   source's time, so trimming a clip's start leaves it on the same picture, and both
+   pieces of a split keep them. A transition belongs to the clip it leads into, and a
+   piece cut off another clip starts without one. Project files went to version 4.
+12. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

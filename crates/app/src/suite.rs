@@ -2,7 +2,7 @@
 //! Media bin, live Preview, Inspector (Color, Effects, Text, Audio), multi-track Timeline,
 //! and Export dialog.
 use crate::{
-    doc::{Aspect, Clip, Doc, Edge, MediaKind, Selection, Span, Ticks, TrackKind, TrackRef, dragged, secs, snap_near, ticks},
+    doc::{Aspect, Clip, Doc, Edge, MediaKind, SECOND, Transition, Selection, Span, Ticks, TrackKind, TrackRef, dragged, secs, snap_near, ticks},
     kit::*,
     state::{Action, State},
     suite_state::{BitratePreset, Drag, FORMATS, FRAME_RATES, InspectorTab, RESOLUTIONS, SuiteState, free_path, saved_projects},
@@ -14,7 +14,8 @@ use kaleido_suite_media::{
     export::{
         ExportConfig, TimelineSpec, Renderer, export_still_frame, export_timeline, mix_timeline_audio_cached,
     },
-    fx::{Background, Blend, ColorGrade, Effects, TextAlign, Transform, load_photo},
+    fx::{Background, Blend, ColorGrade, Effects, FONTS, TextAlign, TextMotion, Transform, load_photo},
+    motion::{Ease, TransitionKind},
     play::{AudioClock, AudioClockState, AudioPlayer},
 };
 use std::{
@@ -882,12 +883,16 @@ fn preview_panel(ui: &mut Ui, r: Rect, s: &mut State) {
             }
             Some(Selection::Video(vid)) => {
                 let moved = drag.drag_delta() / shown.size().max(vec2(1.0, 1.0));
+                let playhead = s.suite.project().playhead;
                 if drag.dragged()
                     && moved != Vec2::ZERO
                     && let Some(clip) = s.suite.project_mut().doc.video_clip_mut(vid)
                 {
-                    clip.transform.x = (clip.transform.x + moved.x).clamp(-0.5, 1.5);
-                    clip.transform.y = (clip.transform.y + moved.y).clamp(-0.5, 1.5);
+                    let source = clip.source_at(playhead);
+                    let mut place = clip.transform_at(source);
+                    place.x = (place.x + moved.x).clamp(-0.5, 1.5);
+                    place.y = (place.y + moved.y).clamp(-0.5, 1.5);
+                    clip.set_transform_at(source, place);
                     s.suite.mark_dirty();
                 }
                 if drag.hovered() || drag.dragged() {
@@ -988,6 +993,32 @@ fn slider_row(ui: &mut Ui, salt: impl Salt, label: &str, value: &mut f32, lo: f3
     false
 }
 
+fn choice_row(ui: &mut Ui, salt: impl Salt, label: &str, options: &[&str], at: usize) -> Option<usize> {
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+    ui.painter().text(row.left_center(), Align2::LEFT_CENTER, label, f(12.0), DIM);
+    dropdown(ui, Rect::from_min_max(pos2(row.right() - 170.0, row.top() + 2.0), pos2(row.right(), row.bottom() - 2.0)), salt, options, at)
+}
+
+fn swatch_row(ui: &mut Ui, salt: &str, label: &str, color: &mut [u8; 4]) -> bool {
+    const SWATCHES: [[u8; 4]; 6] = [[255, 255, 255, 255], [20, 20, 20, 255], [237, 58, 12, 255], [250, 204, 21, 255], [56, 189, 248, 255], [74, 222, 128, 255]];
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+    ui.painter().text(row.left_center(), Align2::LEFT_CENTER, label, f(12.0), DIM);
+    let mut changed = false;
+    for (i, swatch) in SWATCHES.iter().enumerate() {
+        let r = Rect::from_min_size(pos2(row.right() - (SWATCHES.len() - i) as f32 * 26.0, row.center().y - 10.0), vec2(20.0, 20.0));
+        let resp = ui.interact(r, ui.scope_id().with((salt, i)), Sense::click());
+        ui.painter().rect_filled(r, 3.0, Color32::from_rgb(swatch[0], swatch[1], swatch[2]));
+        if color == swatch {
+            ui.painter().rect_stroke(r, 3.0, Stroke::new(1.5, LIT), StrokeKind::Outside);
+        }
+        if resp.clicked() {
+            *color = *swatch;
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn toggle_row(ui: &mut Ui, salt: impl Salt, label: &str, on: &mut bool) -> bool {
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
     ui.painter().text(row.left_center(), Align2::LEFT_CENTER, label, f(12.5), TEXT);
@@ -1012,29 +1043,62 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     let mut want_detach = false;
 
     let tab = s.suite.project().inspector_tab;
+    let playhead = s.suite.project().playhead;
+    let mut jump = None;
     let Some(clip) = s.suite.project_mut().doc.video_clip_mut(id) else { return };
     let mut child = ui.new_child(UiBuilder::new().max_rect(body));
     child.spacing_mut().item_spacing.y = 4.0;
     let faded = ScrollArea::vertical().id_salt("suite-insp-scroll").auto_shrink(false).show(&mut child, |ui| {
         ui.set_max_width((body.width() - 12.0).max(120.0));
         if tab == InspectorTab::Layer {
-            let place = &mut clip.transform;
+            let source = clip.source_at(playhead);
+            let on_key = clip.key_at(source);
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+            let mut keys_row = Row(row);
+            let label = if on_key.is_some() { "Remove keyframe" } else { "Add keyframe" };
+            if button(ui, keys_row.left(button_w(ui, "", label, false)), "ly-key", "", label, false, Kind::Plain).on_hover_text("Keyframes animate the layer: set it differently at two times and it moves between them").clicked() {
+                if on_key.is_some() {
+                    clip.remove_key(source);
+                } else {
+                    clip.add_key(source);
+                }
+                dirty = true;
+            }
+            let to_timeline = |at: Ticks| clip.timeline_start + at - clip.source_start;
+            let next = clip.keys.iter().map(|k| to_timeline(k.at)).find(|t| *t > playhead);
+            let before = clip.keys.iter().map(|k| to_timeline(k.at)).rfind(|t| *t < playhead);
+            if icon_button(ui, keys_row.right(30.0), "ly-next", ico::NEXT).on_hover_text("Next keyframe").clicked() {
+                jump = next;
+            }
+            if icon_button(ui, keys_row.right(30.0), "ly-before", ico::PREVIOUS).on_hover_text("Keyframe before").clicked() {
+                jump = before;
+            }
+            if let Some(i) = on_key {
+                let mut smooth = clip.keys[i].ease == Ease::Smooth;
+                if toggle_row(ui, "ly-ease", "Ease out of this keyframe", &mut smooth) {
+                    clip.keys[i].ease = if smooth { Ease::Smooth } else { Ease::Linear };
+                    dirty = true;
+                }
+            }
+            let shown = clip.transform_at(source);
+            let place = &mut shown.clone();
             dirty |= slider_row(ui, "ly-x", "Position Across", &mut place.x, -0.5, 1.5, |v| format!("{:+.0}%", (v - 0.5) * 100.0));
             dirty |= slider_row(ui, "ly-y", "Position Down", &mut place.y, -0.5, 1.5, |v| format!("{:+.0}%", (v - 0.5) * 100.0));
             dirty |= slider_row(ui, "ly-scale", "Scale", &mut place.scale, 0.1, 4.0, |v| format!("{:.0}%", v * 100.0));
             dirty |= slider_row(ui, "ly-turn", "Rotation", &mut place.rotation, -180.0, 180.0, |v| format!("{v:+.0}°"));
             dirty |= slider_row(ui, "ly-opacity", "Opacity", &mut place.opacity, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
-            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
-            ui.painter().text(row.left_center(), Align2::LEFT_CENTER, "Blend", f(12.0), DIM);
-            let names = Blend::ALL.map(Blend::name);
             let at = Blend::ALL.iter().position(|b| *b == place.blend).unwrap_or(0);
-            if let Some(pick) = dropdown(ui, Rect::from_min_max(pos2(row.right() - 150.0, row.top() + 2.0), pos2(row.right(), row.bottom() - 2.0)), "ly-blend", &names, at) {
+            if let Some(pick) = choice_row(ui, "ly-blend", "Blend", &Blend::ALL.map(Blend::name), at) {
                 place.blend = Blend::ALL[pick];
                 dirty = true;
             }
+            if *place != shown {
+                clip.set_transform_at(source, *place);
+            }
             let (br, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
             if button(ui, br, "ly-reset", "", "Reset layer", false, Kind::Ghost).clicked() {
-                *place = Transform::default();
+                clip.transform = Transform::default();
+                clip.keys.clear();
                 dirty = true;
             }
         } else if tab == InspectorTab::Effects {
@@ -1049,6 +1113,19 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
             if button(ui, br, "fx-reset", "", "Reset effects", false, Kind::Ghost).clicked() {
                 clip.effects = Effects::default();
                 dirty = true;
+            }
+            let kinds: Vec<&str> = ["None"].into_iter().chain(TransitionKind::ALL.map(TransitionKind::name)).collect();
+            let at = clip.transition.and_then(|t| TransitionKind::ALL.iter().position(|k| *k == t.kind)).map_or(0, |i| i + 1);
+            if let Some(pick) = choice_row(ui, "fx-transition", "Transition in", &kinds, at) {
+                clip.transition = pick.checked_sub(1).map(|i| Transition { kind: TransitionKind::ALL[i], len: clip.transition.map_or(SECOND / 2, |t| t.len) });
+                dirty = true;
+            }
+            if let Some(transition) = &mut clip.transition {
+                let mut len = secs(transition.len);
+                if slider_row(ui, "fx-transition-len", "Transition length", &mut len, 0.1, 3.0, |v| format!("{v:.1} s")) {
+                    transition.len = ticks(len as f64);
+                    dirty = true;
+                }
             }
         } else {
             dirty |= slider_row(ui, "cc-bright", "Brightness", &mut clip.grade.brightness, -1.0, 1.0, |v| format!("{:+.0}", v * 100.0));
@@ -1083,6 +1160,10 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     });
     fade_scroll(child.painter(), &faded, PANEL);
 
+    if let Some(t) = jump {
+        s.suite.project_mut().set_playhead(t);
+        dirty = true;
+    }
     if dirty {
         s.suite.mark_dirty();
     }
@@ -1127,6 +1208,11 @@ fn text_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
 
         dirty |= slider_row(ui, "tx-size", "Font Size", &mut tc.overlay.font_size, 18.0, 160.0, |v| format!("{:.0} px", v));
         dirty |= toggle_row(ui, "tx-bold", "Bold", &mut tc.overlay.bold);
+        let font_at = FONTS.iter().position(|f| *f == tc.overlay.font).unwrap_or(0);
+        if let Some(pick) = choice_row(ui, "tx-font", "Font", &FONTS, font_at) {
+            tc.overlay.font = FONTS[pick].to_owned();
+            dirty = true;
+        }
 
         let (ar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
         let cur_align = match tc.overlay.align {
@@ -1143,27 +1229,30 @@ fn text_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
             dirty = true;
         }
 
-        let (cr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-        ui.painter().text(cr.left_center(), Align2::LEFT_CENTER, "Color", f(12.0), DIM);
-        let swatches: [[u8; 4]; 6] = [
-            [255, 255, 255, 255],
-            [20, 20, 20, 255],
-            [237, 58, 12, 255],
-            [250, 204, 21, 255],
-            [56, 189, 248, 255],
-            [74, 222, 128, 255],
-        ];
-        for (i, sw) in swatches.iter().enumerate() {
-            let sr = Rect::from_min_size(pos2(cr.right() - (swatches.len() - i) as f32 * 26.0, cr.center().y - 10.0), vec2(20.0, 20.0));
-            let resp = ui.interact(sr, ui.scope_id().with(("tx-sw", i)), Sense::click());
-            ui.painter().rect_filled(sr, 3.0, Color32::from_rgb(sw[0], sw[1], sw[2]));
-            if tc.overlay.color == *sw {
-                ui.painter().rect_stroke(sr, 3.0, Stroke::new(1.5, LIT), StrokeKind::Outside);
-            }
-            if resp.clicked() {
-                tc.overlay.color = *sw;
-                dirty = true;
-            }
+        dirty |= swatch_row(ui, "tx-sw", "Color", &mut tc.overlay.color);
+        let mut outlined = tc.overlay.outline.is_some();
+        if toggle_row(ui, "tx-outline", "Outline", &mut outlined) {
+            tc.overlay.outline = outlined.then_some([20, 20, 20, 255]);
+            dirty = true;
+        }
+        if let Some(color) = &mut tc.overlay.outline {
+            dirty |= swatch_row(ui, "tx-outline-sw", "Outline Color", color);
+            dirty |= slider_row(ui, "tx-outline-w", "Outline Width", &mut tc.overlay.outline_width, 1.0, 12.0, |v| format!("{v:.0} px"));
+        }
+        dirty |= toggle_row(ui, "tx-shadow", "Shadow", &mut tc.overlay.shadow);
+        let motions = TextMotion::ALL.map(TextMotion::name);
+        let in_at = TextMotion::ALL.iter().position(|m| *m == tc.overlay.motion_in).unwrap_or(0);
+        if let Some(pick) = choice_row(ui, "tx-in", "Comes on", &motions, in_at) {
+            tc.overlay.motion_in = TextMotion::ALL[pick];
+            dirty = true;
+        }
+        let out_at = TextMotion::ALL.iter().position(|m| *m == tc.overlay.motion_out).unwrap_or(0);
+        if let Some(pick) = choice_row(ui, "tx-out", "Goes off", &motions, out_at) {
+            tc.overlay.motion_out = TextMotion::ALL[pick];
+            dirty = true;
+        }
+        if tc.overlay.motion_in != TextMotion::None || tc.overlay.motion_out != TextMotion::None {
+            dirty |= slider_row(ui, "tx-motion", "Motion length", &mut tc.overlay.motion_secs, 0.1, 3.0, |v| format!("{v:.1} s"));
         }
 
         let mut has_bg = tc.overlay.bg_color.is_some();
@@ -1221,6 +1310,8 @@ struct ClipView {
     label: String,
     fill: Color32,
     missing: bool,
+    keys: Vec<Ticks>,
+    joined: bool,
 }
 
 fn clip_views(doc: &Doc, lane: TrackRef, missing: &HashSet<PathBuf>, shown: impl Fn(Span, u64) -> bool) -> Vec<ClipView> {
@@ -1235,6 +1326,8 @@ fn clip_views(doc: &Doc, lane: TrackRef, missing: &HashSet<PathBuf>, shown: impl
                 label: format!("{}{}", c.name, if !c.is_photo && !c.audio_linked { " · no sound" } else { "" }),
                 fill: if c.is_photo { Color32::from_rgb(52, 64, 82) } else { Color32::from_rgb(56, 56, 62) },
                 missing: missing.contains(&c.path),
+                keys: c.keys.iter().map(|k| c.timeline_start + k.at - c.source_start).filter(|t| *t >= c.timeline_start && *t <= c.timeline_start + c.duration).collect(),
+                joined: c.transition.is_some(),
             })
             .collect(),
         TrackKind::Audio => doc.audio[lane.index]
@@ -1247,13 +1340,15 @@ fn clip_views(doc: &Doc, lane: TrackRef, missing: &HashSet<PathBuf>, shown: impl
                 label: c.name.clone(),
                 fill: if c.muted { Color32::from_rgb(44, 44, 44) } else { Color32::from_rgb(36, 74, 68) },
                 missing: missing.contains(&c.path),
+                keys: Vec::new(),
+                joined: false,
             })
             .collect(),
         TrackKind::Text => doc.text[lane.index]
             .clips
             .iter()
             .filter(|c| shown(c.span(), c.id))
-            .map(|c| ClipView { sel: Selection::Text(c.id), span: c.span(), label: format!("T: {}", c.overlay.text.lines().next().unwrap_or("Text")), fill: Color32::from_rgb(88, 56, 46), missing: false })
+            .map(|c| ClipView { sel: Selection::Text(c.id), span: c.span(), label: format!("T: {}", c.overlay.text.lines().next().unwrap_or("Text")), fill: Color32::from_rgb(88, 56, 46), missing: false, keys: Vec::new(), joined: false })
             .collect(),
     }
 }
@@ -1508,6 +1603,16 @@ fn lane_clips(ui: &Ui, canvas: Rect, order: &[TrackRef], zoom: f32, s: &mut Stat
         for view in clip_views(&suite.project().doc, *lane, &suite.missing, |span, id| (span.end() >= lo && span.start <= hi) || held.contains(&id)) {
             let rect = clip_rect(canvas.left(), y, TRACK_H, zoom, view.span.start, view.span.len);
             let hit = clip_ui(ui, rect, ("clip", view.sel.id()), view.fill, suite.project().is_selected(view.sel), view.missing, &view.label);
+            for key in &view.keys {
+                let at = pos2(canvas.left() + secs(*key) * zoom, rect.bottom() - 7.0);
+                ui.painter().add(Shape::convex_polygon(vec![at - vec2(0.0, 4.0), at + vec2(4.0, 0.0), at + vec2(0.0, 4.0), at - vec2(4.0, 0.0)], LIT, Stroke::NONE));
+            }
+            if view.joined {
+                let at = rect.left_center();
+                for side in [-1.0, 1.0] {
+                    ui.painter().add(Shape::convex_polygon(vec![at + vec2(side * 7.0, -7.0), at, at + vec2(side * 7.0, 7.0)], LIT, Stroke::NONE));
+                }
+            }
             if hit.clicked {
                 clicked = Some(view.sel);
             }
