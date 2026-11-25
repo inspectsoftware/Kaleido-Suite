@@ -157,6 +157,6 @@ your own and how to run the tests on a PC someone is using.
 
 The code and the docs are under the [MIT licence](LICENSE).
 
-The names Kaleido and Kaleido Suite and the icon (the files in `crates/app/assets/`)
+The names Kaleido and Kaleido Suite and the icon (the files in `crates/app/assets/` and `reference/logo/`)
 are not part of that licence. A fork is welcome; give it a name and an icon of its
 own, and say what you changed.

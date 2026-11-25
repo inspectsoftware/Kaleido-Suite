@@ -222,8 +222,10 @@ DESIGN.md, in `crates/app/src/kit.rs` and `suite.rs`:
   edge (`kit::fade`, `kit::fade_scroll`) instead of cutting a card in half.
 - No rail bars: nothing marks a row or a panel with a bar on its edge.
 - Labels in spaced capitals, numbers in Bahnschrift, icons from Segoe MDL2 Assets.
-- The icon is Kaleido's lens for now, as a placeholder until Suite has its own. It is
-  the one place with a full spectrum.
+- The icon is the optics lens: a polished barrel and domed glass with a kaleidoscope of
+  coloured glass behind it, Kaleido's lens drawn as a finer optic. Each Windows icon
+  size is drawn at its own size, from a simpler master at 64 px and below. It is the
+  one place with a full spectrum. Sources in `reference/logo`.
 
 ## Layout
 
@@ -235,6 +237,7 @@ Kaleido Suite/
   installer/         Inno Setup script, third-party licence notices
   tools/             release.ps1 (version, tests, build, installer, commit, GitHub Release),
                      third-party-notices.ps1
+  reference/logo/    the icon's drawings, full size and the small master
 ```
 
 Installers are not kept in the repository: `tools/release.ps1` builds them and, with
