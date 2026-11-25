@@ -84,8 +84,8 @@ host". It is top-level, not message-only, because `FindWindowW` does not find
 message-only windows. It takes three messages:
 
 - `WM_COPYDATA` with `dwData` `0x4B53_0001`: file paths in UTF-16, separated by `\0`.
-  A message over 64 KiB is refused, only files that exist are kept, and they go into
-  the open project's media bin. This is what a second start sends, and
+  Of a message over 64 KiB only the whole paths in its first 64 KiB are read, only
+  files that exist are kept, and they go into the open project's media bin. This is what a second start sends, and
   what Kaleido's "Open in Kaleido Suite" sends to a Suite that is running; an empty
   list only brings the window up. Encoding and decoding are unit tested on a fixed
   set of paths (`host.rs`), and Kaleido's sender must give the same bytes.
@@ -186,8 +186,9 @@ every codec.
 - Projects are not saved: closing Suite loses them.
 - Files cannot be dragged in from Explorer; they come from the PC button, the command
   line, a second start or Kaleido.
-- A hand-over carries at most 64 KiB of paths: a sender leaves out the paths that do
-  not fit, and a larger message is refused.
+- A hand-over carries at most 64 KiB of paths: a second start leaves out the paths
+  that do not fit, and of a larger message Suite keeps the whole paths that fit and
+  drops the rest.
 - Video exports need a hardware encoder; there is no software one. Pictures, sound and
   still frames do not.
 - HEVC and AV1 files are read by Windows' decoders: without Microsoft's codec

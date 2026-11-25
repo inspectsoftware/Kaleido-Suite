@@ -80,3 +80,6 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 
 - [x] Updates from GitHub Releases, asked before they are installed
 - [x] Installs for the current user, without an administrator prompt
+- [~] Builds from a clone of this repository: the engine commit it pins (Kaleido
+      a2c96a6, the offline video writer) is not on Kaleido's `main` yet, so until it
+      is Suite builds only against a Kaleido checkout that has it

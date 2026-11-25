@@ -6,7 +6,8 @@ and exports with the graphics card's hardware encoder (H.264, HEVC or AV1 throug
 Media Foundation) to MP4 or MOV, or a single picture to PNG or JPEG. Nothing it does
 changes the files it was given. It began as the Suite view of
 [Kaleido](https://github.com/inspectsoftware/Kaleido), the screen recorder, and uses
-Kaleido's engine to read and write video. Kaleido's Library opens its files in it.
+Kaleido's engine to read and write video. It takes files handed over by Kaleido's
+Library, which gains an "Open in Kaleido Suite" button in its next release.
 
 ## Features
 
@@ -14,8 +15,9 @@ Kaleido's engine to read and write video. Kaleido's Library opens its files in i
   playhead and export settings. Projects are not saved yet: closing Kaleido Suite
   loses them.
 - **Media bin.** Videos, photos and audio picked from the PC, with a thumbnail for
-  each. Files given on the command line, by a second start of Kaleido Suite or by
-  Kaleido's "Open in Kaleido Suite" go into the open project's bin.
+  each. Files given on the command line or by a second start of Kaleido Suite go into
+  the open project's bin, and so will those from Kaleido's "Open in Kaleido Suite"
+  once a Kaleido release has that button.
 - **Timeline.** Three tracks: text (T1), video and photo (V1) and detached audio (A1).
   Drag media onto it, move a clip, trim either edge, split at the playhead (S), detach
   a video's sound onto A1, delete (Del), and zoom.
@@ -84,6 +86,11 @@ You need:
   `crates/media/Cargo.toml` and `crates/app/Cargo.toml` (`.cargo/config.toml` sets
   `git-fetch-with-cli`). The build also embeds the commit it was built from, or
   `unknown`.
+
+The pinned commit, a2c96a6 (`feat(engine): an offline video writer for editors`), is
+not on Kaleido's `main` yet. Until it is, cargo cannot fetch it, and a build from a
+clone of this repository fails; [CONTRIBUTING.md](CONTRIBUTING.md) says how to build
+against a Kaleido checkout that has it.
 
 ```
 cargo build --release -p kaleido-suite

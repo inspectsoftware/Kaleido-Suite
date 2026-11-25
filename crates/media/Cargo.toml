@@ -9,7 +9,7 @@ publish.workspace = true
 description = "Kaleido Suite: effects, timeline playback and export"
 
 [dependencies]
-kaleido-engine = { git = "https://github.com/inspectsoftware/Kaleido", rev = "667c4808b7e4a6cabab66bad5523e2fbb68fedc1" }
+kaleido-engine = { git = "https://github.com/inspectsoftware/Kaleido", rev = "a2c96a62d0cbbf7119f93e96199e09220ea03e42" }
 
 [dependencies.windows]
 version = "0.62"

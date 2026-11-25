@@ -28,6 +28,7 @@ const PATHS: usize = 0x4B53_0001;
 const SHOW: u32 = WM_APP + 2;
 const QUIT: u32 = WM_APP + 3;
 const MAX_BYTES: usize = 64 * 1024;
+const MAX_UNITS: usize = MAX_BYTES / 2;
 
 static SINK: OnceLock<(Sender<HostMsg>, Context)> = OnceLock::new();
 
@@ -58,8 +59,15 @@ fn payload(paths: &[PathBuf]) -> Vec<u16> {
     units
 }
 
+fn whole_paths_within_cap(units: &[u16]) -> &[u16] {
+    if units.len() <= MAX_UNITS {
+        return units;
+    }
+    units[..=MAX_UNITS].iter().rposition(|&unit| unit == 0).map_or(&[], |end| &units[..end])
+}
+
 fn decode(units: &[u16]) -> Vec<PathBuf> {
-    units[..units.len().min(MAX_BYTES / 2)].split(|&unit| unit == 0).filter(|path| !path.is_empty()).map(|path| PathBuf::from(OsString::from_wide(path))).collect()
+    whole_paths_within_cap(units).split(|&unit| unit == 0).filter(|path| !path.is_empty()).map(|path| PathBuf::from(OsString::from_wide(path))).collect()
 }
 
 pub fn hand_over_to_running(paths: &[PathBuf]) -> bool {
@@ -92,10 +100,10 @@ unsafe extern "system" fn handle(window: HWND, message: u32, wparam: WPARAM, lpa
     let said = match message {
         WM_COPYDATA => {
             let data = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
-            let size = data.cbData as usize;
-            if data.dwData != PATHS || size > MAX_BYTES {
+            if data.dwData != PATHS {
                 return LRESULT(0);
             }
+            let size = (data.cbData as usize).min(MAX_BYTES + 2);
             let bytes = if size == 0 || data.lpData.is_null() { &[][..] } else { unsafe { std::slice::from_raw_parts(data.lpData as *const u8, size) } };
             let units: Vec<u16> = bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
             HostMsg::Paths(decode(&units).into_iter().filter(|path| path.is_file()).collect())
@@ -154,6 +162,19 @@ mod tests {
         assert!(!back.is_empty() && back.len() < 300 && back.iter().all(|path| *path == long));
 
         let too_long: Vec<u16> = vec![long.as_os_str().encode_wide().collect::<Vec<u16>>(); 300].join(&0);
-        assert!(decode(&too_long).len() <= back.len() + 1);
+        assert_eq!(decode(&too_long), back);
+    }
+
+    #[test]
+    fn a_batch_over_64_kib_keeps_the_whole_paths_that_fit() {
+        let long = PathBuf::from(format!("C:\\{}.mp4", "x".repeat(1000)));
+        let batch: Vec<u16> = vec![long.as_os_str().encode_wide().collect::<Vec<u16>>(); 64].join(&0);
+        assert!(batch.len() * 2 > MAX_BYTES);
+        let back = decode(&batch);
+        assert_eq!(back.len(), MAX_UNITS / (long.as_os_str().len() + 1));
+        assert!(back.iter().all(|path| *path == long));
+
+        let exact: Vec<u16> = [vec![b'a' as u16; MAX_UNITS], vec![0, b'b' as u16]].concat();
+        assert_eq!(decode(&exact), [PathBuf::from("a".repeat(MAX_UNITS))]);
     }
 }
