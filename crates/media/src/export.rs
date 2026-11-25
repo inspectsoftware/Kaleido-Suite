@@ -100,6 +100,9 @@ pub struct VideoClipSpec {
     pub speed: Speed,
     /// A lighter copy of the file to draw its pictures from; its sound comes from `path`.
     pub proxy: Option<PathBuf>,
+    /// A whole timeline the clip plays in place of a file: its picture as one layer, its
+    /// sound mixed in where the clip is.
+    pub nested: Option<Box<TimelineSpec>>,
 }
 
 /// How fast a clip plays its source: `rate` times (zero holds one frame), backwards
@@ -203,6 +206,7 @@ impl TimelineSpec {
                 v.duration.to_bits().hash(&mut h);
                 v.volume.to_bits().hash(&mut h);
                 v.speed.rate.to_bits().hash(&mut h);
+                v.nested.as_ref().map(|inner| inner.audio_fingerprint()).hash(&mut h);
                 (v.speed.reverse, v.speed.curve.map(|c| c as u8), v.audio_streams).hash(&mut h);
                 v.effects.fade_in.to_bits().hash(&mut h);
                 v.effects.fade_out.to_bits().hash(&mut h);
@@ -275,7 +279,13 @@ impl Renderer {
         let mut pictures = Vec::new();
         for (clip, shape) in timeline.drawn_at(t) {
             let local_t = (t - clip.timeline_start).clamp(0.0, (clip.duration - 1e-3).max(0.0));
-            let raw = if clip.is_photo {
+            let raw = if let Some(inner) = &clip.nested {
+                let (rgba, missing) = self.render(inner, clip.source_start + clip.speed.offset(local_t, clip.duration), width, height, exact)?;
+                if missing.is_some() {
+                    undecodable = missing;
+                }
+                Some((width, height, rgba))
+            } else if clip.is_photo {
                 self.photos.entry(clip.path.clone()).or_insert_with(|| load_photo(&clip.path, Some((width as u32, height as u32))).ok()).clone()
             } else {
                 let file = clip.proxy.as_ref().unwrap_or(&clip.path);
@@ -456,6 +466,7 @@ mod tests {
             audio_streams: 1,
             speed: Speed::default(),
             proxy: None,
+            nested: None,
         };
         let timeline = TimelineSpec { video_clips: vec![clip(0.0, None), clip(2.0, Some((TransitionKind::Dissolve, 1.0)))], ..TimelineSpec::default() };
         let drawn = |t: f32| timeline.drawn_at(t).iter().map(|(c, shape)| (c.timeline_start, (shape.opacity * 10.0).round())).collect::<Vec<_>>();
@@ -493,6 +504,7 @@ mod tests {
             audio_streams: 1,
             speed: Speed::default(),
             proxy: None,
+            nested: None,
         };
         let timeline = TimelineSpec {
             video_clips: vec![clip(Transform { scale: 0.5, x: 0.25, ..Transform::default() })],
@@ -504,9 +516,19 @@ mod tests {
         export_still_frame(&timeline, 1.0, 160, 90, &out, false).unwrap();
         let (w, _, pixels) = load_photo(&out, None).unwrap();
         let at = |x: usize, y: usize| pixels[(y * w + x) * 4..][..3].to_vec();
-        std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(at(40, 45), [255, 0, 0], "the photo, half size, a quarter of the way across");
         assert_eq!(at(120, 45), [255, 255, 255], "the white background beside it");
+
+        let inner = TimelineSpec { video_clips: vec![clip(Transform::default())], background: Background::Black, ..TimelineSpec::default() };
+        let nest = VideoClipSpec { nested: Some(Box::new(inner)), is_photo: false, ..clip(Transform { scale: 0.5, x: 0.75, ..Transform::default() }) };
+        let outer = TimelineSpec { video_clips: vec![nest], background: Background::White, ..TimelineSpec::default() };
+        let nested_out = dir.join("nested.png");
+        export_still_frame(&outer, 1.0, 160, 90, &nested_out, false).unwrap();
+        let (w, _, pixels) = load_photo(&nested_out, None).unwrap();
+        let at = |x: usize, y: usize| pixels[(y * w + x) * 4..][..3].to_vec();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(at(120, 45), [255, 0, 0], "the nested timeline, drawn as one layer, half size, three quarters across");
+        assert_eq!(at(40, 45), [255, 255, 255]);
     }
 
     #[test]

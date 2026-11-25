@@ -312,7 +312,7 @@ pub struct History {
 
 const UNDO_STEPS: usize = 200;
 const PROJECT_FORMAT: &str = "kaleido-suite-project";
-const PROJECT_VERSION: u64 = 9;
+const PROJECT_VERSION: u64 = 10;
 
 /// One project: its media bin, timeline, playhead and export settings, in a tab of its
 /// own and kept in a file of its own.
@@ -321,7 +321,17 @@ pub struct SuiteProject {
     #[serde(skip)]
     pub id: u64,
     pub name: String,
+    /// The open sequence.
     pub doc: Doc,
+    #[serde(default)]
+    pub sequence: u64,
+    #[serde(default = "first_sequence")]
+    pub sequence_name: String,
+    /// The project's other sequences, sharing its media bin.
+    #[serde(default)]
+    pub sequences: Vec<Sequence>,
+    #[serde(skip)]
+    shelved: HashMap<u64, History>,
     #[serde(skip)]
     pub playhead: Ticks,
     /// Pixels per second on the timeline.
@@ -349,6 +359,10 @@ impl SuiteProject {
             id,
             name,
             doc: Doc::default(),
+            sequence: 0,
+            sequence_name: first_sequence(),
+            sequences: Vec::new(),
+            shelved: HashMap::new(),
             playhead: 0,
             zoom: 60.0,
             export,
@@ -384,6 +398,7 @@ impl SuiteProject {
         let mut project: SuiteProject = serde_json::from_value(value["project"].take()).map_err(|e| format!("{} is damaged: {e}", file.display()))?;
         project.id = id;
         project.doc.repair();
+        project.sequences.iter_mut().for_each(|s| s.doc.repair());
         project.history.committed = project.doc.clone();
         project.file = Some(file.to_path_buf());
         project.saved = if version == PROJECT_VERSION { project.to_json() } else { String::new() };
@@ -823,8 +838,144 @@ impl SuiteProject {
     /// track up, so a later one is drawn over an earlier one; hidden tracks left out,
     /// muted ones silent.
     pub fn to_timeline_spec(&self) -> TimelineSpec {
-        let video_clips = self
-            .doc
+        self.spec_of(&self.doc, 0)
+    }
+
+    /// The doc of sequence `id`: the open one, or one of the others.
+    pub fn sequence_doc(&self, id: u64) -> Option<&Doc> {
+        if id == self.sequence { Some(&self.doc) } else { self.sequences.iter().find(|s| s.id == id).map(|s| &s.doc) }
+    }
+
+    /// The sequences, the open one among them, in the order they were made.
+    pub fn sequence_names(&self) -> Vec<(u64, String)> {
+        let mut all: Vec<(u64, String)> = self.sequences.iter().map(|s| (s.id, s.name.clone())).chain([(self.sequence, self.sequence_name.clone())]).collect();
+        all.sort_by_key(|(id, _)| *id);
+        all
+    }
+
+    /// Opens sequence `id` in the timeline: the open one is put away with its undo steps,
+    /// and the media bin goes with the project to the one opened.
+    pub fn open_sequence(&mut self, id: u64) -> bool {
+        let Some(at) = self.sequences.iter().position(|s| s.id == id).filter(|_| id != self.sequence) else { return false };
+        self.commit();
+        let mut incoming = self.sequences.remove(at);
+        incoming.doc.media = self.doc.media.clone();
+        incoming.doc.next_id = incoming.doc.next_id.max(self.doc.next_id);
+        let outgoing = Sequence { id: self.sequence, name: std::mem::take(&mut self.sequence_name), doc: std::mem::replace(&mut self.doc, incoming.doc) };
+        self.shelved.insert(outgoing.id, std::mem::take(&mut self.history));
+        self.sequences.push(outgoing);
+        self.history = self.shelved.remove(&id).unwrap_or_default();
+        self.history.committed = self.doc.clone();
+        (self.sequence, self.sequence_name) = (id, incoming.name);
+        self.selection.clear();
+        self.set_playhead(self.playhead);
+        true
+    }
+
+    /// A new, empty sequence with the open one's frame rate, canvas and media bin. Returns
+    /// its id; it is not opened.
+    pub fn new_sequence(&mut self, name: String) -> u64 {
+        let id = self.sequences.iter().map(|s| s.id).chain([self.sequence]).max().unwrap_or(0) + 1;
+        let doc = Doc { rate: self.doc.rate, canvas: self.doc.canvas, media: self.doc.media.clone(), next_id: self.doc.next_id, ..Doc::default() };
+        self.sequences.push(Sequence { id, name, doc });
+        id
+    }
+
+    /// Moves the selected clips into a new sequence of their own, keeping their places
+    /// relative to one another, and puts one clip playing that sequence where they were:
+    /// on the main track if one of them was there (starting where the first of those
+    /// did; a clip that ends before that stays out, one that starts before is cut
+    /// there), else on the lowest video track they were on. Returns the nested clip's id.
+    pub fn nest_selection(&mut self, name: String) -> Option<u64> {
+        let on_main = |s: &Selection| self.doc.track_of(*s) == Some(TrackRef::MAIN);
+        let main_start = self.selection.iter().filter(|s| on_main(s)).filter_map(|s| self.doc.span_of(*s)).map(|s| s.start).min();
+        let picked: Vec<Selection> = self.selection.iter().copied().filter(|s| self.doc.span_of(*s).is_some_and(|span| main_start.is_none_or(|m| span.end() > m))).collect();
+        let spans: Vec<Span> = picked.iter().filter_map(|s| self.doc.span_of(*s)).collect();
+        let start = main_start.or_else(|| spans.iter().map(|s| s.start).min())?;
+        let end = spans.iter().map(|s| s.end()).max()?;
+        let child_id = self.new_sequence(name.clone());
+        let lowest = picked.iter().filter_map(|s| self.doc.track_of(*s)).filter(|t| t.kind == TrackKind::Video).map(|t| t.index).min();
+        let moved: Vec<(TrackRef, Selection)> = picked.iter().filter_map(|s| Some((self.doc.track_of(*s)?, *s))).collect();
+        let parent = self.doc.clone();
+        let child = &mut self.sequences.last_mut()?.doc;
+        for (track, sel) in moved {
+            let index = if track.kind == TrackKind::Video { track.index + 1 } else { track.index };
+            while child.tracks(track.kind) <= index {
+                child.add_track(track.kind);
+            }
+            let id = sel.id();
+            match track.kind {
+                TrackKind::Video => {
+                    let Some(mut clip) = parent.video_clips().find(|c| c.id == id).cloned() else { continue };
+                    if clip.timeline_start < start {
+                        clip = clip.without_head(start - clip.timeline_start);
+                    }
+                    clip.timeline_start -= start;
+                    child.video[index].clips.push(clip);
+                    child.video[index].clips.sort_by_key(|c| c.timeline_start);
+                }
+                TrackKind::Audio => {
+                    let Some(mut clip) = parent.audio_clips().find(|c| c.id == id).cloned() else { continue };
+                    if clip.timeline_start < start {
+                        clip = clip.without_head(start - clip.timeline_start);
+                    }
+                    clip.timeline_start -= start;
+                    child.audio[index].clips.push(clip);
+                    child.audio[index].clips.sort_by_key(|c| c.timeline_start);
+                }
+                TrackKind::Text => {
+                    let Some(mut clip) = parent.text_clips().find(|c| c.id == id).cloned() else { continue };
+                    if clip.timeline_start < start {
+                        clip = clip.without_head(start - clip.timeline_start);
+                    }
+                    clip.timeline_start -= start;
+                    child.text[index].clips.push(clip);
+                    child.text[index].clips.sort_by_key(|c| c.timeline_start);
+                }
+            }
+        }
+        child.next_id = child.next_id.max(parent.next_id);
+        self.doc.delete(&picked, false);
+        let id = self.doc.alloc_id();
+        let nested = VideoClip {
+            id,
+            asset_id: 0,
+            path: PathBuf::new(),
+            name,
+            is_photo: false,
+            timeline_start: start,
+            source_start: 0,
+            duration: end - start,
+            max_source_duration: end - start,
+            audio_linked: true,
+            volume: 1.0,
+            muted: false,
+            grade: ColorGrade::default(),
+            effects: Effects::default(),
+            transform: Transform::default(),
+            keys: Vec::new(),
+            transition: None,
+            pace: Pace::default(),
+            lut: None,
+            lut_strength: 1.0,
+            sequence: Some(child_id),
+        };
+        match lowest {
+            Some(0) => self.doc.place_video(0, nested, start, true),
+            Some(index) => self.doc.place_video(index, nested, start, false),
+            None => {
+                let index = self.doc.free_track(TrackKind::Video, 1, start, end - start);
+                self.doc.place_video(index, nested, start, false);
+            }
+        }
+        self.select(Selection::Video(id));
+        Some(id)
+    }
+
+    /// `doc` as the media code draws and mixes it, with the sequences its nested clips
+    /// play drawn inside it, `depth` levels down.
+    fn spec_of(&self, doc: &Doc, depth: usize) -> TimelineSpec {
+        let video_clips = doc
             .video
             .iter()
             .enumerate()
@@ -847,13 +998,13 @@ impl SuiteProject {
                 transition: c.transition.map(|t| (t.kind, secs(t.len))),
                 lut: c.lut.clone(),
                 lut_strength: c.lut_strength,
-                audio_streams: self.doc.media.iter().find(|m| m.id == c.asset_id).map_or(1, |m| m.audio_tracks as usize),
+                audio_streams: doc.media.iter().find(|m| m.id == c.asset_id).map_or(1, |m| m.audio_tracks as usize),
                 speed: speed(c.pace),
                 proxy: None,
+                nested: c.sequence.filter(|_| depth < 8).and_then(|id| self.sequence_doc(id)).map(|inner| Box::new(self.spec_of(inner, depth + 1))),
             })
             .collect();
-        let audio_clips = self
-            .doc
+        let audio_clips = doc
             .audio
             .iter()
             .filter(|t| !t.muted)
@@ -871,15 +1022,14 @@ impl SuiteProject {
                 fade_out: c.fade_out,
             })
             .collect();
-        let text_clips = self
-            .doc
+        let text_clips = doc
             .text
             .iter()
             .filter(|t| !t.hidden)
             .flat_map(|t| &t.clips)
             .map(|c| TextClipSpec { timeline_start: secs(c.timeline_start), duration: secs(c.duration), overlay: c.overlay.clone() })
             .collect();
-        TimelineSpec { video_clips, audio_clips, text_clips, background: self.doc.canvas.background }
+        TimelineSpec { video_clips, audio_clips, text_clips, background: doc.canvas.background }
     }
 }
 
@@ -907,12 +1057,25 @@ fn picture_of(asset: &MediaAsset, id: u64, source: Ticks, len: Ticks) -> VideoCl
         pace: Pace::default(),
         lut: None,
         lut_strength: 1.0,
+        sequence: None,
     }
 }
 
 /// A sound clip of `asset`, `len` long from `source` on.
 fn sound_of(asset: &MediaAsset, id: u64, source: Ticks, len: Ticks) -> AudioClip {
     AudioClip { id, path: asset.path.clone(), stream: 0, name: asset.name.clone(), timeline_start: 0, source_start: source, duration: len, max_source_duration: asset.duration, volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0, pace: Pace::default() }
+}
+
+/// One timeline of a project.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Sequence {
+    pub id: u64,
+    pub name: String,
+    pub doc: Doc,
+}
+
+fn first_sequence() -> String {
+    "Sequence 1".to_owned()
 }
 
 /// What the Source monitor shows: a media bin file at `at`, with its In and Out marks.
@@ -1298,6 +1461,7 @@ impl SuiteState {
                 audio_streams: 0,
                 speed: Speed::default(),
                 proxy: None,
+                nested: None,
             };
             let config = ExportConfig {
                 output_path: output.clone(),
@@ -1410,9 +1574,38 @@ impl SuiteState {
             audio_streams: 1,
             speed: Speed::default(),
             proxy: None,
+            nested: None,
         };
         let video_clips = if asset.kind == MediaKind::Audio { Vec::new() } else { vec![spec] };
         Some((TimelineSpec { video_clips, ..TimelineSpec::default() }, secs(view.at)))
+    }
+
+    /// Opens sequence `id` of the open project in the timeline.
+    pub fn open_sequence(&mut self, id: u64) {
+        self.settle(false);
+        if self.project_mut().open_sequence(id) {
+            self.drag = None;
+            self.source = None;
+            self.mark_dirty();
+            self.settled_revision = self.preview_revision;
+        }
+    }
+
+    /// Makes a new sequence in the open project and opens it.
+    pub fn new_sequence(&mut self) {
+        let name = format!("Sequence {}", self.project().sequence_names().len() + 1);
+        let id = self.project_mut().new_sequence(name);
+        self.open_sequence(id);
+    }
+
+    /// Nests the selected clips into a sequence of their own.
+    pub fn nest_selection(&mut self) -> bool {
+        let name = format!("Nested {}", self.project().sequence_names().len());
+        let done = self.project_mut().nest_selection(name).is_some();
+        if done {
+            self.mark_dirty();
+        }
+        done
     }
 
     pub fn toggle_marker(&mut self) {
@@ -1609,6 +1802,47 @@ mod tests {
         assert_eq!(st.project().preview_spec().video_clips[0].proxy, Some(made));
         assert_eq!(st.to_timeline_spec().video_clips[0].proxy, None, "exports use the file itself");
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn sequences_keep_their_own_timelines_and_undo_steps() {
+        let mut st = state();
+        let a = st.add_media(PathBuf::from("a.mp4"), Some(4.0), (1920, 1080), 30.0, true);
+        st.add_asset_to_timeline(a, None);
+        st.settle(false);
+        let second = st.project_mut().new_sequence("Sequence 2".to_owned());
+        assert!(st.project_mut().open_sequence(second));
+        assert_eq!(st.project().doc.clip_count(), 0);
+        assert_eq!(st.project().doc.media.len(), 1, "the media bin goes along");
+        st.add_text_clip();
+        st.settle(false);
+        assert!(st.project_mut().open_sequence(0));
+        assert_eq!(st.project().doc.video_clips().count(), 1);
+        assert!(st.undo(), "the first sequence's own undo steps come back with it");
+        assert_eq!(st.project().doc.video_clips().count(), 0);
+        assert_eq!(st.project().sequence_names().iter().map(|s| s.1.as_str()).collect::<Vec<_>>(), ["Sequence 1", "Sequence 2"]);
+    }
+
+    #[test]
+    fn nested_clips_play_their_sequence_in_place() {
+        let mut st = state();
+        let a = st.add_media(PathBuf::from("a.mp4"), Some(4.0), (1920, 1080), 30.0, true);
+        let b = st.add_media(PathBuf::from("b.mp4"), Some(2.0), (1920, 1080), 30.0, true);
+        st.add_asset_to_timeline(a, None);
+        st.add_asset_to_timeline(b, None);
+        st.add_track(TrackKind::Video);
+        st.add_asset(b, 1, Some(s(5.0)));
+        st.add_asset(b, 1, Some(s(1.0)));
+        let proj = st.project_mut();
+        proj.selection = vec![Selection::Video(proj.doc.video[0].clips[1].id), Selection::Video(proj.doc.video[1].clips[1].id), Selection::Video(proj.doc.video[1].clips[0].id)];
+        let nested = proj.nest_selection("Nested 1".to_owned()).unwrap();
+        let main: Vec<_> = proj.doc.video[0].clips.iter().map(|c| (c.id, c.timeline_start, c.duration, c.sequence.is_some())).collect();
+        assert_eq!(main.len(), 2, "the clip before the nest is not split");
+        assert_eq!(main[1], (nested, s(4.0), s(3.0), true), "from the main clip's start at 4 s to the overlay's end at 7 s");
+        assert_eq!(proj.doc.video[1].clips.len(), 1, "the overlay that ended before 4 s stays");
+        let spec = proj.to_timeline_spec();
+        let inner = spec.video_clips[1].nested.as_ref().unwrap();
+        assert_eq!(inner.video_clips.iter().map(|c| (c.timeline_start, c.track)).collect::<Vec<_>>(), [(0.0, 1), (1.0, 2)]);
     }
 
     #[test]
@@ -1817,6 +2051,7 @@ mod tests {
         st.project_mut().doc.audio[1].muted = true;
         st.project_mut().export.rate_control = RateControl::Cbr;
         st.project_mut().name = "Trip".to_owned();
+        st.project_mut().new_sequence("Cuts".to_owned());
         assert!(st.project_mut().save(&folder).unwrap());
         st.project_mut().set_playhead(s(1.5));
         assert!(!st.project_mut().save(&folder).unwrap(), "only the playhead moved, nothing written");
@@ -1826,6 +2061,7 @@ mod tests {
         assert_eq!(back.doc, st.project().doc);
         assert_eq!((back.name.as_str(), back.playhead, back.export.rate_control), ("Trip", 0, RateControl::Cbr));
         assert!(!back.can_undo());
+        assert_eq!(back.sequence_names().iter().map(|s| s.1.as_str()).collect::<Vec<_>>(), ["Sequence 1", "Cuts"]);
         assert_eq!(saved_projects(&folder).iter().map(|p| (p.name.as_str(), p.clips)).collect::<Vec<_>>(), [("Trip", 2)]);
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "no temporary file is left");
 
@@ -1861,7 +2097,7 @@ mod tests {
         assert_eq!(project.doc.video[0].clips[0].id, 2);
         assert_eq!(project.doc.audio.iter().map(|t| t.clips.len()).collect::<Vec<_>>(), [1, 1], "overlapping sounds get a track each");
         assert!(project.save(&folder).unwrap(), "it is written again in the new form");
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 9"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 10"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

@@ -1747,6 +1747,7 @@ struct ClipView {
     joined: bool,
     wave: Option<(Arc<[f32]>, Ticks)>,
     beats: Vec<Ticks>,
+    nest: Option<u64>,
 }
 
 fn clip_views(doc: &Doc, lane: TrackRef, missing: &HashSet<PathBuf>, waveforms: &HashMap<(PathBuf, usize), Arc<[f32]>>, shown: impl Fn(Span, u64) -> bool) -> Vec<ClipView> {
@@ -1758,13 +1759,14 @@ fn clip_views(doc: &Doc, lane: TrackRef, missing: &HashSet<PathBuf>, waveforms: 
             .map(|c| ClipView {
                 sel: Selection::Video(c.id),
                 span: c.span(),
-                label: format!("{}{}{}", c.name, pace_note(c.pace), if !c.is_photo && !c.audio_linked && !c.pace.frozen() { " · no sound" } else { "" }),
-                fill: if c.is_photo { Color32::from_rgb(52, 64, 82) } else { Color32::from_rgb(56, 56, 62) },
+                label: format!("{}{}{}{}", c.name, if c.sequence.is_some() { " · sequence" } else { "" }, pace_note(c.pace), if !c.is_photo && !c.audio_linked && !c.pace.frozen() { " · no sound" } else { "" }),
+                fill: if c.sequence.is_some() { Color32::from_rgb(66, 58, 80) } else if c.is_photo { Color32::from_rgb(52, 64, 82) } else { Color32::from_rgb(56, 56, 62) },
                 missing: missing.contains(&c.path),
                 keys: c.keys.iter().filter_map(|k| Some(c.timeline_start + c.pace.local(k.at - c.source_start, c.duration)?)).filter(|t| *t >= c.timeline_start && *t <= c.timeline_start + c.duration).collect(),
                 joined: c.transition.is_some(),
                 wave: None,
                 beats: Vec::new(),
+                nest: c.sequence,
             })
             .collect(),
         TrackKind::Audio => doc.audio[lane.index]
@@ -1781,13 +1783,14 @@ fn clip_views(doc: &Doc, lane: TrackRef, missing: &HashSet<PathBuf>, waveforms: 
                 joined: false,
                 wave: waveforms.get(&(c.path.clone(), c.stream)).map(|peaks| (peaks.clone(), c.source_start)),
                 beats: doc.beats_of(c),
+                nest: None,
             })
             .collect(),
         TrackKind::Text => doc.text[lane.index]
             .clips
             .iter()
             .filter(|c| shown(c.span(), c.id))
-            .map(|c| ClipView { sel: Selection::Text(c.id), span: c.span(), label: format!("T: {}", c.overlay.text.lines().next().unwrap_or("Text")), fill: Color32::from_rgb(88, 56, 46), missing: false, keys: Vec::new(), joined: false, wave: None, beats: Vec::new() })
+            .map(|c| ClipView { sel: Selection::Text(c.id), span: c.span(), label: format!("T: {}", c.overlay.text.lines().next().unwrap_or("Text")), fill: Color32::from_rgb(88, 56, 46), missing: false, keys: Vec::new(), joined: false, wave: None, beats: Vec::new(), nest: None })
             .collect(),
     }
 }
@@ -1845,6 +1848,27 @@ fn timeline_bar(ui: &mut Ui, bar: Rect, s: &mut State) {
         s.suite.snapping = !s.suite.snapping;
     }
     ui.painter().text(row.right(40.0).right_center(), Align2::RIGHT_CENTER, "Snap", f(12.0), DIM);
+    row.right(6.0);
+    let sequences = s.suite.project().sequence_names();
+    let open = s.suite.project().sequence;
+    let mut names: Vec<String> = sequences.iter().map(|(_, n)| n.clone()).collect();
+    names.extend(["New sequence".to_owned(), "Nest selected clips".to_owned()]);
+    let current = sequences.iter().position(|(id, _)| *id == open).unwrap_or(0);
+    let seq_r = row.right(170.0);
+    let options: Vec<&str> = names.iter().map(String::as_str).collect();
+    if let Some(pick) = dropdown(ui, seq_r.shrink2(vec2(0.0, 1.0)), "tl-sequence", &options, current) {
+        match pick.checked_sub(sequences.len()) {
+            None => s.suite.open_sequence(sequences[pick].0),
+            Some(0) => s.suite.new_sequence(),
+            _ => {
+                if s.suite.nest_selection() {
+                    s.say("Nested: double-click the clip to open its sequence", false);
+                } else {
+                    s.say("Select the clips to nest first", true);
+                }
+            }
+        }
+    }
     row.right(6.0);
     let track_r = row.right(button_w(ui, ico::PLUS, "Track", true));
     let add = button(ui, track_r, "tl-add-track", ico::PLUS, "Track", true, Kind::Plain).on_hover_text("Add a video, audio or text track");
@@ -2044,6 +2068,7 @@ fn lane_clips(ui: &Ui, canvas: Rect, order: &[TrackRef], zoom: f32, s: &mut Stat
     let held: Vec<u64> = suite.drag.iter().flat_map(|d| d.from.iter().map(|(sel, _)| sel.id())).collect();
     let adding = ui.input(|i| i.modifiers.ctrl || i.modifiers.shift || i.modifiers.command);
     let mut clicked = None;
+    let mut opened = None;
     let mut began = None;
     for (i, lane) in order.iter().enumerate() {
         let y = lane_y(canvas.top(), i);
@@ -2085,10 +2110,17 @@ fn lane_clips(ui: &Ui, canvas: Rect, order: &[TrackRef], zoom: f32, s: &mut Stat
             if hit.clicked {
                 clicked = Some(view.sel);
             }
+            if hit.opened && view.nest.is_some() {
+                opened = view.nest;
+            }
             if let Some(edge) = hit.began {
                 began = Some((view.sel, edge));
             }
         }
+    }
+    if let Some(sequence) = opened {
+        suite.open_sequence(sequence);
+        return;
     }
     let proj = suite.project_mut();
     if let Some(sel) = clicked {
@@ -2205,6 +2237,7 @@ fn drag_clips(ui: &Ui, canvas: Rect, order: &[TrackRef], zoom: f32, suite: &mut 
 
 struct ClipUi {
     clicked: bool,
+    opened: bool,
     began: Option<Edge>,
 }
 
@@ -2231,7 +2264,7 @@ fn clip_ui(ui: &Ui, rect: Rect, salt: (&str, u64), fill: Color32, selected: bool
     }
     let label = if missing { format!("Missing · {label}") } else { label.to_owned() };
     ui.painter().text(rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, elide(ui, &label, sb(11.5), (rect.width() - 14.0).max(10.0)), sb(11.5), TEXT);
-    ClipUi { clicked: all.iter().any(|(r, _)| r.clicked()), began: all.iter().find(|(r, _)| r.drag_started()).map(|(_, edge)| *edge) }
+    ClipUi { clicked: all.iter().any(|(r, _)| r.clicked()), opened: body.double_clicked(), began: all.iter().find(|(r, _)| r.drag_started()).map(|(_, edge)| *edge) }
 }
 
 fn drag_delta(ui: &Ui, zoom: f32) -> Ticks {

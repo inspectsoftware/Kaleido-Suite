@@ -92,7 +92,7 @@ pub fn voices(timeline: &TimelineSpec, cache: &mut SoundCache) -> Vec<Voice> {
             voices.push(Voice { sound, at: frames(start), from: frames(from), frames: frames(len), gain, fade_in: frames(fades.0), fade_out: frames(fades.1), speed });
         }
     };
-    for v in timeline.video_clips.iter().filter(|v| !v.is_photo && v.audio_linked && !v.muted) {
+    for v in timeline.video_clips.iter().filter(|v| !v.is_photo && v.audio_linked && !v.muted && v.nested.is_none()) {
         for stream in 0..v.audio_streams.max(1) {
             add(&v.path, stream, v.timeline_start, v.source_start, v.duration, v.volume, (v.effects.fade_in, v.effects.fade_out), v.speed);
         }
@@ -100,7 +100,41 @@ pub fn voices(timeline: &TimelineSpec, cache: &mut SoundCache) -> Vec<Voice> {
     for a in timeline.audio_clips.iter().filter(|a| !a.muted) {
         add(&a.path, a.stream, a.timeline_start, a.source_start, a.duration, a.volume, (a.fade_in, a.fade_out), a.speed);
     }
+    voices.extend(nested_voices(timeline, cache));
     voices
+}
+
+/// `voice`, of a nested timeline that starts `offset` frames into the outer one, kept
+/// to the outer clip's `window` and made `gain` times as loud. A voice at another speed
+/// is kept only whole.
+fn placed(mut voice: Voice, offset: i64, window: (usize, usize), gain: f32) -> Option<Voice> {
+    let at = voice.at as i64 + offset;
+    let (start, end) = ((at.max(window.0 as i64)) as usize, ((at + voice.frames as i64).min(window.1 as i64)).max(0) as usize);
+    if end <= start {
+        return None;
+    }
+    let head = start as i64 - at;
+    if head > 0 || end < (at + voice.frames as i64) as usize {
+        if voice.speed != Speed::default() {
+            return None;
+        }
+        voice.from += head as usize;
+    }
+    (voice.at, voice.frames, voice.gain) = (start, end - start, voice.gain * gain);
+    Some(voice)
+}
+
+/// The voices of the timelines the clips of `timeline` nest, placed where those clips
+/// are.
+fn nested_voices(timeline: &TimelineSpec, cache: &mut SoundCache) -> Vec<Voice> {
+    let mut found = Vec::new();
+    for v in timeline.video_clips.iter().filter(|v| v.audio_linked && !v.muted && v.volume > 1e-4) {
+        let Some(inner) = &v.nested else { continue };
+        let offset = frames(v.timeline_start) as i64 - frames(v.source_start) as i64;
+        let window = (frames(v.timeline_start), frames(v.timeline_start + v.duration));
+        found.extend(voices(inner, cache).into_iter().filter_map(|voice| placed(voice, offset, window, v.volume)));
+    }
+    found
 }
 
 /// The voices mixed into `frames` samples from the timeline's start.
@@ -132,7 +166,11 @@ mod tests {
         let ramp: Sound = (0..100).map(|i| [i as f32, 0.0]).collect::<Vec<_>>().into();
         let fast = Voice { sound: ramp.clone(), at: 0, from: 10, frames: 20, gain: 1.0, fade_in: 0, fade_out: 0, speed: Speed { rate: 2.0, ..Speed::default() } };
         assert_eq!((fast.at_frame(0)[0], fast.at_frame(5)[0]), (10.0, 20.0));
-        let back = Voice { speed: Speed { rate: 1.0, reverse: true, curve: None }, ..fast };
+        let back = Voice { speed: Speed { rate: 1.0, reverse: true, curve: None }, ..fast.clone() };
+        let plain = Voice { speed: Speed::default(), ..fast };
+        let inside = placed(plain.clone(), 100, (105, 112), 0.5).unwrap();
+        assert_eq!((inside.at, inside.from, inside.frames, inside.gain), (105, 15, 7, 0.5), "a nested sound is cut to its clip");
+        assert!(placed(plain, 100, (0, 50), 1.0).is_none());
         assert_eq!((back.at_frame(0)[0], back.at_frame(19)[0]), (29.0, 10.0));
     }
 }

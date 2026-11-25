@@ -281,7 +281,16 @@ every codec.
    files went to version 9). `SuiteProject::preview_spec` swaps it in for the
    pictures when proxies are on; `to_timeline_spec`, which exports and playback's
    sound use, never does.
-20. **The installer has no `AppMutex`.** The updater runs the setup with
+20. **The open sequence is the doc.** A project's other sequences are kept beside it
+   (`SuiteProject::sequences`), so every edit, the timeline and the inspector work on
+   `doc` as before; opening another swaps it in with its undo steps and brings the
+   media bin along. A nested clip names a sequence; `spec_of` puts that sequence's
+   whole timeline into the clip's spec (eight levels deep at most, which also stops a
+   sequence playing itself), the renderer draws it as one layer that the clip's grade,
+   transform, keyframes and fades apply to, and its sound is mixed in, cut to the clip.
+   On the main track a nest starts where the first selected main clip did, so no other
+   clip is split. Project files went to version 10.
+21. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

@@ -94,7 +94,11 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [x] Three-point editing: the marked part (all of it without marks) inserted at the
       playhead (,), put over what is there (.), or appended, on the track of the
       selected clip or on V1 or A1
-- [ ] Nested sequences, several sequences a project
+- [x] Several sequences a project, sharing its media bin, each with its own undo
+      steps, picked in the timeline bar
+- [x] Nested sequences: the selected clips become a sequence of their own, played by
+      one clip in their place; it is graded, moved and faded as one picture, its sound
+      mixed in, and a double-click opens it
 - [x] Proxies: lighter copies of the videos (their own size up to 540 lines, H.264),
       made in the export queue with the PC's encoder and kept in the data folder's
       Proxies; the preview draws from them while "Use proxies" is on, and exports and

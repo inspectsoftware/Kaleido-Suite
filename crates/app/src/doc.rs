@@ -152,6 +152,9 @@ pub struct VideoClip {
     pub lut: Option<PathBuf>,
     #[serde(default = "full")]
     pub lut_strength: f32,
+    /// The sequence of the project this clip plays, for a nested clip.
+    #[serde(default)]
+    pub sequence: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -1466,6 +1469,7 @@ mod tests {
             pace: Pace::default(),
             lut: None,
             lut_strength: 1.0,
+            sequence: None,
         }
     }
 
