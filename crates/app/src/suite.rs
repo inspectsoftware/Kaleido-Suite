@@ -1230,13 +1230,14 @@ fn preview_panel(ui: &mut Ui, r: Rect, s: &mut State) {
     }
     if icon_button(ui, row.right(34.0), "suite-scopes", ico::SCOPES).on_hover_text("Scopes: waveform, vectorscope and histogram").clicked() {
         s.suite.scopes_open ^= true;
+        s.suite.mixer_open = false;
         s.suite.mark_dirty();
     }
-    let frame_w = button_w(ui, ico::CAMERA, "Export frame", false);
-    if button(ui, row.right(frame_w), "suite-export-frame", ico::CAMERA, "Export frame", false, Kind::Ghost)
-        .on_hover_text("Save current preview frame as PNG")
-        .clicked()
-    {
+    if icon_button(ui, row.right(34.0), "suite-mixer", ico::SOUND).on_hover_text("Mixer: track levels, buses and the master").clicked() {
+        s.suite.mixer_open ^= true;
+        s.suite.scopes_open = false;
+    }
+    if icon_button(ui, row.right(34.0), "suite-export-frame", ico::CAMERA).on_hover_text("Save the picture under the playhead as a PNG").clicked() {
         s.actions.push(Action::ExportFrame);
     }
     row.right(6.0);
@@ -1281,7 +1282,118 @@ fn scopes_panel(ui: &mut Ui, r: Rect, s: &mut State) {
     }
 }
 
+fn meter(ui: &Ui, r: Rect, level: f32) {
+    ui.painter().rect_filled(r, 2.0, SUNK);
+    let db = if level > 1e-5 { 20.0 * level.log10() } else { -60.0 };
+    let lit = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+    let colour = if db > -1.0 { ACCENT } else { LIT };
+    ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * lit, r.height())), 2.0, colour);
+}
+
+fn mixer_panel(ui: &mut Ui, r: Rect, s: &mut State) {
+    let inner = tile(ui, r, "Mixer", "", false);
+    if icon_button(ui, Rect::from_min_size(pos2(inner.right() - 28.0, r.top() + 6.0), vec2(28.0, 28.0)), "mixer-close", ico::CLOSE).on_hover_text("Back to the inspector").clicked() {
+        s.suite.mixer_open = false;
+        return;
+    }
+    let doc = &s.suite.project().doc;
+    let tracks: Vec<TrackRef> = (0..doc.video.len()).map(|index| TrackRef { kind: TrackKind::Video, index }).chain((0..doc.audio.len()).map(|index| TrackRef { kind: TrackKind::Audio, index })).collect();
+    let levels: Vec<f32> = tracks.iter().map(|t| s.suite.level(*t)).collect();
+    let mut changed = false;
+    let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
+    child.spacing_mut().item_spacing.y = 6.0;
+    let faded = ScrollArea::vertical().id_salt("suite-mixer").auto_shrink(false).show(&mut child, |ui| {
+        ui.set_max_width((inner.width() - 12.0).max(120.0));
+        let doc = &mut s.suite.project_mut().doc;
+        let mut bus_names: Vec<String> = vec!["Master".to_owned()];
+        bus_names.extend(doc.buses.iter().map(|b| b.name.clone()));
+        let bus_ids: Vec<Option<u64>> = [None].into_iter().chain(doc.buses.iter().map(|b| Some(b.id))).collect();
+        for (track, level) in tracks.iter().zip(&levels) {
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::hover());
+            card(ui, row, INSET);
+            let name = if track.kind == TrackKind::Video { format!("{} sound", track.name()) } else { track.name() };
+            ui.painter().text(row.left_top() + vec2(10.0, 13.0), Align2::LEFT_CENTER, name, sb(11.5), TEXT);
+            meter(ui, Rect::from_min_max(pos2(row.left() + 90.0, row.top() + 9.0), pos2(row.right() - 10.0, row.top() + 17.0)), *level);
+            let (volume, muted, bus) = match track.kind {
+                TrackKind::Video => {
+                    let on = &mut doc.video[track.index];
+                    (&mut on.volume, &mut on.muted, &mut on.bus)
+                }
+                _ => {
+                    let on = &mut doc.audio[track.index];
+                    (&mut on.volume, &mut on.muted, &mut on.bus)
+                }
+            };
+            let lower = Rect::from_min_max(pos2(row.left() + 10.0, row.top() + 26.0), pos2(row.right() - 10.0, row.bottom() - 4.0));
+            let mut parts = Row(lower);
+            if icon_button(ui, parts.left(26.0), ("mix-mute", track.kind, track.index), if *muted { ico::MUTED } else { ico::SOUND }).on_hover_text("Mute the track").clicked() {
+                *muted ^= true;
+                changed = true;
+            }
+            let routing = parts.right(110.0);
+            let at = bus_ids.iter().position(|b| b == bus).unwrap_or(0);
+            let names: Vec<&str> = bus_names.iter().map(String::as_str).collect();
+            if let Some(pick) = dropdown(ui, routing.shrink2(vec2(0.0, 1.0)), ("mix-bus", track.kind, track.index), &names, at) {
+                *bus = bus_ids[pick];
+                changed = true;
+            }
+            let fader = parts.left(parts.0.width());
+            if let Some(v) = slider(ui, Rect::from_center_size(fader.center(), vec2(fader.width() - 8.0, 18.0)), ("mix-vol", track.kind, track.index), *volume, 0.0, 2.0) {
+                *volume = v;
+                changed = true;
+            }
+        }
+        let (label, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+        ui.painter().text(label.left_center(), Align2::LEFT_CENTER, "Buses", f(12.0), DIM);
+        let mut gone = None;
+        for bus in &mut doc.buses {
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+            card(ui, row, INSET);
+            let mut parts = Row(row.shrink2(vec2(10.0, 4.0)));
+            ui.painter().text(parts.left(80.0).left_center(), Align2::LEFT_CENTER, elide(ui, &bus.name, sb(11.5), 80.0), sb(11.5), TEXT);
+            if icon_button(ui, parts.right(26.0), ("bus-remove", bus.id), ico::CLOSE).on_hover_text("Remove the bus; its tracks go to the master").clicked() {
+                gone = Some(bus.id);
+            }
+            if icon_button(ui, parts.right(26.0), ("bus-mute", bus.id), if bus.muted { ico::MUTED } else { ico::SOUND }).clicked() {
+                bus.muted ^= true;
+                changed = true;
+            }
+            let fader = parts.left(parts.0.width());
+            if let Some(v) = slider(ui, Rect::from_center_size(fader.center(), vec2(fader.width() - 8.0, 18.0)), ("bus-vol", bus.id), bus.volume, 0.0, 2.0) {
+                bus.volume = v;
+                changed = true;
+            }
+        }
+        if let Some(id) = gone {
+            doc.remove_bus(id);
+            changed = true;
+        }
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+        if button(ui, row, "bus-add", ico::PLUS, "Add a bus", false, Kind::Ghost).clicked() {
+            let name = ["Dialogue", "Music", "Effects"].get(doc.buses.len()).map_or_else(|| format!("Bus {}", doc.buses.len() + 1), |n| (*n).to_owned());
+            doc.add_bus(&name);
+            changed = true;
+        }
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+        card(ui, row, RAISED);
+        let mut parts = Row(row.shrink2(vec2(10.0, 4.0)));
+        ui.painter().text(parts.left(80.0).left_center(), Align2::LEFT_CENTER, "Master", sb(11.5), TEXT);
+        let fader = parts.left(parts.0.width());
+        if let Some(v) = slider(ui, Rect::from_center_size(fader.center(), vec2(fader.width() - 8.0, 18.0)), "master-vol", doc.master, 0.0, 2.0) {
+            doc.master = v;
+            changed = true;
+        }
+    });
+    fade_scroll(child.painter(), &faded, PANEL);
+    if changed {
+        s.suite.mark_dirty();
+    }
+}
+
 fn inspector_panel(ui: &mut Ui, r: Rect, s: &mut State) {
+    if s.suite.mixer_open {
+        return mixer_panel(ui, r, s);
+    }
     if s.suite.scopes_open {
         return scopes_panel(ui, r, s);
     }

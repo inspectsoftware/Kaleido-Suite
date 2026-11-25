@@ -162,7 +162,7 @@ The app's files:
   deletes a selection of two.
 - **Window**: `cargo test -p kaleido-suite` draws the real window from made-up
   projects, off screen, to `target/shots/suite.png`, the export dialog to
-  `suite-export.png`, the Projects window to `suite-projects.png`, the Layer tab on a 9:16 canvas to `suite-layer.png`, the Speed tab to `suite-speed.png`, the Exports list to `suite-exports.png`, the scopes to `suite-scopes.png`, the Source monitor to `suite-source.png`, the window at its design size to `suite-view.png`, and at that
+  `suite-export.png`, the Projects window to `suite-projects.png`, the Layer tab on a 9:16 canvas to `suite-layer.png`, the Speed tab to `suite-speed.png`, the Exports list to `suite-exports.png`, the scopes to `suite-scopes.png`, the Source monitor to `suite-source.png`, the mixer to `suite-mixer.png`, the window at its design size to `suite-view.png`, and at that
   size with 0.6 pixels per point to `suite-zoom-small.png`. Look at them when the
   window changes.
 - **Export on real hardware**: `export_synthetic_mp4_succeeds`, marked ignored, writes
@@ -290,7 +290,13 @@ every codec.
    transform, keyframes and fades apply to, and its sound is mixed in, cut to the clip.
    On the main track a nest starts where the first selected main clip did, so no other
    clip is split. Project files went to version 10.
-21. **The installer has no `AppMutex`.** The updater runs the setup with
+21. **Buses are gain stages.** A track sends its sound to the master or to a bus; the
+   level a clip plays at is its own volume times its track's, its bus's and the
+   master's (`Doc::routed_gain`), worked out when the timeline is turned into a spec,
+   so playback (remixed at once), the export and the loudness measure all hear the
+   mixer the same way. The meters read the waveform peaks at the playhead through those
+   levels, so they need nothing from the audio thread. Project files went to version 11.
+22. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

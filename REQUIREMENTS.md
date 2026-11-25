@@ -109,7 +109,10 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [x] Loudness: the mix measured as streaming sites and broadcasters do (EBU R128,
       integrated, with its peak), and an export brought to -14, -16 or -23 LUFS without
       passing -1 dBFS
-- [ ] An audio mixer with buses
+- [x] A mixer in place of the inspector: a strip for each video track's sound and
+      each audio track with a level meter, fader and mute, sent to the master or a bus
+      (Dialogue, Music, Effects or one of one's own) with a fader and mute of its own,
+      and a master fader; the export hears them
 - [ ] ProRes and DNxHR (need FFmpeg)
 - [x] EDL (CMX 3600, the main track and the first audio track) and OpenTimelineIO
       (every video and audio track, with gaps and markers), for other editors
@@ -130,7 +133,7 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [x] Playing with sound (Space), the pictures following the sound's clock
 - [x] The sound is mixed as it plays: a change of volume, a mute, a fade or a trim is
       heard at once, without stopping
-- [x] Save the picture under the playhead as a PNG
+- [x] Save the picture under the playhead as a PNG (the camera button)
 
 ## Inspector
 

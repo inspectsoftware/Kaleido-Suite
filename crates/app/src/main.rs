@@ -562,6 +562,17 @@ mod shots {
         {
             let suite = &mut state.borrow_mut().suite;
             suite.scopes_open = false;
+            suite.mixer_open = true;
+            let doc = &mut suite.project_mut().doc;
+            let music = doc.add_bus("Music");
+            doc.add_bus("Dialogue");
+            doc.audio[1].bus = Some(music);
+        }
+        shot_at(vec2(1280.0, 800.0), 1.5, "suite-mixer.png");
+        state.borrow_mut().suite.mixer_open = false;
+        {
+            let suite = &mut state.borrow_mut().suite;
+            suite.scopes_open = false;
             let first = suite.project().doc.media[0].id;
             suite.source = Some(suite_state::SourceView { asset: first, at: doc::ticks(5.0), mark_in: Some(doc::ticks(2.0)), mark_out: Some(doc::ticks(7.5)) });
         }

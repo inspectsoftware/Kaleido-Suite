@@ -617,12 +617,15 @@ pub struct Track<C> {
     /// How loud its clips' sound plays, on top of each clip's own volume.
     #[serde(default = "full")]
     pub volume: f32,
+    /// The bus its sound goes to; none sends it straight to the master.
+    #[serde(default)]
+    pub bus: Option<u64>,
     pub clips: Vec<C>,
 }
 
 impl<C: Clip> Track<C> {
     pub fn new(id: u64) -> Self {
-        Self { id, hidden: false, muted: false, volume: 1.0, clips: Vec::new() }
+        Self { id, hidden: false, muted: false, volume: 1.0, bus: None, clips: Vec::new() }
     }
 
     pub fn end(&self) -> Ticks {
@@ -776,11 +779,27 @@ pub struct Doc {
     /// Points marked on the timeline, in time order.
     #[serde(default)]
     pub markers: Vec<Ticks>,
+    /// The groups tracks send their sound to, each with a level of its own.
+    #[serde(default)]
+    pub buses: Vec<Bus>,
+    /// The level of the whole mix.
+    #[serde(default = "full")]
+    pub master: f32,
+}
+
+/// A group of tracks mixed together: dialogue, music, effects.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Bus {
+    pub id: u64,
+    pub name: String,
+    pub volume: f32,
+    #[serde(default)]
+    pub muted: bool,
 }
 
 impl Default for Doc {
     fn default() -> Self {
-        Self { rate: Rate::default(), canvas: Canvas::default(), next_id: 4, media: Vec::new(), video: vec![Track::new(1)], audio: vec![Track::new(2)], text: vec![Track::new(3)], markers: Vec::new() }
+        Self { rate: Rate::default(), canvas: Canvas::default(), next_id: 4, media: Vec::new(), video: vec![Track::new(1)], audio: vec![Track::new(2)], text: vec![Track::new(3)], markers: Vec::new(), buses: Vec::new(), master: 1.0 }
     }
 }
 
@@ -935,6 +954,27 @@ impl Doc {
             .filter_map(|beat| Some(clip.timeline_start + clip.pace.local(beat - clip.source_start, clip.duration)?))
             .filter(|t| *t >= clip.timeline_start && *t <= clip.timeline_start + clip.duration)
             .collect()
+    }
+
+    /// How much a track sending to `bus` is turned up or down by its bus and the master:
+    /// silent when the bus is muted.
+    pub fn routed_gain(&self, bus: Option<u64>) -> f32 {
+        let through = bus.and_then(|id| self.buses.iter().find(|b| b.id == id)).map_or(1.0, |b| if b.muted { 0.0 } else { b.volume });
+        through * self.master
+    }
+
+    /// Adds a bus called `name` and returns its id.
+    pub fn add_bus(&mut self, name: &str) -> u64 {
+        let id = self.alloc_id();
+        self.buses.push(Bus { id, name: name.to_owned(), volume: 1.0, muted: false });
+        id
+    }
+
+    /// Removes bus `id`; its tracks go straight to the master.
+    pub fn remove_bus(&mut self, id: u64) {
+        self.buses.retain(|b| b.id != id);
+        self.video.iter_mut().filter(|t| t.bus == Some(id)).for_each(|t| t.bus = None);
+        self.audio.iter_mut().filter(|t| t.bus == Some(id)).for_each(|t| t.bus = None);
     }
 
     /// Adds a marker at `t`, or removes the one there.
@@ -1397,7 +1437,7 @@ mod tests {
 
     #[test]
     fn overwriting_cuts_splits_or_removes_what_is_under() {
-        let mut track = Track { id: 1, hidden: false, muted: false, volume: 1.0, clips: vec![text(1, 0.0, 4.0), text(2, 4.0, 2.0), text(3, 6.0, 4.0)] };
+        let mut track = Track { id: 1, hidden: false, muted: false, volume: 1.0, bus: None, clips: vec![text(1, 0.0, 4.0), text(2, 4.0, 2.0), text(3, 6.0, 4.0)] };
         track.clips.push(text(9, 1.0, 6.0));
         let mut next = 10;
         track.overwrite(9, s(0.1), &mut next);
@@ -1411,7 +1451,7 @@ mod tests {
 
     #[test]
     fn the_main_track_closes_up_and_reorders_by_the_middle() {
-        let mut track = Track { id: 1, hidden: false, muted: false, volume: 1.0, clips: vec![text(1, 0.0, 2.0), text(2, 5.0, 3.0)] };
+        let mut track = Track { id: 1, hidden: false, muted: false, volume: 1.0, bus: None, clips: vec![text(1, 0.0, 2.0), text(2, 5.0, 3.0)] };
         track.pack();
         assert_eq!(spans(&track), [(1, 0, s(2.0)), (2, s(2.0), s(3.0))]);
         track.insert_packed(text(3, 0.0, 1.0), s(0.5));
@@ -1594,6 +1634,21 @@ mod tests {
         doc.next_id = 10;
         doc.place_video(0, piece, s(3.0), false);
         assert_eq!(main(&doc), [(1, 0, 0, s(3.0)), (7, s(3.0), s(30.0), s(2.0)), (2, s(5.0), s(1.0), s(3.0))], "it covers the end of one clip and the start of the next");
+    }
+
+    #[test]
+    fn a_bus_and_the_master_turn_their_tracks_up_or_down() {
+        let mut doc = Doc::default();
+        let music = doc.add_bus("Music");
+        doc.audio[0].bus = Some(music);
+        doc.buses[0].volume = 0.5;
+        doc.master = 0.8;
+        assert_eq!(doc.routed_gain(doc.audio[0].bus), 0.4);
+        assert_eq!(doc.routed_gain(None), 0.8);
+        doc.buses[0].muted = true;
+        assert_eq!(doc.routed_gain(Some(music)), 0.0);
+        doc.remove_bus(music);
+        assert_eq!(doc.audio[0].bus, None);
     }
 
     #[test]

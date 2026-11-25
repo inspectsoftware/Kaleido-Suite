@@ -312,7 +312,7 @@ pub struct History {
 
 const UNDO_STEPS: usize = 200;
 const PROJECT_FORMAT: &str = "kaleido-suite-project";
-const PROJECT_VERSION: u64 = 10;
+const PROJECT_VERSION: u64 = 11;
 
 /// One project: its media bin, timeline, playhead and export settings, in a tab of its
 /// own and kept in a file of its own.
@@ -988,7 +988,7 @@ impl SuiteProject {
                 source_start: secs(c.source_start),
                 duration: secs(c.duration),
                 audio_linked: c.audio_linked,
-                volume: c.volume * on.volume,
+                volume: c.volume * on.volume * doc.routed_gain(on.bus),
                 muted: c.muted || on.muted,
                 grade: c.grade,
                 effects: c.effects,
@@ -1008,7 +1008,7 @@ impl SuiteProject {
             .audio
             .iter()
             .filter(|t| !t.muted)
-            .flat_map(|t| t.clips.iter().map(move |c| (t.volume, c)))
+            .flat_map(|t| t.clips.iter().map(move |c| (t.volume * doc.routed_gain(t.bus), c)))
             .map(|(track_volume, c)| AudioClipSpec {
                 speed: speed(c.pace),
                 path: c.path.clone(),
@@ -1179,6 +1179,8 @@ pub struct SuiteState {
     pub jobs_anchor: eframe::egui::Pos2,
     /// Whether the scopes take the inspector's place.
     pub scopes_open: bool,
+    /// Whether the mixer takes the inspector's place.
+    pub mixer_open: bool,
     /// The waveform, vectorscope and histogram of the last preview picture.
     pub scopes: Option<[eframe::egui::TextureHandle; 3]>,
     /// The last mix measured: its sound's fingerprint and its loudness.
@@ -1222,6 +1224,7 @@ impl SuiteState {
             jobs_open: false,
             measured: None,
             scopes_open: false,
+            mixer_open: false,
             scopes: None,
             jobs_anchor: eframe::egui::Pos2::ZERO,
             next_job: 1,
@@ -1580,6 +1583,36 @@ impl SuiteState {
         Some((TimelineSpec { video_clips, ..TimelineSpec::default() }, secs(view.at)))
     }
 
+    /// How loud track `track` of the open sequence is at the playhead, from 0 to 1, read
+    /// off the waveforms of its clips' files and its levels.
+    pub fn level(&self, track: TrackRef) -> f32 {
+        let doc = &self.project().doc;
+        let t = self.project().playhead;
+        let peak = |file: &Path, stream: usize, source: Ticks| self.waveforms.get(&(file.to_path_buf(), stream)).and_then(|p| p.get((secs(source) * 100.0) as usize).copied()).unwrap_or(0.0);
+        let inside = |span: Span| t >= span.start && t < span.end();
+        let (clips, gain): (f32, f32) = match track.kind {
+            TrackKind::Video => {
+                let on = &doc.video[track.index];
+                let loudest = on.clips.iter().filter(|c| c.audio_linked && !c.muted && !c.is_photo && inside(c.span())).map(|c| {
+                    let source = c.source_at(t);
+                    let streams = doc.media.iter().find(|m| m.id == c.asset_id).map_or(1, |m| m.audio_tracks.max(1)) as usize;
+                    (0..streams).map(|s| peak(&c.path, s, source)).fold(0.0, f32::max) * c.volume
+                });
+                (loudest.fold(0.0, f32::max), if on.muted { 0.0 } else { on.volume * doc.routed_gain(on.bus) })
+            }
+            TrackKind::Audio => {
+                let on = &doc.audio[track.index];
+                let loudest = on.clips.iter().filter(|c| !c.muted && inside(c.span())).map(|c| {
+                    let source = c.source_start + c.pace.offset(t - c.timeline_start, c.duration);
+                    peak(&c.path, c.stream, source) * c.volume
+                });
+                (loudest.fold(0.0, f32::max), if on.muted { 0.0 } else { on.volume * doc.routed_gain(on.bus) })
+            }
+            TrackKind::Text => (0.0, 0.0),
+        };
+        clips * gain
+    }
+
     /// Opens sequence `id` of the open project in the timeline.
     pub fn open_sequence(&mut self, id: u64) {
         self.settle(false);
@@ -1846,6 +1879,23 @@ mod tests {
     }
 
     #[test]
+    fn a_track_s_meter_reads_its_clip_s_waveform_through_its_levels() {
+        let mut st = state();
+        let song = st.add_media(PathBuf::from("song.wav"), Some(10.0), (0, 0), 0.0, true);
+        st.add_asset_to_timeline(song, Some(0));
+        st.waveforms.insert((PathBuf::from("song.wav"), 0), (0..1000).map(|i| if i == 150 { 0.8 } else { 0.1 }).collect::<Vec<f32>>().into());
+        st.project_mut().set_playhead(s(1.5));
+        let a1 = TrackRef { kind: TrackKind::Audio, index: 0 };
+        assert!((st.level(a1) - 0.8).abs() < 1e-6);
+        let doc = &mut st.project_mut().doc;
+        let bus = doc.add_bus("Music");
+        doc.audio[0].bus = Some(bus);
+        doc.buses[0].volume = 0.5;
+        assert!((st.level(a1) - 0.4).abs() < 1e-6);
+        assert_eq!(st.to_timeline_spec().audio_clips[0].volume, 0.5, "the export hears the bus too");
+    }
+
+    #[test]
     fn a_held_frame_goes_between_the_two_pieces_of_its_clip() {
         let mut st = state();
         let a = st.add_media(PathBuf::from("clip.mp4"), Some(4.0), (1920, 1080), 30.0, true);
@@ -2097,7 +2147,7 @@ mod tests {
         assert_eq!(project.doc.video[0].clips[0].id, 2);
         assert_eq!(project.doc.audio.iter().map(|t| t.clips.len()).collect::<Vec<_>>(), [1, 1], "overlapping sounds get a track each");
         assert!(project.save(&folder).unwrap(), "it is written again in the new form");
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 10"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 11"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

@@ -51,7 +51,7 @@ Library, which gains an "Open in Kaleido Suite" button in its next release.
   frame can be held.
 - **Motion.** Keyframes move, scale, turn and fade a layer over time, and clips that
   meet hand over with a dissolve, a fade, a wipe or a slide.
-- **Sound.** Volume, mute and fades for each clip and volume for each audio track,
+- **Sound.** A mixer with buses and a master; volume, mute and fades for each clip and volume for each audio track,
   mixed at 48 kHz stereo as it plays, so changes are heard at once; waveforms; every
   sound track of a file.
 - **Export.** Presets for YouTube, TikTok, Reels, Shorts and Instagram, or MP4 or MOV in H.264, HEVC or AV1, each offered only when the PC has a
