@@ -6,190 +6,13 @@ use kaleido_suite_media::{
     export::{AudioClipSpec, ExportConfig, ExportFormat, TextClipSpec, TimelineSpec, VideoClipSpec},
     fx::{ColorGrade, Effects, TextOverlay},
 };
+use crate::doc::*;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::Write,
     path::{Path, PathBuf},
 };
-
-/// A point or a length on a timeline, in flicks: 705,600,000 to a second, which every
-/// common frame rate (23.976 to 120) and audio rate divides exactly.
-pub type Ticks = i64;
-pub const SECOND: Ticks = 705_600_000;
-
-pub fn secs(t: Ticks) -> f32 {
-    (t as f64 / SECOND as f64) as f32
-}
-
-pub fn ticks(secs: f64) -> Ticks {
-    (secs * SECOND as f64).round() as Ticks
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct Rate {
-    pub num: u32,
-    pub den: u32,
-}
-
-impl Default for Rate {
-    fn default() -> Self {
-        Self { num: 30, den: 1 }
-    }
-}
-
-impl Rate {
-    pub const STANDARD: [Rate; 9] = [
-        Rate { num: 24000, den: 1001 },
-        Rate { num: 24, den: 1 },
-        Rate { num: 25, den: 1 },
-        Rate { num: 30000, den: 1001 },
-        Rate { num: 30, den: 1 },
-        Rate { num: 50, den: 1 },
-        Rate { num: 60000, den: 1001 },
-        Rate { num: 60, den: 1 },
-        Rate { num: 120, den: 1 },
-    ];
-
-    pub fn frame(self) -> Ticks {
-        SECOND * self.den as Ticks / self.num.max(1) as Ticks
-    }
-
-    pub fn snap(self, t: Ticks) -> Ticks {
-        let frame = self.frame();
-        (t + frame / 2).div_euclid(frame) * frame
-    }
-
-    pub fn floor(self, t: Ticks) -> Ticks {
-        t.div_euclid(self.frame()) * self.frame()
-    }
-
-    pub fn nearest(fps: f32) -> Rate {
-        Self::STANDARD.into_iter().min_by(|a, b| (a.fps() - fps as f64).abs().total_cmp(&(b.fps() - fps as f64).abs())).unwrap_or_default()
-    }
-
-    pub fn fps(self) -> f64 {
-        self.num as f64 / self.den.max(1) as f64
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub enum MediaKind {
-    Video,
-    Photo,
-    Audio,
-}
-
-impl MediaKind {
-    pub fn from_path(path: &Path) -> Self {
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        match ext.as_str() {
-            "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" => MediaKind::Photo,
-            "wav" | "mp3" | "m4a" | "aac" | "flac" | "ogg" | "wma" => MediaKind::Audio,
-            _ => MediaKind::Video,
-        }
-    }
-}
-
-/// A video, photo, or audio file imported into a project's Media bin.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
-pub struct MediaAsset {
-    pub id: u64,
-    pub path: PathBuf,
-    pub name: String,
-    pub kind: MediaKind,
-    /// A video's or a sound's length; 5 s for a photo.
-    pub duration: Ticks,
-    pub size: (u32, u32),
-    pub fps: f32,
-    pub has_audio: bool,
-}
-
-/// A video or photo clip on the V1 track.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
-pub struct VideoClip {
-    pub id: u64,
-    pub asset_id: u64,
-    pub path: PathBuf,
-    pub name: String,
-    pub is_photo: bool,
-    pub timeline_start: Ticks,
-    pub source_start: Ticks,
-    pub duration: Ticks,
-    pub max_source_duration: Ticks,
-    pub audio_linked: bool,
-    pub volume: f32,
-    pub muted: bool,
-    pub grade: ColorGrade,
-    pub effects: Effects,
-}
-
-/// A sound clip on the A1 track: an imported sound, or a video's detached sound.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
-pub struct AudioClip {
-    pub id: u64,
-    pub path: PathBuf,
-    pub name: String,
-    pub timeline_start: Ticks,
-    pub source_start: Ticks,
-    pub duration: Ticks,
-    pub max_source_duration: Ticks,
-    pub volume: f32,
-    pub muted: bool,
-    pub fade_in: f32,
-    pub fade_out: f32,
-}
-
-/// A text overlay clip on the T1 track.
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
-pub struct TextClip {
-    pub id: u64,
-    pub timeline_start: Ticks,
-    pub duration: Ticks,
-    pub overlay: TextOverlay,
-}
-
-/// Where a clip sits on the timeline and which part of its source it shows.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Span {
-    pub start: Ticks,
-    pub source: Ticks,
-    pub len: Ticks,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Edge {
-    Body,
-    Left,
-    Right,
-}
-
-/// Where a clip lands when one of its edges, or the whole of it, is dragged `delta`
-/// from `from`: on the frame grid, never before the timeline's start, never shorter
-/// than a frame, and, when it has a source of `source_len`, never past its ends.
-pub fn dragged(edge: Edge, from: Span, delta: Ticks, rate: Rate, source_len: Option<Ticks>) -> Span {
-    let frame = rate.frame();
-    match edge {
-        Edge::Body => Span { start: rate.snap(from.start + delta).max(0), ..from },
-        Edge::Left => {
-            let lowest = source_len.map_or(-from.start, |_| (-from.start).max(-from.source));
-            let shift = (rate.snap(from.start + delta) - from.start).clamp(lowest, (from.len - frame).max(lowest));
-            Span { start: from.start + shift, source: from.source + if source_len.is_some() { shift } else { 0 }, len: from.len - shift }
-        }
-        Edge::Right => {
-            let longest = source_len.map_or(Ticks::MAX, |len| len - from.source);
-            let end = rate.snap(from.start + from.len + delta);
-            Span { len: (end - from.start).clamp(frame.min(longest), longest.max(frame.min(longest))), ..from }
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Selection {
-    Video(u64),
-    Audio(u64),
-    Text(u64),
-}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum InspectorTab {
@@ -397,35 +220,6 @@ pub fn free_path(path: &Path) -> PathBuf {
     (2..).map(|n| path.with_file_name(format!("{stem} ({n}){ext}"))).find(|p| !p.exists()).unwrap_or_else(|| path.to_path_buf())
 }
 
-/// What an edit changes, and so what undo and redo step through: the media bin and
-/// the timeline.
-#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
-pub struct Doc {
-    pub rate: Rate,
-    pub next_id: u64,
-    pub media: Vec<MediaAsset>,
-    pub video_clips: Vec<VideoClip>,
-    pub audio_clips: Vec<AudioClip>,
-    pub text_clips: Vec<TextClip>,
-}
-
-impl Doc {
-    /// Moves the timeline to another frame rate, every clip onto its frames.
-    pub fn adopt(&mut self, rate: Rate) {
-        if rate == self.rate {
-            return;
-        }
-        self.rate = rate;
-        let fit = |start: &mut Ticks, len: &mut Ticks| {
-            *start = rate.snap(*start);
-            *len = rate.floor(*len).max(rate.frame());
-        };
-        self.video_clips.iter_mut().for_each(|c| fit(&mut c.timeline_start, &mut c.duration));
-        self.audio_clips.iter_mut().for_each(|c| fit(&mut c.timeline_start, &mut c.duration));
-        self.text_clips.iter_mut().for_each(|c| fit(&mut c.timeline_start, &mut c.duration));
-    }
-}
-
 #[derive(Default)]
 pub struct History {
     undo: Vec<Doc>,
@@ -435,7 +229,7 @@ pub struct History {
 
 const UNDO_STEPS: usize = 200;
 const PROJECT_FORMAT: &str = "kaleido-suite-project";
-const PROJECT_VERSION: u64 = 1;
+const PROJECT_VERSION: u64 = 2;
 
 /// One project: its media bin, timeline, playhead and export settings, in a tab of its
 /// own and kept in a file of its own.
@@ -451,7 +245,7 @@ pub struct SuiteProject {
     pub zoom: f32,
     pub export: ExportUiState,
     #[serde(skip)]
-    pub selected: Option<Selection>,
+    pub selection: Vec<Selection>,
     #[serde(skip)]
     pub inspector_tab: InspectorTab,
     #[serde(skip)]
@@ -468,44 +262,44 @@ impl SuiteProject {
         Self {
             id,
             name,
-            doc: Doc { next_id: 1, ..Doc::default() },
+            doc: Doc::default(),
             playhead: 0,
             zoom: 60.0,
             export,
-            selected: None,
+            selection: Vec::new(),
             inspector_tab: InspectorTab::Color,
-            history: History { committed: Doc { next_id: 1, ..Doc::default() }, ..History::default() },
+            history: History::default(),
             file: None,
             saved: String::new(),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.doc.media.is_empty() && self.doc.video_clips.is_empty() && self.doc.audio_clips.is_empty() && self.doc.text_clips.is_empty()
+        self.doc.is_empty()
     }
 
     fn to_json(&self) -> String {
         serde_json::to_string_pretty(&serde_json::json!({ "format": PROJECT_FORMAT, "version": PROJECT_VERSION, "project": self })).unwrap_or_default()
     }
 
-    /// Reads a project file. A file from a newer Kaleido Suite is refused, not guessed at.
+    /// Reads a project file, bringing one from an older Kaleido Suite up to date. A file
+    /// from a newer Kaleido Suite is refused, not guessed at.
     pub fn load(file: &Path, id: u64) -> Result<Self, String> {
         let text = std::fs::read_to_string(file).map_err(|e| format!("Could not open {}: {e}", file.display()))?;
         let mut value: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{} is not a project: {e}", file.display()))?;
         if value["format"] != PROJECT_FORMAT {
             return Err(format!("{} is not a Kaleido Suite project", file.display()));
         }
-        if value["version"].as_u64().is_none_or(|version| version > PROJECT_VERSION) {
-            return Err(format!("{} was saved by a newer Kaleido Suite", file.display()));
+        let version = value["version"].as_u64().filter(|v| *v <= PROJECT_VERSION).ok_or_else(|| format!("{} was saved by a newer Kaleido Suite", file.display()))?;
+        if version < 2 {
+            migrate_v1(&mut value["project"]["doc"]);
         }
         let mut project: SuiteProject = serde_json::from_value(value["project"].take()).map_err(|e| format!("{} is damaged: {e}", file.display()))?;
         project.id = id;
-        if !Rate::STANDARD.contains(&project.doc.rate) {
-            project.doc.rate = Rate::nearest(project.doc.rate.fps() as f32);
-        }
+        project.doc.repair();
         project.history.committed = project.doc.clone();
         project.file = Some(file.to_path_buf());
-        project.saved = project.to_json();
+        project.saved = if version == PROJECT_VERSION { project.to_json() } else { String::new() };
         Ok(project)
     }
 
@@ -536,12 +330,6 @@ impl SuiteProject {
         Ok(true)
     }
 
-    fn alloc_id(&mut self) -> u64 {
-        let id = self.doc.next_id;
-        self.doc.next_id += 1;
-        id
-    }
-
     fn frame(&self) -> Ticks {
         self.doc.rate.frame()
     }
@@ -550,12 +338,39 @@ impl SuiteProject {
         self.playhead = self.doc.rate.snap(t).clamp(0, self.duration().max(0));
     }
 
+    /// The clip the inspector shows: the one selected last.
+    pub fn selected(&self) -> Option<Selection> {
+        self.selection.last().copied()
+    }
+
+    pub fn is_selected(&self, sel: Selection) -> bool {
+        self.selection.contains(&sel)
+    }
+
+    pub fn select(&mut self, sel: Selection) {
+        self.selection = vec![sel];
+    }
+
+    /// Adds `sel` to the selection, or takes it out when it is in it.
+    pub fn toggle_selected(&mut self, sel: Selection) {
+        if let Some(at) = self.selection.iter().position(|s| *s == sel) {
+            self.selection.remove(at);
+        } else {
+            self.selection.push(sel);
+        }
+    }
+
+    pub fn select_all(&mut self) {
+        let doc = &self.doc;
+        self.selection = doc.video_clips().map(|c| Selection::Video(c.id)).chain(doc.audio_clips().map(|c| Selection::Audio(c.id))).chain(doc.text_clips().map(|c| Selection::Text(c.id))).collect();
+    }
+
     /// Adds a media file to this project's Media bin (returns its asset ID; deduplicates by path).
     pub fn add_media(&mut self, path: PathBuf, duration: Option<f32>, size: (u32, u32), fps: f32, has_audio: bool) -> u64 {
         if let Some(existing) = self.doc.media.iter().find(|m| m.path == path) {
             return existing.id;
         }
-        let id = self.alloc_id();
+        let id = self.doc.alloc_id();
         let kind = MediaKind::from_path(&path);
         let name = path.file_name().map_or_else(|| "Media".to_owned(), |n| n.to_string_lossy().into_owned());
         let secs = match kind {
@@ -580,180 +395,115 @@ impl SuiteProject {
         id
     }
 
-    /// Drops a Media bin asset onto its track (V1 for a video or photo, A1 for a sound),
-    /// at `at` or after the track's last clip. The first video sets the timeline's frame
-    /// rate.
-    pub fn add_asset_to_timeline(&mut self, asset_id: u64, at: Option<Ticks>) -> Option<u64> {
+    /// Drops a Media bin asset onto track `track` of its kind (a video or photo onto a
+    /// video track, a sound onto an audio track), at `at` or after the track's last
+    /// clip. On the main track it goes into the gap nearest `at`; on another track,
+    /// where that time is taken, it goes onto the next track with room, made if need be.
+    /// The first video sets the timeline's frame rate.
+    pub fn add_asset(&mut self, asset_id: u64, track: usize, at: Option<Ticks>) -> Option<u64> {
         let asset = self.doc.media.iter().find(|m| m.id == asset_id)?.clone();
-        if asset.kind == MediaKind::Video && self.doc.video_clips.is_empty() && asset.fps > 0.0 {
+        if asset.kind == MediaKind::Video && self.doc.video_clips().next().is_none() && asset.fps > 0.0 {
             self.doc.rate = Rate::nearest(asset.fps);
         }
         let rate = self.doc.rate;
-        let length = rate.floor(asset.duration).max(self.frame());
-        let clip_id = self.alloc_id();
+        let len = rate.floor(asset.duration).max(self.frame());
+        let id = self.doc.alloc_id();
         match asset.kind {
             MediaKind::Audio => {
-                let start = rate.snap(at.unwrap_or_else(|| self.audio_end()).max(0));
-                self.doc.audio_clips.push(AudioClip {
-                    id: clip_id,
-                    path: asset.path,
-                    name: asset.name,
-                    timeline_start: start,
-                    source_start: 0,
-                    duration: length,
-                    max_source_duration: asset.duration,
-                    volume: 1.0,
-                    muted: false,
-                    fade_in: 0.0,
-                    fade_out: 0.0,
-                });
-                self.selected = Some(Selection::Audio(clip_id));
+                let mut index = track.min(self.doc.audio.len() - 1);
+                let start = rate.snap(at.unwrap_or_else(|| self.doc.audio[index].end()).max(0));
+                if !self.doc.audio[index].is_free(start, len, &[]) {
+                    index = self.doc.free_track(TrackKind::Audio, index, start, len);
+                }
+                let clip = AudioClip { id, path: asset.path, name: asset.name, timeline_start: start, source_start: 0, duration: len, max_source_duration: asset.duration, volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0 };
+                self.doc.audio[index].clips.push(clip);
+                self.doc.audio[index].clips.sort_by_key(|c| c.timeline_start);
+                self.select(Selection::Audio(id));
             }
             MediaKind::Video | MediaKind::Photo => {
                 let is_photo = asset.kind == MediaKind::Photo;
-                let start = rate.snap(at.unwrap_or_else(|| self.video_end()).max(0));
-                self.doc.video_clips.push(VideoClip {
-                    id: clip_id,
+                let mut clip = VideoClip {
+                    id,
                     asset_id,
                     path: asset.path,
                     name: asset.name,
                     is_photo,
-                    timeline_start: start,
+                    timeline_start: 0,
                     source_start: 0,
-                    duration: length,
+                    duration: len,
                     max_source_duration: if is_photo { 3600 * SECOND } else { asset.duration },
                     audio_linked: asset.has_audio,
                     volume: 1.0,
                     muted: false,
                     grade: ColorGrade::default(),
                     effects: Effects::default(),
-                });
-                self.resolve_video_overlaps(clip_id);
-                self.selected = Some(Selection::Video(clip_id));
+                };
+                let mut index = track.min(self.doc.video.len() - 1);
+                if index == 0 {
+                    self.doc.video[0].insert_packed(clip, at.unwrap_or(Ticks::MAX));
+                } else {
+                    let start = rate.snap(at.unwrap_or_else(|| self.doc.video[index].end()).max(0));
+                    if !self.doc.video[index].is_free(start, len, &[]) {
+                        index = self.doc.free_track(TrackKind::Video, index, start, len);
+                    }
+                    clip.timeline_start = start;
+                    self.doc.video[index].clips.push(clip);
+                    self.doc.video[index].clips.sort_by_key(|c| c.timeline_start);
+                }
+                self.select(Selection::Video(id));
             }
         }
-        Some(clip_id)
+        Some(id)
     }
 
     pub fn remove_media(&mut self, asset_id: u64) {
         self.doc.media.retain(|m| m.id != asset_id);
     }
 
-    /// Moves the given video clip to the end of `video_clips` so it renders on top while dragging.
-    pub fn bring_video_to_front(&mut self, id: u64) {
-        if let Some(pos) = self.doc.video_clips.iter().position(|c| c.id == id) {
-            let clip = self.doc.video_clips.remove(pos);
-            self.doc.video_clips.push(clip);
-        }
-    }
-
-    /// Resolves any V1 overlaps with `active_id` using standard single-track overwrite behavior:
-    /// overlapped portions of other video clips are trimmed, split, or removed so clips never
-    /// play underneath each other or leave stale tail duration.
-    pub fn resolve_video_overlaps(&mut self, active_id: u64) {
-        let Some(active) = self.doc.video_clips.iter().find(|c| c.id == active_id).cloned() else { return };
-        let a0 = active.timeline_start;
-        let a1 = active.timeline_start + active.duration;
-        let min_piece = self.frame();
-
-        let mut next = Vec::with_capacity(self.doc.video_clips.len() + 1);
-        let old = std::mem::take(&mut self.doc.video_clips);
-        for mut c in old {
-            if c.id == active_id {
-                next.push(c);
-                continue;
-            }
-            let o0 = c.timeline_start;
-            let o1 = c.timeline_start + c.duration;
-            if o1 <= a0 || o0 >= a1 {
-                next.push(c);
-                continue;
-            }
-            if a0 <= o0 && a1 >= o1 {
-                continue;
-            }
-            if o0 < a0 && a1 < o1 {
-                let left_dur = a0 - o0;
-                let right_dur = o1 - a1;
-                if left_dur >= min_piece {
-                    let mut left = c.clone();
-                    left.duration = left_dur;
-                    next.push(left);
-                }
-                if right_dur >= min_piece {
-                    let mut right = c;
-                    right.id = self.alloc_id();
-                    if !right.is_photo {
-                        right.source_start += a1 - o0;
-                    }
-                    right.timeline_start = a1;
-                    right.duration = right_dur;
-                    next.push(right);
-                }
-                continue;
-            }
-            if o0 < a0 {
-                let new_dur = a0 - o0;
-                if new_dur >= min_piece {
-                    c.duration = new_dur;
-                    next.push(c);
-                }
-                continue;
-            }
-            let new_dur = o1 - a1;
-            if new_dur >= min_piece {
-                if !c.is_photo {
-                    c.source_start += a1 - o0;
-                }
-                c.timeline_start = a1;
-                c.duration = new_dur;
-                next.push(c);
-            }
-        }
-        self.doc.video_clips = next;
-        self.playhead = self.playhead.min(self.duration());
-    }
-
-    /// Adds a new text overlay clip on T1 at the current playhead.
+    /// Adds a text clip at the playhead, on the first text track with room for it.
     pub fn add_text_clip(&mut self) -> u64 {
-        let id = self.alloc_id();
+        let id = self.doc.alloc_id();
         let start = self.doc.rate.snap(self.playhead.max(0));
-        self.doc.text_clips.push(TextClip { id, timeline_start: start, duration: self.doc.rate.floor(4 * SECOND), overlay: TextOverlay::default() });
-        self.selected = Some(Selection::Text(id));
+        let len = self.doc.rate.floor(4 * SECOND);
+        let index = self.doc.free_track(TrackKind::Text, 0, start, len);
+        self.doc.text[index].clips.push(TextClip { id, timeline_start: start, duration: len, overlay: TextOverlay::default() });
+        self.doc.text[index].clips.sort_by_key(|c| c.timeline_start);
+        self.select(Selection::Text(id));
         self.inspector_tab = InspectorTab::Text;
         id
     }
 
-    /// Splits the selected clip (or the video clip under the playhead) at the playhead,
-    /// leaving at least a frame on each side.
+    /// Splits the selected clips at the playhead, or, with none selected, the picture
+    /// under it, leaving at least a frame on each side.
     pub fn split_at_playhead(&mut self) -> bool {
         let t = self.doc.rate.snap(self.playhead);
         let frame = self.frame();
-        let inside = |start: Ticks, len: Ticks| t >= start + frame && t <= start + len - frame;
-        let target = self.selected.or_else(|| self.doc.video_clips.iter().rfind(|c| inside(c.timeline_start, c.duration)).map(|c| Selection::Video(c.id)));
-        let new_id = self.doc.next_id;
-        let split = match target {
-            Some(Selection::Video(id)) => split_in(&mut self.doc.video_clips, id, t, new_id, inside),
-            Some(Selection::Audio(id)) => split_in(&mut self.doc.audio_clips, id, t, new_id, inside),
-            Some(Selection::Text(id)) => split_in(&mut self.doc.text_clips, id, t, new_id, inside),
-            None => false,
+        let inside = |span: Span| t >= span.start + frame && t <= span.end() - frame;
+        let targets: Vec<Selection> = if self.selection.is_empty() {
+            self.doc.video.iter().rev().find_map(|track| track.clips.iter().find(|c| inside(c.span()))).map(|c| Selection::Video(c.id)).into_iter().collect()
+        } else {
+            self.selection.clone()
         };
-        if split {
-            self.doc.next_id += 1;
+        let mut split = false;
+        for sel in targets {
+            if self.doc.span_of(sel).is_some_and(inside) {
+                split |= self.doc.split(sel, t);
+            }
         }
         split
     }
 
-    /// Detaches audio from the selected video clip onto the A1 audio track.
+    /// Detaches the sound of the selected video clip onto the first audio track with room
+    /// for it, made if need be.
     pub fn detach_audio(&mut self) -> bool {
-        let Some(Selection::Video(id)) = self.selected else { return false };
-        let Some(idx) = self.doc.video_clips.iter().position(|c| c.id == id) else { return false };
-        let clip = self.doc.video_clips[idx].clone();
+        let Some(Selection::Video(id)) = self.selected() else { return false };
+        let Some(clip) = self.doc.video_clips().find(|c| c.id == id).cloned() else { return false };
         if clip.is_photo || !clip.audio_linked {
             return false;
         }
-        let audio_id = self.alloc_id();
-        self.doc.audio_clips.push(AudioClip {
+        let audio_id = self.doc.alloc_id();
+        let index = self.doc.free_track(TrackKind::Audio, 0, clip.timeline_start, clip.duration);
+        self.doc.audio[index].clips.push(AudioClip {
             id: audio_id,
             path: clip.path,
             name: format!("{} (Audio)", clip.name),
@@ -766,32 +516,26 @@ impl SuiteProject {
             fade_in: clip.effects.fade_in,
             fade_out: clip.effects.fade_out,
         });
-        self.doc.video_clips[idx].audio_linked = false;
-        self.selected = Some(Selection::Audio(audio_id));
+        self.doc.audio[index].clips.sort_by_key(|c| c.timeline_start);
+        if let Some(video) = self.doc.video_clip_mut(id) {
+            video.audio_linked = false;
+        }
+        self.select(Selection::Audio(audio_id));
         true
     }
 
-    /// Deletes the currently selected clip.
-    pub fn delete_selected(&mut self) -> bool {
-        let Some(sel) = self.selected.take() else { return false };
-        match sel {
-            Selection::Video(id) => self.doc.video_clips.retain(|c| c.id != id),
-            Selection::Audio(id) => self.doc.audio_clips.retain(|c| c.id != id),
-            Selection::Text(id) => self.doc.text_clips.retain(|c| c.id != id),
-        }
-        true
+    /// Deletes the selected clips. With `ripple`, the clips after them move up to close
+    /// the gaps; on the main track they always do.
+    pub fn delete_selected(&mut self, ripple: bool) -> bool {
+        let selection = std::mem::take(&mut self.selection);
+        let done = self.doc.delete(&selection, ripple);
+        self.set_playhead(self.playhead);
+        done
     }
 
     fn forget_missing_selection(&mut self) {
-        let exists = match self.selected {
-            Some(Selection::Video(id)) => self.doc.video_clips.iter().any(|c| c.id == id),
-            Some(Selection::Audio(id)) => self.doc.audio_clips.iter().any(|c| c.id == id),
-            Some(Selection::Text(id)) => self.doc.text_clips.iter().any(|c| c.id == id),
-            None => true,
-        };
-        if !exists {
-            self.selected = None;
-        }
+        let doc = &self.doc;
+        self.selection.retain(|sel| doc.track_of(*sel).is_some());
     }
 
     /// Makes the timeline as it is now one undo step, if it differs from the last one.
@@ -844,9 +588,8 @@ impl SuiteProject {
     }
 
     /// What reading a file found: its length, picture size, frame rate and whether it
-    /// has sound. A sound clip that held the whole file grows or shrinks to its real
-    /// length; a trimmed one keeps its trim. The timeline takes the frame rate of its
-    /// only video.
+    /// has sound. A clip that played the whole file grows or shrinks to its real length;
+    /// a trimmed one keeps its trim. The timeline takes the frame rate of its only video.
     pub fn learn_file(&mut self, path: &Path, length: Option<Ticks>, size: (u32, u32), fps: f32, has_audio: bool) {
         self.learn(|doc| {
             if let Some(asset) = doc.media.iter_mut().find(|m| m.path == path) {
@@ -859,38 +602,37 @@ impl SuiteProject {
                 asset.fps = fps;
                 asset.has_audio = has_audio;
             }
-            if fps > 0.0 && doc.video_clips.len() == 1 && doc.video_clips[0].path == path {
+            let videos: Vec<&Path> = doc.video_clips().filter(|c| !c.is_photo).map(|c| c.path.as_path()).take(2).collect();
+            if fps > 0.0 && videos == [path] {
                 doc.adopt(Rate::nearest(fps));
             }
             let (Some(length), rate) = (length, doc.rate) else { return };
-            for ac in doc.audio_clips.iter_mut().filter(|ac| ac.path == path && ac.max_source_duration != length) {
-                let whole = ac.source_start == 0 && ac.duration == rate.floor(ac.max_source_duration).max(rate.frame());
-                ac.max_source_duration = length;
-                if whole {
-                    ac.duration = rate.floor(length).max(rate.frame());
+            let whole = |source: Ticks, len: Ticks, max: Ticks| source == 0 && len == rate.floor(max).max(rate.frame());
+            let fitted = rate.floor(length).max(rate.frame());
+            for clip in doc.video.iter_mut().flat_map(|t| &mut t.clips).filter(|c| c.path == path && !c.is_photo && c.max_source_duration != length) {
+                if whole(clip.source_start, clip.duration, clip.max_source_duration) {
+                    clip.duration = fitted;
                 }
+                clip.max_source_duration = length;
             }
+            for clip in doc.audio.iter_mut().flat_map(|t| &mut t.clips).filter(|c| c.path == path && c.max_source_duration != length) {
+                if whole(clip.source_start, clip.duration, clip.max_source_duration) {
+                    clip.duration = fitted;
+                }
+                clip.max_source_duration = length;
+            }
+            doc.video[0].pack();
         });
         self.set_playhead(self.playhead);
     }
 
-    pub fn video_end(&self) -> Ticks {
-        self.doc.video_clips.iter().map(|c| c.timeline_start + c.duration).max().unwrap_or(0)
-    }
-
-    pub fn audio_end(&self) -> Ticks {
-        self.doc.audio_clips.iter().map(|c| c.timeline_start + c.duration).max().unwrap_or(0)
-    }
-
     pub fn duration(&self) -> Ticks {
-        let text = self.doc.text_clips.iter().map(|c| c.timeline_start + c.duration).max().unwrap_or(0);
-        self.video_end().max(self.audio_end()).max(text)
+        self.doc.end()
     }
 
     pub fn source_size(&self) -> (u32, u32) {
         self.doc
-            .video_clips
-            .iter()
+            .video_clips()
             .filter_map(|c| self.doc.media.iter().find(|m| m.id == c.asset_id))
             .map(|asset| asset.size)
             .find(|size| size.0 >= 2 && size.1 >= 2)
@@ -903,117 +645,56 @@ impl SuiteProject {
         self.to_timeline_spec().audio_fingerprint()
     }
 
+    /// The timeline as the media code draws and mixes it: video clips from the main
+    /// track up, so a later one is drawn over an earlier one; hidden tracks left out,
+    /// muted ones silent.
     pub fn to_timeline_spec(&self) -> TimelineSpec {
-        TimelineSpec {
-            video_clips: self
-                .doc
-                .video_clips
-                .iter()
-                .map(|c| VideoClipSpec {
-                    path: c.path.clone(),
-                    is_photo: c.is_photo,
-                    timeline_start: secs(c.timeline_start),
-                    source_start: secs(c.source_start),
-                    duration: secs(c.duration),
-                    audio_linked: c.audio_linked,
-                    volume: c.volume,
-                    muted: c.muted,
-                    grade: c.grade,
-                    effects: c.effects,
-                })
-                .collect(),
-            audio_clips: self
-                .doc
-                .audio_clips
-                .iter()
-                .map(|c| AudioClipSpec {
-                    path: c.path.clone(),
-                    timeline_start: secs(c.timeline_start),
-                    source_start: secs(c.source_start),
-                    duration: secs(c.duration),
-                    volume: c.volume,
-                    muted: c.muted,
-                    fade_in: c.fade_in,
-                    fade_out: c.fade_out,
-                })
-                .collect(),
-            text_clips: self
-                .doc
-                .text_clips
-                .iter()
-                .map(|c| TextClipSpec { timeline_start: secs(c.timeline_start), duration: secs(c.duration), overlay: c.overlay.clone() })
-                .collect(),
-        }
+        let video_clips = self
+            .doc
+            .video
+            .iter()
+            .filter(|t| !t.hidden)
+            .flat_map(|t| t.clips.iter().map(move |c| (t.muted, c)))
+            .map(|(track_muted, c)| VideoClipSpec {
+                path: c.path.clone(),
+                is_photo: c.is_photo,
+                timeline_start: secs(c.timeline_start),
+                source_start: secs(c.source_start),
+                duration: secs(c.duration),
+                audio_linked: c.audio_linked,
+                volume: c.volume,
+                muted: c.muted || track_muted,
+                grade: c.grade,
+                effects: c.effects,
+            })
+            .collect();
+        let audio_clips = self
+            .doc
+            .audio
+            .iter()
+            .filter(|t| !t.muted)
+            .flat_map(|t| &t.clips)
+            .map(|c| AudioClipSpec {
+                path: c.path.clone(),
+                timeline_start: secs(c.timeline_start),
+                source_start: secs(c.source_start),
+                duration: secs(c.duration),
+                volume: c.volume,
+                muted: c.muted,
+                fade_in: c.fade_in,
+                fade_out: c.fade_out,
+            })
+            .collect();
+        let text_clips = self
+            .doc
+            .text
+            .iter()
+            .filter(|t| !t.hidden)
+            .flat_map(|t| &t.clips)
+            .map(|c| TextClipSpec { timeline_start: secs(c.timeline_start), duration: secs(c.duration), overlay: c.overlay.clone() })
+            .collect();
+        TimelineSpec { video_clips, audio_clips, text_clips }
     }
-}
-
-trait Piece: Clone {
-    fn id(&self) -> u64;
-    fn span(&self) -> (Ticks, Ticks);
-    fn cut(&mut self, at: Ticks, id: u64) -> Self;
-}
-
-impl Piece for VideoClip {
-    fn id(&self) -> u64 {
-        self.id
-    }
-
-    fn span(&self) -> (Ticks, Ticks) {
-        (self.timeline_start, self.duration)
-    }
-
-    fn cut(&mut self, at: Ticks, id: u64) -> Self {
-        let before = at - self.timeline_start;
-        let source_start = if self.is_photo { self.source_start } else { self.source_start + before };
-        let after = Self { id, timeline_start: at, source_start, duration: self.duration - before, ..self.clone() };
-        self.duration = before;
-        after
-    }
-}
-
-impl Piece for AudioClip {
-    fn id(&self) -> u64 {
-        self.id
-    }
-
-    fn span(&self) -> (Ticks, Ticks) {
-        (self.timeline_start, self.duration)
-    }
-
-    fn cut(&mut self, at: Ticks, id: u64) -> Self {
-        let before = at - self.timeline_start;
-        let after = Self { id, timeline_start: at, source_start: self.source_start + before, duration: self.duration - before, ..self.clone() };
-        self.duration = before;
-        after
-    }
-}
-
-impl Piece for TextClip {
-    fn id(&self) -> u64 {
-        self.id
-    }
-
-    fn span(&self) -> (Ticks, Ticks) {
-        (self.timeline_start, self.duration)
-    }
-
-    fn cut(&mut self, at: Ticks, id: u64) -> Self {
-        let before = at - self.timeline_start;
-        let after = Self { id, timeline_start: at, duration: self.duration - before, ..self.clone() };
-        self.duration = before;
-        after
-    }
-}
-
-fn split_in<C: Piece>(clips: &mut Vec<C>, id: u64, at: Ticks, new_id: u64, inside: impl Fn(Ticks, Ticks) -> bool) -> bool {
-    let Some(idx) = clips.iter().position(|c| c.id() == id) else { return false };
-    let (start, len) = clips[idx].span();
-    if !inside(start, len) {
-        return false;
-    }
-    let after = clips[idx].cut(at, new_id);
-    clips.insert(idx + 1, after);
-    true
 }
 
 /// A project listed in the Projects window, read from its file.
@@ -1037,12 +718,23 @@ pub fn saved_projects(folder: &Path) -> Vec<SavedProject> {
             let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).ok()?).ok()?;
             let project = &value["project"];
             let doc = &project["doc"];
-            let clips = ["video_clips", "audio_clips", "text_clips"].iter().map(|k| doc[k].as_array().map_or(0, Vec::len)).sum();
+            let count = |list: &serde_json::Value| list.as_array().map_or(0, Vec::len);
+            let tracks = |kind: &str| doc[kind].as_array().map_or(0, |tracks| tracks.iter().map(|t| count(&t["clips"])).sum::<usize>());
+            let clips = ["video", "audio", "text"].into_iter().map(tracks).sum::<usize>() + ["video_clips", "audio_clips", "text_clips"].into_iter().map(|k| count(&doc[k])).sum::<usize>();
             Some(SavedProject { name: project["name"].as_str().unwrap_or("Untitled").to_owned(), clips, modified, file })
         })
         .collect();
     found.sort_by(|a, b| b.modified.cmp(&a.modified));
     found
+}
+
+/// A clip being dragged on the timeline: the one held, by which edge, and where it and
+/// the others selected with it were when the drag began.
+#[derive(Clone, Debug)]
+pub struct Drag {
+    pub held: Selection,
+    pub edge: Edge,
+    pub from: Vec<(Selection, Span)>,
 }
 
 pub struct SuiteState {
@@ -1057,7 +749,11 @@ pub struct SuiteState {
     pub last_tick: f64,
     /// Asset ID currently being dragged from the Media bin toward the Timeline.
     pub dragging_asset: Option<u64>,
-    pub drag: Option<(u64, Edge, Span)>,
+    pub drag: Option<Drag>,
+    /// Whether dragged clip edges snap to other clips' edges and to the playhead.
+    pub snapping: bool,
+    /// Files that could not be read when they were last looked for.
+    pub missing: HashSet<PathBuf>,
     pub renaming: Option<usize>,
     pub projects_list: Option<Vec<SavedProject>>,
     /// Export modal open state.
@@ -1091,6 +787,8 @@ impl SuiteState {
             last_tick: 0.0,
             dragging_asset: None,
             drag: None,
+            snapping: true,
+            missing: HashSet::new(),
             renaming: None,
             projects_list: None,
             export_open: false,
@@ -1234,9 +932,49 @@ impl SuiteState {
     }
 
     pub fn add_asset_to_timeline(&mut self, asset_id: u64, at: Option<Ticks>) -> Option<u64> {
-        let id = self.project_mut().add_asset_to_timeline(asset_id, at)?;
+        self.add_asset(asset_id, 0, at)
+    }
+
+    pub fn add_asset(&mut self, asset_id: u64, track: usize, at: Option<Ticks>) -> Option<u64> {
+        let id = self.project_mut().add_asset(asset_id, track, at)?;
         self.mark_dirty();
         Some(id)
+    }
+
+    pub fn add_track(&mut self, kind: TrackKind) -> TrackRef {
+        let added = self.project_mut().doc.add_track(kind);
+        self.mark_dirty();
+        added
+    }
+
+    pub fn remove_track(&mut self, at: TrackRef) -> bool {
+        let done = self.project_mut().doc.remove_track(at);
+        if done {
+            self.mark_dirty();
+        }
+        done
+    }
+
+    /// Points media `asset_id` of the open project at `to`, and every other missing file
+    /// of the project that is in `to`'s folder under its old name at that one. Returns
+    /// the files to read again.
+    pub fn relink(&mut self, asset_id: u64, to: PathBuf) -> Vec<PathBuf> {
+        let Some(from) = self.project().doc.media.iter().find(|m| m.id == asset_id).map(|m| m.path.clone()) else { return Vec::new() };
+        let folder = to.parent().map(Path::to_path_buf).unwrap_or_default();
+        let mut moves = vec![(from.clone(), to)];
+        for other in self.project().doc.media.iter().filter(|m| m.path != from && self.missing.contains(&m.path)) {
+            if let Some(name) = other.path.file_name()
+                && folder.join(name).is_file()
+            {
+                moves.push((other.path.clone(), folder.join(name)));
+            }
+        }
+        for (old, new) in &moves {
+            self.project_mut().doc.relink(old, new);
+            self.missing.remove(old);
+        }
+        self.mark_dirty();
+        moves.into_iter().map(|(_, new)| new).collect()
     }
 
     pub fn add_text_clip(&mut self) -> u64 {
@@ -1261,8 +999,8 @@ impl SuiteState {
         done
     }
 
-    pub fn delete_selected(&mut self) -> bool {
-        let done = self.project_mut().delete_selected();
+    pub fn delete_selected(&mut self, ripple: bool) -> bool {
+        let done = self.project_mut().delete_selected(ripple);
         if done {
             self.mark_dirty();
         }
@@ -1274,14 +1012,6 @@ impl SuiteState {
         let to = proj.playhead + frames * proj.doc.rate.frame();
         proj.set_playhead(to);
         self.mark_dirty();
-    }
-
-    pub fn video_end(&self) -> Ticks {
-        self.project().video_end()
-    }
-
-    pub fn audio_end(&self) -> Ticks {
-        self.project().audio_end()
     }
 
     pub fn duration(&self) -> Ticks {
@@ -1315,33 +1045,8 @@ mod tests {
         dir
     }
 
-    #[test]
-    fn every_common_rate_has_a_whole_number_of_ticks_a_frame() {
-        for rate in Rate::STANDARD {
-            assert_eq!(rate.frame() * rate.num as Ticks, SECOND * rate.den as Ticks, "{rate:?}");
-        }
-        let ntsc = Rate { num: 30000, den: 1001 };
-        assert_eq!(ntsc.snap(ntsc.frame() * 3 + ntsc.frame() / 3), ntsc.frame() * 3);
-        assert_eq!(ntsc.snap(ntsc.frame() * 3 - ntsc.frame() / 3), ntsc.frame() * 3);
-        assert_eq!(Rate::nearest(29.97), ntsc);
-        assert_eq!(Rate::nearest(59.94), Rate { num: 60000, den: 1001 });
-        assert_eq!(Rate::nearest(25.0), Rate { num: 25, den: 1 });
-    }
-
-    #[test]
-    fn drags_land_on_frames_and_stay_inside_the_source() {
-        let rate = Rate::default();
-        let frame = rate.frame();
-        let from = Span { start: s(2.0), source: s(1.0), len: s(3.0) };
-        let moved = dragged(Edge::Body, from, s(0.51), rate, Some(s(10.0)));
-        assert_eq!(moved.start % frame, 0);
-        assert_eq!(moved.start, rate.snap(s(2.51)));
-        assert_eq!(dragged(Edge::Body, from, -s(5.0), rate, Some(s(10.0))).start, 0);
-        assert_eq!(dragged(Edge::Left, from, -s(4.0), rate, Some(s(10.0))), Span { start: s(1.0), source: 0, len: s(4.0) });
-        assert_eq!(dragged(Edge::Left, from, s(9.0), rate, Some(s(10.0))).len, frame);
-        assert_eq!(dragged(Edge::Right, from, s(20.0), rate, Some(s(10.0))).len, s(9.0));
-        assert_eq!(dragged(Edge::Right, from, -s(20.0), rate, Some(s(10.0))).len, frame);
-        assert_eq!(dragged(Edge::Left, from, -s(1.0), rate, None), Span { start: s(1.0), source: s(1.0), len: s(4.0) });
+    fn main_spans(st: &SuiteState) -> Vec<(u64, Ticks, Ticks)> {
+        st.project().doc.video[0].clips.iter().map(|c| (c.asset_id, c.timeline_start, c.duration)).collect()
     }
 
     #[test]
@@ -1353,53 +1058,121 @@ mod tests {
         assert_eq!(st.project().doc.rate, Rate { num: 60, den: 1 });
 
         st.project_mut().set_playhead(s(4.0));
-        st.project_mut().selected = Some(Selection::Video(c));
+        st.project_mut().select(Selection::Video(c));
         assert!(st.split_at_playhead());
-        let clips = &st.project().doc.video_clips;
+        let clips = &st.project().doc.video[0].clips;
         assert_eq!(clips.len(), 2);
         assert_eq!((clips[0].duration, clips[1].timeline_start, clips[1].source_start, clips[1].duration), (s(4.0), s(4.0), s(4.0), s(6.0)));
         assert_ne!(clips[0].id, clips[1].id);
 
         let first_id = clips[0].id;
-        st.project_mut().selected = Some(Selection::Video(first_id));
+        st.project_mut().select(Selection::Video(first_id));
         assert!(st.detach_audio());
-        assert!(!st.project().doc.video_clips[0].audio_linked);
-        assert_eq!(st.project().doc.audio_clips[0].duration, s(4.0));
+        assert!(!st.project().doc.video[0].clips[0].audio_linked);
+        assert_eq!(st.project().doc.audio[0].clips[0].duration, s(4.0));
 
-        assert!(st.delete_selected());
-        assert!(st.project().doc.audio_clips.is_empty());
+        assert!(st.delete_selected(false));
+        assert_eq!(st.project().doc.audio_clips().count(), 0);
     }
 
     #[test]
-    fn direct_audio_import_places_on_audio_track() {
+    fn a_sound_goes_onto_an_audio_track_with_room_for_it() {
         let mut st = state();
         let a = st.add_media(PathBuf::from("boom.mp3"), Some(3.5), (0, 0), 0.0, true);
         assert_eq!(st.project().doc.media[0].kind, MediaKind::Audio);
-        let clip_id = st.add_asset_to_timeline(a, Some(s(1.0))).unwrap();
-        assert!(st.project().doc.video_clips.is_empty());
-        let clip = &st.project().doc.audio_clips[0];
-        assert_eq!((clip.id, clip.timeline_start, clip.duration), (clip_id, s(1.0), s(3.5)));
-        assert_eq!(st.project().selected, Some(Selection::Audio(clip_id)));
+        let first = st.add_asset_to_timeline(a, Some(s(1.0))).unwrap();
+        assert_eq!(st.project().doc.video_clips().count(), 0);
+        let clip = &st.project().doc.audio[0].clips[0];
+        assert_eq!((clip.id, clip.timeline_start, clip.duration), (first, s(1.0), s(3.5)));
+        assert_eq!(st.project().selected(), Some(Selection::Audio(first)));
+
+        let second = st.add_asset(a, 0, Some(s(2.0))).unwrap();
+        assert_eq!(st.project().doc.audio.len(), 2);
+        assert_eq!(st.project().doc.audio[1].clips[0].id, second);
     }
 
     #[test]
-    fn overlapping_cut_clips_overwrite_underneath() {
+    fn the_main_track_stays_closed_up() {
         let mut st = state();
-        let a = st.add_media(PathBuf::from("clip.mp4"), Some(10.0), (1920, 1080), 60.0, true);
-        let c = st.add_asset_to_timeline(a, Some(0)).unwrap();
-        st.project_mut().set_playhead(s(5.0));
-        st.project_mut().selected = Some(Selection::Video(c));
-        assert!(st.split_at_playhead());
+        let one = st.add_media(PathBuf::from("one.mp4"), Some(4.0), (1920, 1080), 30.0, true);
+        let two = st.add_media(PathBuf::from("two.mp4"), Some(2.0), (1920, 1080), 30.0, true);
+        st.add_asset_to_timeline(one, None);
+        st.add_asset_to_timeline(two, Some(s(30.0)));
+        assert_eq!(main_spans(&st), [(one, 0, s(4.0)), (two, s(4.0), s(2.0))]);
+        st.add_asset_to_timeline(two, Some(0));
+        assert_eq!(main_spans(&st), [(two, 0, s(2.0)), (one, s(2.0), s(4.0)), (two, s(6.0), s(2.0))]);
 
-        let right_id = st.project().doc.video_clips[1].id;
-        st.project_mut().doc.video_clips[1].timeline_start = s(2.0);
-        st.project_mut().resolve_video_overlaps(right_id);
+        let middle = st.project().doc.video[0].clips[1].id;
+        st.project_mut().select(Selection::Video(middle));
+        assert!(st.delete_selected(false));
+        assert_eq!(main_spans(&st), [(two, 0, s(2.0)), (two, s(2.0), s(2.0))]);
+    }
 
-        let clips = &st.project().doc.video_clips;
-        assert_eq!(clips.len(), 2);
-        assert_eq!((clips[0].timeline_start, clips[0].duration), (0, s(2.0)));
-        assert_eq!((clips[1].timeline_start, clips[1].source_start, clips[1].duration), (s(2.0), s(5.0), s(5.0)));
-        assert_eq!(st.duration(), s(7.0));
+    #[test]
+    fn an_overlay_goes_where_it_is_dropped_or_onto_a_track_of_its_own() {
+        let mut st = state();
+        let logo = st.add_media(PathBuf::from("logo.png"), None, (512, 512), 0.0, false);
+        assert_eq!(st.add_track(TrackKind::Video).index, 1);
+        st.add_asset(logo, 1, Some(s(3.0)));
+        st.add_asset(logo, 1, Some(s(4.0)));
+        let doc = &st.project().doc;
+        assert_eq!(doc.video.len(), 3);
+        assert_eq!((doc.video[1].clips[0].timeline_start, doc.video[2].clips[0].timeline_start), (s(3.0), s(4.0)));
+        assert!(doc.video[0].clips.is_empty());
+
+        let spec = st.to_timeline_spec();
+        assert_eq!(spec.video_clips.iter().map(|c| c.timeline_start).collect::<Vec<_>>(), [3.0, 4.0]);
+        st.project_mut().doc.video[2].hidden = true;
+        assert_eq!(st.to_timeline_spec().video_clips.len(), 1);
+    }
+
+    #[test]
+    fn a_muted_track_is_not_heard() {
+        let mut st = state();
+        let song = st.add_media(PathBuf::from("song.wav"), Some(3.0), (0, 0), 0.0, true);
+        let clip = st.add_media(PathBuf::from("clip.mp4"), Some(3.0), (1920, 1080), 30.0, true);
+        st.add_asset_to_timeline(song, Some(0));
+        st.add_asset_to_timeline(clip, Some(0));
+        st.project_mut().doc.audio[0].muted = true;
+        st.project_mut().doc.video[0].muted = true;
+        let spec = st.to_timeline_spec();
+        assert!(spec.audio_clips.is_empty());
+        assert!(spec.video_clips[0].muted);
+    }
+
+    #[test]
+    fn several_clips_are_selected_and_deleted_at_once() {
+        let mut st = state();
+        let a = st.add_media(PathBuf::from("clip.mp4"), Some(3.0), (1920, 1080), 30.0, true);
+        st.add_asset_to_timeline(a, None);
+        st.add_text_clip();
+        st.add_text_clip();
+        assert_eq!(st.project().doc.text.len(), 2, "a second text at the same time goes onto a track of its own");
+        let proj = st.project_mut();
+        proj.select_all();
+        assert_eq!(proj.selection.len(), 3);
+        let first_text = Selection::Text(proj.doc.text[0].clips[0].id);
+        proj.toggle_selected(first_text);
+        assert!(!proj.is_selected(first_text));
+        assert!(st.delete_selected(false));
+        assert_eq!(st.project().doc.clip_count(), 1);
+    }
+
+    #[test]
+    fn relinking_one_file_finds_its_missing_neighbours_too() {
+        let folder = scratch("relink");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("a.mp4"), b"a").unwrap();
+        std::fs::write(folder.join("b.mp4"), b"b").unwrap();
+        let mut st = state();
+        let a = st.add_media(PathBuf::from("Z:\\Gone\\a.mp4"), Some(3.0), (1920, 1080), 30.0, true);
+        st.add_media(PathBuf::from("Z:\\Gone\\b.mp4"), Some(3.0), (1920, 1080), 30.0, true);
+        st.missing.extend([PathBuf::from("Z:\\Gone\\a.mp4"), PathBuf::from("Z:\\Gone\\b.mp4")]);
+        let found = st.relink(a, folder.join("a.mp4"));
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(found, [folder.join("a.mp4"), folder.join("b.mp4")]);
+        assert_eq!(st.project().doc.media.iter().map(|m| m.path.clone()).collect::<Vec<_>>(), found);
+        assert!(st.missing.is_empty());
     }
 
     #[test]
@@ -1428,9 +1201,9 @@ mod tests {
         let a = st.add_media(PathBuf::from("clip.mp4"), Some(8.0), (1920, 1080), 60.0, true);
         st.add_asset_to_timeline(a, Some(0));
         let fp_default = st.project().audio_fingerprint();
-        st.project_mut().doc.video_clips[0].volume = 0.5;
+        st.project_mut().doc.video[0].clips[0].volume = 0.5;
         let fp_half = st.project().audio_fingerprint();
-        st.project_mut().doc.video_clips[0].muted = true;
+        st.project_mut().doc.video[0].clips[0].muted = true;
         let fp_muted = st.project().audio_fingerprint();
         assert!(fp_default != fp_half && fp_half != fp_muted && fp_default != fp_muted);
     }
@@ -1443,23 +1216,23 @@ mod tests {
         st.add_asset_to_timeline(a, Some(0));
         st.settle(false);
         for step in 1..=5 {
-            st.project_mut().doc.video_clips[0].timeline_start = s(step as f64);
+            st.project_mut().doc.video[0].clips[0].duration = s(step as f64);
             st.mark_dirty();
             st.settle(true);
         }
         st.settle(false);
-        assert_eq!(st.project().doc.video_clips[0].timeline_start, s(5.0));
+        assert_eq!(st.project().doc.video[0].clips[0].duration, s(5.0));
 
         assert!(st.undo());
-        assert_eq!(st.project().doc.video_clips[0].timeline_start, 0);
+        assert_eq!(st.project().doc.video[0].clips[0].duration, s(10.0));
         assert!(st.undo());
-        assert!(st.project().doc.video_clips.is_empty());
+        assert_eq!(st.project().doc.video_clips().count(), 0);
         assert!(st.undo());
         assert!(st.project().doc.media.is_empty());
         assert!(!st.undo());
 
         assert!(st.redo() && st.redo() && st.redo());
-        assert_eq!(st.project().doc.video_clips[0].timeline_start, s(5.0));
+        assert_eq!(st.project().doc.video[0].clips[0].duration, s(5.0));
         assert!(!st.redo());
 
         assert!(st.undo());
@@ -1475,9 +1248,9 @@ mod tests {
         st.settle(false);
         st.add_asset_to_timeline(a, Some(0));
         st.settle(false);
-        assert!(st.project().selected.is_some());
+        assert!(st.project().selected().is_some());
         st.undo();
-        assert_eq!(st.project().selected, None);
+        assert_eq!(st.project().selected(), None);
     }
 
     #[test]
@@ -1500,17 +1273,18 @@ mod tests {
         let clip = PathBuf::from("clip.mp4");
         let a = st.add_media(clip.clone(), None, (1920, 1080), 30.0, true);
         let v = st.add_asset_to_timeline(a, Some(0)).unwrap();
-        st.project_mut().selected = Some(Selection::Video(v));
+        st.project_mut().select(Selection::Video(v));
         assert!(st.detach_audio());
         let song = st.add_media(PathBuf::from("song.wav"), None, (0, 0), 0.0, true);
         st.add_asset_to_timeline(song, Some(0));
-        st.project_mut().doc.audio_clips[0].duration = s(3.0);
         let proj = st.project_mut();
+        proj.doc.audio[0].clips[0].duration = s(3.0);
 
         proj.learn_file(&clip, Some(s(20.0)), (3840, 2160), 25.0, true);
         proj.learn_file(Path::new("song.wav"), Some(s(7.0)), (0, 0), 0.0, true);
         assert_eq!(proj.doc.rate, Rate { num: 25, den: 1 });
-        assert_eq!(proj.doc.audio_clips.iter().map(|c| (c.duration, c.max_source_duration)).collect::<Vec<_>>(), [(s(3.0), s(20.0)), (s(7.0), s(7.0))]);
+        assert_eq!(proj.doc.video[0].clips[0].duration, s(20.0), "the video clip held the whole file");
+        assert_eq!(proj.doc.audio_clips().map(|c| (c.duration, c.max_source_duration)).collect::<Vec<_>>(), [(s(3.0), s(20.0)), (s(7.0), s(7.0))]);
         assert_eq!(proj.doc.media[0].size, (3840, 2160));
     }
 
@@ -1521,9 +1295,11 @@ mod tests {
         assert!(!st.project_mut().save(&folder).unwrap(), "an empty project gets no file");
         let a = st.add_media(PathBuf::from("D:\\Ünïcode\\clip.mp4"), Some(12.5), (3840, 2160), 29.97, true);
         let c = st.add_asset_to_timeline(a, Some(0)).unwrap();
-        st.project_mut().selected = Some(Selection::Video(c));
-        st.project_mut().doc.video_clips[0].grade.exposure = 0.75;
+        st.project_mut().select(Selection::Video(c));
+        st.project_mut().doc.video[0].clips[0].grade.exposure = 0.75;
         st.add_text_clip();
+        st.add_track(TrackKind::Audio);
+        st.project_mut().doc.audio[1].muted = true;
         st.project_mut().export.rate_control = RateControl::Cbr;
         st.project_mut().name = "Trip".to_owned();
         assert!(st.project_mut().save(&folder).unwrap());
@@ -1550,6 +1326,27 @@ mod tests {
         assert!(matches!(SuiteProject::load(&newer, 1), Err(why) if why.contains("newer")));
         std::fs::write(&newer, "not json").unwrap();
         assert!(SuiteProject::load(&newer, 1).is_err());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_version_1_project_opens_with_its_clips_on_tracks() {
+        let folder = scratch("v1");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("old.kproj");
+        let v1 = r#"{"format":"kaleido-suite-project","version":1,"project":{"name":"Old","zoom":60.0,
+            "export":{"bitrate_kbps_text":"16000","bitrate_preset":"Recommended","codec":0,"folder":"C:\\Downloads","format":0,"fps":2,"include_video":true,"name":"Old","rate_control":"vbr","resolution":3,"timeline_name":"Old","video_expanded":true},
+            "doc":{"rate":{"num":30,"den":1},"next_id":5,"media":[],
+            "video_clips":[{"id":2,"asset_id":1,"path":"C:\\a.mp4","name":"a.mp4","is_photo":false,"timeline_start":0,"source_start":0,"duration":705600000,"max_source_duration":705600000,"audio_linked":true,"volume":1.0,"muted":false,"grade":{},"effects":{}}],
+            "audio_clips":[{"id":3,"path":"C:\\a.mp4","name":"a","timeline_start":0,"source_start":0,"duration":705600000,"max_source_duration":705600000,"volume":1.0,"muted":false,"fade_in":0.0,"fade_out":0.0},
+                           {"id":4,"path":"C:\\a.mp4","name":"a","timeline_start":352800000,"source_start":0,"duration":705600000,"max_source_duration":705600000,"volume":1.0,"muted":false,"fade_in":0.0,"fade_out":0.0}],
+            "text_clips":[]}}}"#;
+        std::fs::write(&file, v1).unwrap();
+        let mut project = SuiteProject::load(&file, 1).unwrap();
+        assert_eq!(project.doc.video[0].clips[0].id, 2);
+        assert_eq!(project.doc.audio.iter().map(|t| t.clips.len()).collect::<Vec<_>>(), [1, 1], "overlapping sounds get a track each");
+        assert!(project.save(&folder).unwrap(), "it is written again in the new form");
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 2"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

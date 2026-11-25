@@ -15,7 +15,9 @@ code was taken from Kaleido at commit `667c480`, without that history.
 | Project | One edit: a tab with its own media bin, timeline, playhead and export settings. |
 | Media bin | The files a project was given. A file in the bin is not on the timeline until it is dragged there. |
 | Clip | A part of a file placed on a track, with its own colour, effects, text or sound settings. |
-| Track | A row of the timeline: T1 text, V1 video and photo, A1 detached audio. |
+| Track | A row of the timeline, of one kind: video (V1, V2…), audio (A1…) or text (T1…). Clips on a track never overlap. |
+| Main track | V1, the video track at the bottom of the pictures. It is magnetic: its clips follow one another from the start with no gaps. |
+| Overlay | A clip on a video track above the main one, drawn over what is below it. |
 | Playhead | The moment the preview shows and a split or a new text clip happens at. |
 | Export | The timeline rendered into a new file: MP4, MOV, PNG, JPEG or WAV. |
 
@@ -132,8 +134,9 @@ The app's files:
 |---|---|
 | `main.rs` | The single-instance check, the eframe app: it drains the host window's messages, carries out the window's actions, repaints at 60 fps while playing and slower otherwise; and the off-screen render tests. |
 | `state.rs` | The window's plain data, the actions it queues, and the settings file (`export.folder=`). |
-| `suite_state.rs` | Projects (one tab each), the media bin and the three tracks, with the edits as plain operations on them: add, move, trim an edge, split at the playhead, detach audio, delete, keep video clips from overlapping. Time is whole ticks, 705,600,000 a second (flicks), which every common frame rate and sound rate divides exactly; each timeline has a frame rate, set by its first video, and every edit lands on its frames. Undo and redo, the project files, the export dialog's choices and what they come to. Unit tested. |
-| `suite.rs` | Drawing it: the project tabs, the media bin, the preview, the timeline, the inspector (colour, effects, text, sound) and the export dialog. A worker thread (`suite-media`) probes files, makes thumbnails and renders the preview, and starts each export on a thread of its own, so the window never waits on a file. At its start it asks the engine which codecs have a hardware encoder. |
+| `doc.rs` | What an edit is made of, with no window code: time in whole ticks, 705,600,000 a second (flicks), which every common frame rate and sound rate divides exactly, and a frame rate for each timeline; the media bin; the tracks (`Track<C>` for each kind of clip, with one set of operations for all three kinds: overwrite, close up, insert into the main track, ripple remove, split); adding and removing tracks, moving a clip between them, snapping targets, relinking, and bringing a version 1 project up to date. Unit tested. |
+| `suite_state.rs` | Projects (one tab each) and the edits a user makes on them: add media to a track, split at the playhead, detach audio, delete or ripple delete the selection, what reading a file teaches; the selection (several clips), undo and redo, the project files, the export dialog's choices and what they come to. Unit tested. |
+| `suite.rs` | Drawing it: the project tabs, the media bin, the preview, the timeline, the inspector (colour, effects, text, sound) and the export dialog. The timeline is one widget for any number of tracks: it draws only the clips in view, and a drag moves or trims, snaps, and changes track by the lane under the pointer. A worker thread (`suite-media`) probes files, makes thumbnails and renders the preview, and starts each export on a thread of its own, so the window never waits on a file. At its start it asks the engine which codecs have a hardware encoder. |
 | `kit.rs` | The look: colours, fonts and the painted widgets, copied from Kaleido and trimmed to what Suite draws. |
 | `host.rs` | The hidden host window and its messages, above. |
 | `win.rs` | The Windows calls the window needs: the data folder, Downloads, the file and folder pickers, opening a file or a link, showing a file in its folder, thumbnails, whether the window is covered. |
@@ -146,6 +149,10 @@ The app's files:
   window's decoding, the settings file**: unit tests. `cargo test --workspace` runs them.
 - **Effects and text** are checked on made-up pixels, and the audio clock with made-up
   playback.
+- **The timeline under the pointer**: a test drives the real window off screen with
+  pointer and key events (`egui_kittest`), finding clips by their accessible labels:
+  it reorders the main track, moves a clip up onto V2, snaps it, trims an edge, and
+  deletes a selection of two.
 - **Window**: `cargo test -p kaleido-suite` draws the real window from made-up
   projects, off screen, to `target/shots/suite.png`, the export dialog to
   `suite-export.png`, the Projects window to `suite-projects.png`, the window at its design size to `suite-view.png`, and at that
@@ -195,14 +202,25 @@ every codec.
    kept right for each. Facts learned about a file (its real length, the timeline's
    frame rate from its only video) change every snapshot alike and are not a step. A
    file that cannot be read teaches nothing, so a missing file never rewrites a project.
-7. **The installer has no `AppMutex`.** The updater runs the setup with
+7. **The main track is magnetic, the others are free.** As in CapCut, the main track
+   cannot hold a gap, so an edit there never leaves black; overlays, sound and text
+   sit where they are put, and one moved over another overwrites it, as in an NLE.
+   Dropping media where its track is taken puts it on a track with room instead, so
+   a drop never destroys anything.
+8. **The project file has a version.** Version 2 holds tracks; a version 1 file (three
+   lists of clips) is turned into tracks when it is read (`migrate_v1`) and written
+   back as version 2. Its main track becomes V2 over an empty main track when it had
+   gaps, so nothing moves in time, and overlapping sounds get a track each.
+9. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 
 ## Known limits
 
-- A project whose files moved or were deleted shows the clip without a picture; there
-  is no relinking yet.
+- An overlay covers the whole picture: position, scale, opacity and blending come
+  with the GPU preview (0.4), and so does a fade that reveals the track below
+  instead of black.
+- Relinking finds a file the user points at; it does not search the disk.
 - Undo keeps the last 200 steps of each open project, in memory; closing a tab
   forgets them.
 - Files cannot be dragged in from Explorer; they come from the PC button, the command

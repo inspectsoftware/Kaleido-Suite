@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 pub enum Action {
     ImportMedia,
     LoadMedia(PathBuf),
+    Relink(u64),
     PickExportFolder,
     StartExport,
     CancelExport,
@@ -42,6 +43,7 @@ impl State {
         let setting = |key: &'static str| text.lines().filter_map(move |line| line.strip_prefix(key)).filter(|value| !value.is_empty());
         let folder = setting("export.folder=").next().map_or(default_folder, PathBuf::from);
         let mut state = Self::new(folder, projects_folder);
+        state.suite.snapping = setting("snap=").next() != Some("off");
         let mut failed = None;
         let active = setting("active=").next().and_then(|n| n.parse().ok()).unwrap_or(0);
         let mut active_tab = 1;
@@ -78,6 +80,9 @@ impl State {
             let _ = std::fs::create_dir_all(folder);
         }
         let mut text = format!("export.folder={}\n", self.suite.default_export_folder.display());
+        if !self.suite.snapping {
+            text += "snap=off\n";
+        }
         let kept: Vec<_> = self.suite.projects.iter().enumerate().filter_map(|(i, p)| Some((i, p.file.as_ref()?))).collect();
         for project in kept.iter().map(|(_, p)| *p).chain(&self.unopened) {
             text += &format!("project={}\n", project.display());
@@ -127,6 +132,7 @@ mod tests {
 
         let mut state = State::new(PathBuf::from("C:\\Downloads"), projects.clone());
         state.suite.default_export_folder = PathBuf::from("D:\\Ünïcode\\Exports");
+        state.suite.snapping = false;
         state.suite.add_media(PathBuf::from("one.mp4"), Some(4.0), (1920, 1080), 30.0, true);
         state.suite.project_mut().name = "One".to_owned();
         state.suite.new_project(&[]);
@@ -142,5 +148,6 @@ mod tests {
         assert_eq!(back.suite.projects.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["One", "Three"]);
         assert_eq!(back.suite.project().name, "Three");
         assert!(back.toast.is_none());
+        assert!(missing.suite.snapping && !back.suite.snapping);
     }
 }

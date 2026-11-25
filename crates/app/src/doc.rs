@@ -1,0 +1,1028 @@
+//! What a project's edit is made of, with no window code: exact time, the media bin,
+//! and the tracks of the timeline with the edits on them. Clips on a track never
+//! overlap, and the main track (V1) is magnetic: its clips follow one another from
+//! the start with no gaps.
+use kaleido_suite_media::fx::{ColorGrade, Effects, TextOverlay};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// A point or a length on a timeline, in flicks: 705,600,000 to a second, which every
+/// common frame rate (23.976 to 120) and audio rate divides exactly.
+pub type Ticks = i64;
+pub const SECOND: Ticks = 705_600_000;
+
+pub fn secs(t: Ticks) -> f32 {
+    (t as f64 / SECOND as f64) as f32
+}
+
+pub fn ticks(secs: f64) -> Ticks {
+    (secs * SECOND as f64).round() as Ticks
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Rate {
+    pub num: u32,
+    pub den: u32,
+}
+
+impl Default for Rate {
+    fn default() -> Self {
+        Self { num: 30, den: 1 }
+    }
+}
+
+impl Rate {
+    pub const STANDARD: [Rate; 9] = [
+        Rate { num: 24000, den: 1001 },
+        Rate { num: 24, den: 1 },
+        Rate { num: 25, den: 1 },
+        Rate { num: 30000, den: 1001 },
+        Rate { num: 30, den: 1 },
+        Rate { num: 50, den: 1 },
+        Rate { num: 60000, den: 1001 },
+        Rate { num: 60, den: 1 },
+        Rate { num: 120, den: 1 },
+    ];
+
+    pub fn frame(self) -> Ticks {
+        SECOND * self.den as Ticks / self.num.max(1) as Ticks
+    }
+
+    pub fn snap(self, t: Ticks) -> Ticks {
+        let frame = self.frame();
+        (t + frame / 2).div_euclid(frame) * frame
+    }
+
+    pub fn floor(self, t: Ticks) -> Ticks {
+        t.div_euclid(self.frame()) * self.frame()
+    }
+
+    pub fn nearest(fps: f32) -> Rate {
+        Self::STANDARD.into_iter().min_by(|a, b| (a.fps() - fps as f64).abs().total_cmp(&(b.fps() - fps as f64).abs())).unwrap_or_default()
+    }
+
+    pub fn fps(self) -> f64 {
+        self.num as f64 / self.den.max(1) as f64
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum MediaKind {
+    Video,
+    Photo,
+    Audio,
+}
+
+impl MediaKind {
+    pub fn from_path(path: &Path) -> Self {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        match ext.as_str() {
+            "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" => MediaKind::Photo,
+            "wav" | "mp3" | "m4a" | "aac" | "flac" | "ogg" | "wma" => MediaKind::Audio,
+            _ => MediaKind::Video,
+        }
+    }
+}
+
+/// A video, photo, or audio file imported into a project's Media bin.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct MediaAsset {
+    pub id: u64,
+    pub path: PathBuf,
+    pub name: String,
+    pub kind: MediaKind,
+    /// A video's or a sound's length; 5 s for a photo.
+    pub duration: Ticks,
+    pub size: (u32, u32),
+    pub fps: f32,
+    pub has_audio: bool,
+}
+
+/// A video or photo clip on a video track.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct VideoClip {
+    pub id: u64,
+    pub asset_id: u64,
+    pub path: PathBuf,
+    pub name: String,
+    pub is_photo: bool,
+    pub timeline_start: Ticks,
+    pub source_start: Ticks,
+    pub duration: Ticks,
+    pub max_source_duration: Ticks,
+    pub audio_linked: bool,
+    pub volume: f32,
+    pub muted: bool,
+    pub grade: ColorGrade,
+    pub effects: Effects,
+}
+
+/// A sound clip on an audio track: an imported sound, or a video's detached sound.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct AudioClip {
+    pub id: u64,
+    pub path: PathBuf,
+    pub name: String,
+    pub timeline_start: Ticks,
+    pub source_start: Ticks,
+    pub duration: Ticks,
+    pub max_source_duration: Ticks,
+    pub volume: f32,
+    pub muted: bool,
+    pub fade_in: f32,
+    pub fade_out: f32,
+}
+
+/// A text overlay clip on a text track.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct TextClip {
+    pub id: u64,
+    pub timeline_start: Ticks,
+    pub duration: Ticks,
+    pub overlay: TextOverlay,
+}
+
+/// Where a clip sits on the timeline and which part of its source it shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Span {
+    pub start: Ticks,
+    pub source: Ticks,
+    pub len: Ticks,
+}
+
+impl Span {
+    pub fn end(self) -> Ticks {
+        self.start + self.len
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Edge {
+    Body,
+    Left,
+    Right,
+}
+
+/// Where a clip lands when one of its edges, or the whole of it, is dragged `delta`
+/// from `from`: on the frame grid, never before the timeline's start, never shorter
+/// than a frame, and, when it has a source of `source_len`, never past its ends.
+pub fn dragged(edge: Edge, from: Span, delta: Ticks, rate: Rate, source_len: Option<Ticks>) -> Span {
+    let frame = rate.frame();
+    match edge {
+        Edge::Body => Span { start: rate.snap(from.start + delta).max(0), ..from },
+        Edge::Left => {
+            let lowest = source_len.map_or(-from.start, |_| (-from.start).max(-from.source));
+            let shift = (rate.snap(from.start + delta) - from.start).clamp(lowest, (from.len - frame).max(lowest));
+            Span { start: from.start + shift, source: from.source + if source_len.is_some() { shift } else { 0 }, len: from.len - shift }
+        }
+        Edge::Right => {
+            let longest = source_len.map_or(Ticks::MAX, |len| len - from.source);
+            let end = rate.snap(from.start + from.len + delta);
+            Span { len: (end - from.start).clamp(frame.min(longest), longest.max(frame.min(longest))), ..from }
+        }
+    }
+}
+
+/// The edge in `targets` nearest to `t`, if one is within `within`.
+pub fn snap_near(t: Ticks, targets: &[Ticks], within: Ticks) -> Option<Ticks> {
+    targets.iter().copied().filter(|target| (target - t).abs() <= within).min_by_key(|target| (target - t).abs())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Selection {
+    Video(u64),
+    Audio(u64),
+    Text(u64),
+}
+
+impl Selection {
+    pub fn id(self) -> u64 {
+        match self {
+            Selection::Video(id) | Selection::Audio(id) | Selection::Text(id) => id,
+        }
+    }
+
+    pub fn kind(self) -> TrackKind {
+        match self {
+            Selection::Video(_) => TrackKind::Video,
+            Selection::Audio(_) => TrackKind::Audio,
+            Selection::Text(_) => TrackKind::Text,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum TrackKind {
+    Video,
+    Audio,
+    Text,
+}
+
+/// A track's place in the timeline: its kind and its number among the tracks of that
+/// kind, from 0 (V1, A1, T1).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub struct TrackRef {
+    pub kind: TrackKind,
+    pub index: usize,
+}
+
+impl TrackRef {
+    pub const MAIN: TrackRef = TrackRef { kind: TrackKind::Video, index: 0 };
+
+    pub fn name(self) -> String {
+        let letter = match self.kind {
+            TrackKind::Video => 'V',
+            TrackKind::Audio => 'A',
+            TrackKind::Text => 'T',
+        };
+        format!("{letter}{}", self.index + 1)
+    }
+}
+
+/// What every kind of clip has: where it sits and, for a video or a sound, which part
+/// of its file it plays.
+pub trait Clip: Clone {
+    fn id(&self) -> u64;
+    fn set_id(&mut self, id: u64);
+    fn span(&self) -> Span;
+    fn set_span(&mut self, span: Span);
+    /// The length of the file it plays, for a clip that plays a part of one.
+    fn source_len(&self) -> Option<Ticks>;
+
+    /// The clip with its first `by` cut off: it starts later and, when it plays a file,
+    /// plays it from later.
+    fn without_head(&self, by: Ticks) -> Self {
+        let mut rest = self.clone();
+        let span = self.span();
+        let source = if self.source_len().is_some() { span.source + by } else { span.source };
+        rest.set_span(Span { start: span.start + by, source, len: span.len - by });
+        rest
+    }
+
+    fn set_len(&mut self, len: Ticks) {
+        self.set_span(Span { len, ..self.span() });
+    }
+}
+
+impl Clip for VideoClip {
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn set_id(&mut self, id: u64) {
+        self.id = id;
+    }
+
+    fn span(&self) -> Span {
+        Span { start: self.timeline_start, source: self.source_start, len: self.duration }
+    }
+
+    fn set_span(&mut self, span: Span) {
+        (self.timeline_start, self.source_start, self.duration) = (span.start, span.source, span.len);
+    }
+
+    fn source_len(&self) -> Option<Ticks> {
+        (!self.is_photo).then_some(self.max_source_duration)
+    }
+}
+
+impl Clip for AudioClip {
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn set_id(&mut self, id: u64) {
+        self.id = id;
+    }
+
+    fn span(&self) -> Span {
+        Span { start: self.timeline_start, source: self.source_start, len: self.duration }
+    }
+
+    fn set_span(&mut self, span: Span) {
+        (self.timeline_start, self.source_start, self.duration) = (span.start, span.source, span.len);
+    }
+
+    fn source_len(&self) -> Option<Ticks> {
+        Some(self.max_source_duration)
+    }
+}
+
+impl Clip for TextClip {
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn set_id(&mut self, id: u64) {
+        self.id = id;
+    }
+
+    fn span(&self) -> Span {
+        Span { start: self.timeline_start, source: 0, len: self.duration }
+    }
+
+    fn set_span(&mut self, span: Span) {
+        (self.timeline_start, self.duration) = (span.start, span.len);
+    }
+
+    fn source_len(&self) -> Option<Ticks> {
+        None
+    }
+}
+
+/// A row of the timeline. Its clips are kept in time order and never overlap.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Track<C> {
+    pub id: u64,
+    /// A hidden video or text track shows nothing.
+    #[serde(default)]
+    pub hidden: bool,
+    /// A muted video or audio track plays no sound.
+    #[serde(default)]
+    pub muted: bool,
+    pub clips: Vec<C>,
+}
+
+impl<C: Clip> Track<C> {
+    pub fn new(id: u64) -> Self {
+        Self { id, hidden: false, muted: false, clips: Vec::new() }
+    }
+
+    pub fn end(&self) -> Ticks {
+        self.clips.iter().map(|c| c.span().end()).max().unwrap_or(0)
+    }
+
+    pub fn get(&self, id: u64) -> Option<&C> {
+        self.clips.iter().find(|c| c.id() == id)
+    }
+
+    pub fn get_mut(&mut self, id: u64) -> Option<&mut C> {
+        self.clips.iter_mut().find(|c| c.id() == id)
+    }
+
+    fn sort(&mut self) {
+        self.clips.sort_by_key(|c| c.span().start);
+    }
+
+    /// Whether `start..start + len` holds no clip but those in `except`.
+    pub fn is_free(&self, start: Ticks, len: Ticks, except: &[u64]) -> bool {
+        self.clips.iter().filter(|c| !except.contains(&c.id())).all(|c| c.span().end() <= start || c.span().start >= start + len)
+    }
+
+    /// Puts the clips one after another from the start, in their order.
+    pub fn pack(&mut self) {
+        self.sort();
+        let mut at = 0;
+        for clip in &mut self.clips {
+            clip.set_span(Span { start: at, ..clip.span() });
+            at += clip.span().len;
+        }
+    }
+
+    /// Where a clip whose middle is at `t` goes among the others when the track is packed.
+    fn packed_index(&self, t: Ticks, except: u64) -> usize {
+        self.clips.iter().filter(|c| c.id() != except && c.span().start + c.span().len / 2 < t).count()
+    }
+
+    /// Puts `clip` into this packed track at the gap nearest to `t`.
+    pub fn insert_packed(&mut self, clip: C, t: Ticks) {
+        let at = self.packed_index(t, clip.id());
+        self.clips.insert(at.min(self.clips.len()), clip);
+        let order: Vec<u64> = self.clips.iter().map(Clip::id).collect();
+        self.repack(&order);
+    }
+
+    /// Moves clip `id` of this packed track to where its middle, at `t`, falls.
+    pub fn move_packed(&mut self, id: u64, t: Ticks) -> bool {
+        let Some(from) = self.clips.iter().position(|c| c.id() == id) else { return false };
+        let to = self.packed_index(t, id);
+        if to == from {
+            return false;
+        }
+        let clip = self.clips.remove(from);
+        self.clips.insert(to, clip);
+        let order: Vec<u64> = self.clips.iter().map(Clip::id).collect();
+        self.repack(&order);
+        true
+    }
+
+    fn repack(&mut self, order: &[u64]) {
+        let mut at = 0;
+        for id in order {
+            if let Some(clip) = self.get_mut(*id) {
+                clip.set_span(Span { start: at, ..clip.span() });
+                at += clip.span().len;
+            }
+        }
+        self.sort();
+    }
+
+    /// Makes room for clip `active` where it lies: the parts of other clips under it are
+    /// cut away, split around it, or removed, and none shorter than `min_piece` is kept.
+    pub fn overwrite(&mut self, active: u64, min_piece: Ticks, next_id: &mut u64) {
+        let Some(over) = self.get(active).map(Clip::span) else { return };
+        let mut kept = Vec::with_capacity(self.clips.len() + 1);
+        for clip in std::mem::take(&mut self.clips) {
+            let under = clip.span();
+            if clip.id() == active || under.end() <= over.start || under.start >= over.end() {
+                kept.push(clip);
+                continue;
+            }
+            if under.start < over.start {
+                let mut head = clip.clone();
+                head.set_len(over.start - under.start);
+                if head.span().len >= min_piece {
+                    kept.push(head);
+                }
+            }
+            if under.end() > over.end() {
+                let mut tail = clip.without_head(over.end() - under.start);
+                if under.start < over.start {
+                    tail.set_id(*next_id);
+                    *next_id += 1;
+                }
+                if tail.span().len >= min_piece {
+                    kept.push(tail);
+                }
+            }
+        }
+        self.clips = kept;
+        self.sort();
+    }
+
+    /// Removes the clips in `ids`. With `ripple`, the clips after each one move back by
+    /// its length, so no gap is left.
+    pub fn remove(&mut self, ids: &[u64], ripple: bool) -> bool {
+        let mut gone: Vec<Span> = self.clips.iter().filter(|c| ids.contains(&c.id())).map(Clip::span).collect();
+        if gone.is_empty() {
+            return false;
+        }
+        self.clips.retain(|c| !ids.contains(&c.id()));
+        if ripple {
+            gone.sort_by_key(|span| std::cmp::Reverse(span.start));
+            for span in gone {
+                for clip in self.clips.iter_mut().filter(|c| c.span().start >= span.end()) {
+                    clip.set_span(Span { start: clip.span().start - span.len, ..clip.span() });
+                }
+            }
+        }
+        true
+    }
+
+    /// Cuts clip `id` in two at `at`; the part after gets `new_id`.
+    pub fn split(&mut self, id: u64, at: Ticks, new_id: u64) -> bool {
+        let Some(idx) = self.clips.iter().position(|c| c.id() == id) else { return false };
+        let span = self.clips[idx].span();
+        let mut after = self.clips[idx].without_head(at - span.start);
+        after.set_id(new_id);
+        self.clips[idx].set_len(at - span.start);
+        self.clips.insert(idx + 1, after);
+        true
+    }
+}
+
+/// What an edit can change, and what undo goes back through: the frame rate, the media
+/// bin and the tracks. Video tracks go from the main track (V1) up, each drawn over the
+/// ones below it; text tracks are drawn over all of them.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Doc {
+    pub rate: Rate,
+    pub next_id: u64,
+    pub media: Vec<MediaAsset>,
+    pub video: Vec<Track<VideoClip>>,
+    pub audio: Vec<Track<AudioClip>>,
+    pub text: Vec<Track<TextClip>>,
+}
+
+impl Default for Doc {
+    fn default() -> Self {
+        Self { rate: Rate::default(), next_id: 4, media: Vec::new(), video: vec![Track::new(1)], audio: vec![Track::new(2)], text: vec![Track::new(3)] }
+    }
+}
+
+/// Runs `$body` with `$track` bound to each track of the doc, of every kind.
+macro_rules! each_track {
+    ($doc:expr, |$track:ident| $body:expr) => {{
+        for $track in $doc.video.iter_mut() {
+            $body;
+        }
+        for $track in $doc.audio.iter_mut() {
+            $body;
+        }
+        for $track in $doc.text.iter_mut() {
+            $body;
+        }
+    }};
+}
+
+impl Doc {
+    pub fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    pub fn frame(&self) -> Ticks {
+        self.rate.frame()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.media.is_empty() && self.clip_count() == 0
+    }
+
+    pub fn clip_count(&self) -> usize {
+        self.video.iter().map(|t| t.clips.len()).sum::<usize>() + self.audio.iter().map(|t| t.clips.len()).sum::<usize>() + self.text.iter().map(|t| t.clips.len()).sum::<usize>()
+    }
+
+    pub fn tracks(&self, kind: TrackKind) -> usize {
+        match kind {
+            TrackKind::Video => self.video.len(),
+            TrackKind::Audio => self.audio.len(),
+            TrackKind::Text => self.text.len(),
+        }
+    }
+
+    pub fn video_clips(&self) -> impl Iterator<Item = &VideoClip> {
+        self.video.iter().flat_map(|t| &t.clips)
+    }
+
+    pub fn audio_clips(&self) -> impl Iterator<Item = &AudioClip> {
+        self.audio.iter().flat_map(|t| &t.clips)
+    }
+
+    pub fn text_clips(&self) -> impl Iterator<Item = &TextClip> {
+        self.text.iter().flat_map(|t| &t.clips)
+    }
+
+    pub fn video_clip_mut(&mut self, id: u64) -> Option<&mut VideoClip> {
+        self.video.iter_mut().find_map(|t| t.get_mut(id))
+    }
+
+    pub fn audio_clip_mut(&mut self, id: u64) -> Option<&mut AudioClip> {
+        self.audio.iter_mut().find_map(|t| t.get_mut(id))
+    }
+
+    pub fn text_clip_mut(&mut self, id: u64) -> Option<&mut TextClip> {
+        self.text.iter_mut().find_map(|t| t.get_mut(id))
+    }
+
+    /// The track that holds clip `sel`.
+    pub fn track_of(&self, sel: Selection) -> Option<TrackRef> {
+        let id = sel.id();
+        let index = match sel.kind() {
+            TrackKind::Video => self.video.iter().position(|t| t.get(id).is_some()),
+            TrackKind::Audio => self.audio.iter().position(|t| t.get(id).is_some()),
+            TrackKind::Text => self.text.iter().position(|t| t.get(id).is_some()),
+        }?;
+        Some(TrackRef { kind: sel.kind(), index })
+    }
+
+    pub fn span_of(&self, sel: Selection) -> Option<Span> {
+        let id = sel.id();
+        match sel.kind() {
+            TrackKind::Video => self.video.iter().find_map(|t| t.get(id)).map(Clip::span),
+            TrackKind::Audio => self.audio.iter().find_map(|t| t.get(id)).map(Clip::span),
+            TrackKind::Text => self.text.iter().find_map(|t| t.get(id)).map(Clip::span),
+        }
+    }
+
+    pub fn source_len_of(&self, sel: Selection) -> Option<Ticks> {
+        let id = sel.id();
+        match sel.kind() {
+            TrackKind::Video => self.video.iter().find_map(|t| t.get(id)).and_then(Clip::source_len),
+            TrackKind::Audio => self.audio.iter().find_map(|t| t.get(id)).and_then(Clip::source_len),
+            TrackKind::Text => None,
+        }
+    }
+
+    pub fn set_span(&mut self, sel: Selection, span: Span) {
+        let id = sel.id();
+        match sel.kind() {
+            TrackKind::Video => self.video_clip_mut(id).map(|c| c.set_span(span)),
+            TrackKind::Audio => self.audio_clip_mut(id).map(|c| c.set_span(span)),
+            TrackKind::Text => self.text_clip_mut(id).map(|c| c.set_span(span)),
+        };
+    }
+
+    pub fn video_end(&self) -> Ticks {
+        self.video.iter().map(Track::end).max().unwrap_or(0)
+    }
+
+    pub fn audio_end(&self) -> Ticks {
+        self.audio.iter().map(Track::end).max().unwrap_or(0)
+    }
+
+    pub fn end(&self) -> Ticks {
+        self.video_end().max(self.audio_end()).max(self.text.iter().map(Track::end).max().unwrap_or(0))
+    }
+
+    /// Every clip's start and end, but those of the clips in `except`, for snapping.
+    pub fn edges(&self, except: &[u64]) -> Vec<Ticks> {
+        let mut edges = vec![0];
+        let mut add = |id: u64, span: Span| {
+            if !except.contains(&id) {
+                edges.extend([span.start, span.end()]);
+            }
+        };
+        self.video_clips().for_each(|c| add(c.id, c.span()));
+        self.audio_clips().for_each(|c| add(c.id, c.span()));
+        self.text_clips().for_each(|c| add(c.id, c.span()));
+        edges
+    }
+
+    /// Adds an empty track of `kind`: a video or text track above the others of its
+    /// kind, an audio track below them.
+    pub fn add_track(&mut self, kind: TrackKind) -> TrackRef {
+        let id = self.alloc_id();
+        let index = match kind {
+            TrackKind::Video => {
+                self.video.push(Track::new(id));
+                self.video.len() - 1
+            }
+            TrackKind::Audio => {
+                self.audio.push(Track::new(id));
+                self.audio.len() - 1
+            }
+            TrackKind::Text => {
+                self.text.push(Track::new(id));
+                self.text.len() - 1
+            }
+        };
+        TrackRef { kind, index }
+    }
+
+    /// Removes an empty track. The main track and the last track of a kind stay.
+    pub fn remove_track(&mut self, at: TrackRef) -> bool {
+        let empty = match at.kind {
+            TrackKind::Video => self.video.get(at.index).map(|t| t.clips.is_empty()),
+            TrackKind::Audio => self.audio.get(at.index).map(|t| t.clips.is_empty()),
+            TrackKind::Text => self.text.get(at.index).map(|t| t.clips.is_empty()),
+        };
+        if empty != Some(true) || self.tracks(at.kind) == 1 || at == TrackRef::MAIN {
+            return false;
+        }
+        match at.kind {
+            TrackKind::Video => drop(self.video.remove(at.index)),
+            TrackKind::Audio => drop(self.audio.remove(at.index)),
+            TrackKind::Text => drop(self.text.remove(at.index)),
+        }
+        true
+    }
+
+    /// The first track of `kind`, from `from` on, where `start..start + len` is free,
+    /// added when there is none.
+    pub fn free_track(&mut self, kind: TrackKind, from: usize, start: Ticks, len: Ticks) -> usize {
+        let free = match kind {
+            TrackKind::Video => (from.max(1)..self.video.len()).find(|&i| self.video[i].is_free(start, len, &[])),
+            TrackKind::Audio => (from..self.audio.len()).find(|&i| self.audio[i].is_free(start, len, &[])),
+            TrackKind::Text => (from..self.text.len()).find(|&i| self.text[i].is_free(start, len, &[])),
+        };
+        free.unwrap_or_else(|| self.add_track(kind).index)
+    }
+
+    /// Moves clip `sel` to track `to` of its kind, keeping where it is in time.
+    pub fn move_to_track(&mut self, sel: Selection, to: usize) -> bool {
+        let Some(from) = self.track_of(sel) else { return false };
+        if from.index == to || to >= self.tracks(sel.kind()) {
+            return false;
+        }
+        let id = sel.id();
+        match sel.kind() {
+            TrackKind::Video => {
+                let Some(clip) = self.video[from.index].get(id).cloned() else { return false };
+                self.video[from.index].remove(&[id], false);
+                if to == 0 {
+                    let middle = clip.span().start + clip.span().len / 2;
+                    self.video[0].insert_packed(clip, middle);
+                } else {
+                    self.video[to].clips.push(clip);
+                    self.video[to].sort();
+                }
+                if from.index == 0 {
+                    self.video[0].pack();
+                }
+            }
+            TrackKind::Audio => {
+                let Some(clip) = self.audio[from.index].get(id).cloned() else { return false };
+                self.audio[from.index].remove(&[id], false);
+                self.audio[to].clips.push(clip);
+                self.audio[to].sort();
+            }
+            TrackKind::Text => {
+                let Some(clip) = self.text[from.index].get(id).cloned() else { return false };
+                self.text[from.index].remove(&[id], false);
+                self.text[to].clips.push(clip);
+                self.text[to].sort();
+            }
+        }
+        true
+    }
+
+    /// Settles clip `sel` where an edit left it: the main track closes up around it, any
+    /// other track makes room for it by overwriting what is under it.
+    pub fn settle_clip(&mut self, sel: Selection) {
+        let Some(at) = self.track_of(sel) else { return };
+        let (min, mut next) = (self.frame(), self.next_id);
+        match at.kind {
+            TrackKind::Video if at.index == 0 => self.video[0].pack(),
+            TrackKind::Video => self.video[at.index].overwrite(sel.id(), min, &mut next),
+            TrackKind::Audio => self.audio[at.index].overwrite(sel.id(), min, &mut next),
+            TrackKind::Text => self.text[at.index].overwrite(sel.id(), min, &mut next),
+        }
+        self.next_id = next;
+    }
+
+    /// Removes the clips in `sel`. With `ripple`, each track closes the gaps they leave;
+    /// the main track always does.
+    pub fn delete(&mut self, sel: &[Selection], ripple: bool) -> bool {
+        let ids: Vec<u64> = sel.iter().map(|s| s.id()).collect();
+        let mut done = false;
+        for (i, track) in self.video.iter_mut().enumerate() {
+            done |= track.remove(&ids, ripple || i == 0);
+        }
+        for track in &mut self.audio {
+            done |= track.remove(&ids, ripple);
+        }
+        for track in &mut self.text {
+            done |= track.remove(&ids, ripple);
+        }
+        done
+    }
+
+    pub fn split(&mut self, sel: Selection, at: Ticks) -> bool {
+        let id = sel.id();
+        let new_id = self.next_id;
+        let done = match sel.kind() {
+            TrackKind::Video => self.video.iter_mut().any(|t| t.split(id, at, new_id)),
+            TrackKind::Audio => self.audio.iter_mut().any(|t| t.split(id, at, new_id)),
+            TrackKind::Text => self.text.iter_mut().any(|t| t.split(id, at, new_id)),
+        };
+        if done {
+            self.next_id += 1;
+        }
+        done
+    }
+
+    /// Points every use of `from` at `to`, a file that took its place.
+    pub fn relink(&mut self, from: &Path, to: &Path) {
+        let name = to.file_name().map_or_else(|| "Media".to_owned(), |n| n.to_string_lossy().into_owned());
+        for asset in self.media.iter_mut().filter(|m| m.path == from) {
+            asset.path = to.to_path_buf();
+            asset.name = name.clone();
+        }
+        for track in &mut self.video {
+            for clip in track.clips.iter_mut().filter(|c| c.path == from) {
+                clip.path = to.to_path_buf();
+                clip.name = name.clone();
+            }
+        }
+        for track in &mut self.audio {
+            for clip in track.clips.iter_mut().filter(|c| c.path == from) {
+                clip.path = to.to_path_buf();
+                clip.name = format!("{name} (Audio)");
+            }
+        }
+    }
+
+    /// Moves the timeline to another frame rate, every clip onto its frames.
+    pub fn adopt(&mut self, rate: Rate) {
+        if rate == self.rate {
+            return;
+        }
+        self.rate = rate;
+        each_track!(self, |track| {
+            for clip in &mut track.clips {
+                let span = clip.span();
+                clip.set_span(Span { start: rate.snap(span.start), len: rate.floor(span.len).max(rate.frame()), ..span });
+            }
+            track.sort();
+        });
+        self.video[0].pack();
+    }
+
+    /// Makes the doc whole after it was read from a file: a known frame rate, the tracks
+    /// there must be, clips in order, and none overlapping another on its track.
+    pub fn repair(&mut self) {
+        if !Rate::STANDARD.contains(&self.rate) {
+            self.rate = Rate::nearest(self.rate.fps() as f32);
+        }
+        if self.video.is_empty() {
+            let id = self.alloc_id();
+            self.video.push(Track::new(id));
+        }
+        if self.audio.is_empty() {
+            let id = self.alloc_id();
+            self.audio.push(Track::new(id));
+        }
+        if self.text.is_empty() {
+            let id = self.alloc_id();
+            self.text.push(Track::new(id));
+        }
+        self.video[0].pack();
+        let mut next = self.next_id;
+        spread_overlaps(&mut self.video, 1, &mut next);
+        spread_overlaps(&mut self.audio, 0, &mut next);
+        spread_overlaps(&mut self.text, 0, &mut next);
+        self.next_id = next;
+    }
+}
+
+/// Moves each clip that overlaps an earlier one on its track, from track `from` on, to
+/// the first track above where it fits.
+fn spread_overlaps<C: Clip>(tracks: &mut Vec<Track<C>>, from: usize, next_id: &mut u64) {
+    let mut i = from;
+    while i < tracks.len() {
+        tracks[i].sort();
+        let mut kept: Vec<C> = Vec::new();
+        let mut moved = Vec::new();
+        for clip in std::mem::take(&mut tracks[i].clips) {
+            if kept.last().is_some_and(|last| last.span().end() > clip.span().start) {
+                moved.push(clip);
+            } else {
+                kept.push(clip);
+            }
+        }
+        tracks[i].clips = kept;
+        if !moved.is_empty() {
+            if i + 1 == tracks.len() {
+                tracks.push(Track::new(*next_id));
+                *next_id += 1;
+            }
+            tracks[i + 1].clips.extend(moved);
+        }
+        i += 1;
+    }
+}
+
+/// Turns the doc of a version 1 project file, three lists of clips, into tracks. A main
+/// track with gaps in it becomes V2 over an empty main track, so nothing moves in time.
+pub fn migrate_v1(doc: &mut serde_json::Value) {
+    let mut next = doc["next_id"].as_u64().unwrap_or(1);
+    let mut track = |clips: serde_json::Value| {
+        let clips = if clips.is_array() { clips } else { serde_json::json!([]) };
+        let id = next;
+        next += 1;
+        serde_json::json!({ "id": id, "clips": clips })
+    };
+    let video = doc["video_clips"].take();
+    let packed = video.as_array().is_none_or(|clips| {
+        let mut spans: Vec<(i64, i64)> = clips.iter().map(|c| (c["timeline_start"].as_i64().unwrap_or(0), c["duration"].as_i64().unwrap_or(0))).collect();
+        spans.sort();
+        spans.iter().try_fold(0, |at, &(start, len)| (start == at).then_some(at + len)).is_some()
+    });
+    let video = if packed { vec![track(video)] } else { vec![track(serde_json::json!([])), track(video)] };
+    let audio = track(doc["audio_clips"].take());
+    let text = track(doc["text_clips"].take());
+    if let Some(map) = doc.as_object_mut() {
+        for old in ["video_clips", "audio_clips", "text_clips"] {
+            map.remove(old);
+        }
+        map.insert("video".to_owned(), serde_json::Value::Array(video));
+        map.insert("audio".to_owned(), serde_json::json!([audio]));
+        map.insert("text".to_owned(), serde_json::json!([text]));
+        map.insert("next_id".to_owned(), next.into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(secs: f64) -> Ticks {
+        ticks(secs)
+    }
+
+    fn text(id: u64, start: f64, len: f64) -> TextClip {
+        TextClip { id, timeline_start: s(start), duration: s(len), overlay: TextOverlay::default() }
+    }
+
+    fn spans(track: &Track<TextClip>) -> Vec<(u64, Ticks, Ticks)> {
+        track.clips.iter().map(|c| (c.id, c.timeline_start, c.duration)).collect()
+    }
+
+    #[test]
+    fn every_common_rate_has_a_whole_number_of_ticks_a_frame() {
+        for rate in Rate::STANDARD {
+            assert_eq!(rate.frame() * rate.num as Ticks, SECOND * rate.den as Ticks, "{rate:?}");
+        }
+        let ntsc = Rate { num: 30000, den: 1001 };
+        assert_eq!(ntsc.snap(ntsc.frame() * 3 + ntsc.frame() / 3), ntsc.frame() * 3);
+        assert_eq!(ntsc.snap(ntsc.frame() * 3 - ntsc.frame() / 3), ntsc.frame() * 3);
+        assert_eq!(Rate::nearest(29.97), ntsc);
+        assert_eq!(Rate::nearest(59.94), Rate { num: 60000, den: 1001 });
+        assert_eq!(Rate::nearest(25.0), Rate { num: 25, den: 1 });
+    }
+
+    #[test]
+    fn drags_land_on_frames_and_stay_inside_the_source() {
+        let rate = Rate::default();
+        let frame = rate.frame();
+        let from = Span { start: s(2.0), source: s(1.0), len: s(3.0) };
+        let moved = dragged(Edge::Body, from, s(0.51), rate, Some(s(10.0)));
+        assert_eq!(moved.start % frame, 0);
+        assert_eq!(moved.start, rate.snap(s(2.51)));
+        assert_eq!(dragged(Edge::Body, from, -s(5.0), rate, Some(s(10.0))).start, 0);
+        assert_eq!(dragged(Edge::Left, from, -s(4.0), rate, Some(s(10.0))), Span { start: s(1.0), source: 0, len: s(4.0) });
+        assert_eq!(dragged(Edge::Left, from, s(9.0), rate, Some(s(10.0))).len, frame);
+        assert_eq!(dragged(Edge::Right, from, s(20.0), rate, Some(s(10.0))).len, s(9.0));
+        assert_eq!(dragged(Edge::Right, from, -s(20.0), rate, Some(s(10.0))).len, frame);
+        assert_eq!(dragged(Edge::Left, from, -s(1.0), rate, None), Span { start: s(1.0), source: s(1.0), len: s(4.0) });
+    }
+
+    #[test]
+    fn an_edge_snaps_to_the_nearest_target_within_reach() {
+        let targets = [0, s(2.0), s(2.2), s(5.0)];
+        assert_eq!(snap_near(s(2.15), &targets, s(0.1)), Some(s(2.2)));
+        assert_eq!(snap_near(s(3.0), &targets, s(0.1)), None);
+    }
+
+    #[test]
+    fn overwriting_cuts_splits_or_removes_what_is_under() {
+        let mut track = Track { id: 1, hidden: false, muted: false, clips: vec![text(1, 0.0, 4.0), text(2, 4.0, 2.0), text(3, 6.0, 4.0)] };
+        track.clips.push(text(9, 1.0, 6.0));
+        let mut next = 10;
+        track.overwrite(9, s(0.1), &mut next);
+        assert_eq!(spans(&track), [(1, 0, s(1.0)), (9, s(1.0), s(6.0)), (3, s(7.0), s(3.0))]);
+
+        track.clips.push(text(8, 8.0, 1.0));
+        track.overwrite(8, s(0.1), &mut next);
+        assert_eq!(spans(&track), [(1, 0, s(1.0)), (9, s(1.0), s(6.0)), (3, s(7.0), s(1.0)), (8, s(8.0), s(1.0)), (10, s(9.0), s(1.0))]);
+        assert_eq!(next, 11);
+    }
+
+    #[test]
+    fn the_main_track_closes_up_and_reorders_by_the_middle() {
+        let mut track = Track { id: 1, hidden: false, muted: false, clips: vec![text(1, 0.0, 2.0), text(2, 5.0, 3.0)] };
+        track.pack();
+        assert_eq!(spans(&track), [(1, 0, s(2.0)), (2, s(2.0), s(3.0))]);
+        track.insert_packed(text(3, 0.0, 1.0), s(0.5));
+        assert_eq!(spans(&track), [(3, 0, s(1.0)), (1, s(1.0), s(2.0)), (2, s(3.0), s(3.0))]);
+        assert!(track.move_packed(3, s(5.0)));
+        assert_eq!(spans(&track), [(1, 0, s(2.0)), (2, s(2.0), s(3.0)), (3, s(5.0), s(1.0))]);
+        assert!(!track.move_packed(3, s(5.9)));
+    }
+
+    #[test]
+    fn a_ripple_delete_closes_the_gap_on_its_track_only() {
+        let mut doc = Doc::default();
+        doc.text[0].clips = vec![text(10, 0.0, 2.0), text(11, 3.0, 2.0), text(12, 6.0, 1.0)];
+        assert!(doc.delete(&[Selection::Text(11)], true));
+        assert_eq!(spans(&doc.text[0]), [(10, 0, s(2.0)), (12, s(4.0), s(1.0))]);
+        assert!(doc.delete(&[Selection::Text(10)], false));
+        assert_eq!(spans(&doc.text[0]), [(12, s(4.0), s(1.0))]);
+    }
+
+    #[test]
+    fn tracks_are_added_and_only_empty_ones_removed() {
+        let mut doc = Doc::default();
+        let v2 = doc.add_track(TrackKind::Video);
+        assert_eq!(v2, TrackRef { kind: TrackKind::Video, index: 1 });
+        assert_eq!(v2.name(), "V2");
+        assert!(!doc.remove_track(TrackRef::MAIN));
+        assert!(!doc.remove_track(TrackRef { kind: TrackKind::Audio, index: 0 }), "the last audio track stays");
+        doc.text[0].clips.push(text(20, 0.0, 1.0));
+        assert_eq!(doc.free_track(TrackKind::Text, 0, s(0.5), s(1.0)), 1);
+        assert!(!doc.remove_track(TrackRef { kind: TrackKind::Text, index: 0 }), "a track with clips stays");
+        assert!(doc.remove_track(TrackRef { kind: TrackKind::Text, index: 1 }));
+        assert!(doc.remove_track(v2));
+        assert_eq!((doc.video.len(), doc.text.len()), (1, 1));
+    }
+
+    #[test]
+    fn relinking_points_every_use_at_the_new_file() {
+        let mut doc = Doc::default();
+        let old = PathBuf::from("D:\\Old\\a.mp4");
+        doc.media.push(MediaAsset { id: 5, path: old.clone(), name: "a.mp4".into(), kind: MediaKind::Video, duration: s(4.0), size: (1920, 1080), fps: 30.0, has_audio: true });
+        doc.audio[0].clips.push(AudioClip { id: 6, path: old.clone(), name: "a.mp4 (Audio)".into(), timeline_start: 0, source_start: 0, duration: s(4.0), max_source_duration: s(4.0), volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0 });
+        doc.relink(&old, Path::new("E:\\New\\b.mp4"));
+        assert_eq!((doc.media[0].path.as_path(), doc.media[0].name.as_str()), (Path::new("E:\\New\\b.mp4"), "b.mp4"));
+        assert_eq!(doc.audio[0].clips[0].path, PathBuf::from("E:\\New\\b.mp4"));
+    }
+
+    #[test]
+    fn a_version_1_doc_becomes_tracks_without_moving_anything() {
+        let clip = |start: i64, len: i64| serde_json::json!({ "timeline_start": start, "duration": len });
+        let mut packed = serde_json::json!({ "next_id": 7, "video_clips": [clip(0, 5), clip(5, 5)], "audio_clips": [clip(0, 4), clip(2, 4)], "text_clips": [] });
+        migrate_v1(&mut packed);
+        assert_eq!(packed["video"].as_array().unwrap().len(), 1);
+        assert_eq!(packed["video"][0]["clips"].as_array().unwrap().len(), 2);
+        assert_eq!((packed["audio"][0]["id"].as_u64(), packed["next_id"].as_u64()), (Some(8), Some(10)));
+        assert!(packed.get("video_clips").is_none());
+
+        let mut gapped = serde_json::json!({ "next_id": 1, "video_clips": [clip(3, 5)], "audio_clips": [], "text_clips": [] });
+        migrate_v1(&mut gapped);
+        assert_eq!(gapped["video"][0]["clips"].as_array().unwrap().len(), 0);
+        assert_eq!(gapped["video"][1]["clips"][0]["timeline_start"], 3);
+    }
+
+    #[test]
+    fn repair_moves_overlapping_clips_to_a_track_of_their_own() {
+        let mut doc = Doc::default();
+        doc.text[0].clips = vec![text(10, 0.0, 4.0), text(11, 2.0, 4.0), text(12, 5.0, 1.0)];
+        doc.rate = Rate { num: 30000, den: 0 };
+        doc.repair();
+        assert!(Rate::STANDARD.contains(&doc.rate));
+        assert_eq!(spans(&doc.text[0]).iter().map(|c| c.0).collect::<Vec<_>>(), [10, 12]);
+        assert_eq!(spans(&doc.text[1]).iter().map(|c| c.0).collect::<Vec<_>>(), [11]);
+    }
+}

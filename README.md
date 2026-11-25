@@ -12,15 +12,19 @@ Library, which gains an "Open in Kaleido Suite" button in its next release.
 ## Features
 
 - **Projects.** Several at once, one tab each, each with its own media bin, timeline,
-  playhead and export settings. Projects are not saved yet: closing Kaleido Suite
-  loses them.
+  playhead and export settings. Projects save themselves within a second of a change,
+  the tabs open at closing come back at the next start, and the Projects window opens
+  the others. Undo and redo (Ctrl+Z, Ctrl+Shift+Z) go back 200 steps.
 - **Media bin.** Videos, photos and audio picked from the PC, with a thumbnail for
   each. Files given on the command line or by a second start of Kaleido Suite go into
   the open project's bin, and so will those from Kaleido's "Open in Kaleido Suite"
   once a Kaleido release has that button.
-- **Timeline.** Three tracks: text (T1), video and photo (V1) and detached audio (A1).
-  Drag media onto it, move a clip, trim either edge, split at the playhead (S), detach
-  a video's sound onto A1, delete (Del), and zoom.
+- **Timeline.** Any number of video, audio and text tracks, with a magnetic main
+  track (V1) and overlays above it. Edits land on the timeline's frames. Drag media
+  onto a track, move clips in time and between tracks, trim either edge, with
+  snapping; select several (Ctrl+click), split at the playhead (S), detach a video's
+  sound, delete (Del) or ripple delete (Shift+Del), and zoom. Files that moved are
+  relinked from the media bin.
 - **Preview** with sound, played in step with the sound's own clock (Space plays and
   pauses). The frame under the playhead can be saved as a PNG.
 - **Colour.** Brightness, contrast, saturation, temperature and exposure for each

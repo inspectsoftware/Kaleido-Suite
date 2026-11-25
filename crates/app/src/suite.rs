@@ -2,11 +2,10 @@
 //! Media bin, live Preview, Inspector (Color, Effects, Text, Audio), multi-track Timeline,
 //! and Export dialog.
 use crate::{
+    doc::{Clip, Doc, Edge, MediaKind, Selection, Span, Ticks, TrackKind, TrackRef, dragged, secs, snap_near, ticks},
     kit::*,
     state::{Action, State},
-    suite_state::{
-        BitratePreset, Edge, FORMATS, FRAME_RATES, InspectorTab, MediaKind, RESOLUTIONS, Selection, Span, SuiteState, Ticks, dragged, free_path, saved_projects, secs, ticks,
-    },
+    suite_state::{BitratePreset, Drag, FORMATS, FRAME_RATES, InspectorTab, RESOLUTIONS, SuiteState, free_path, saved_projects},
     win,
 };
 use eframe::egui::*;
@@ -19,7 +18,7 @@ use kaleido_suite_media::{
     play::{AudioClock, AudioClockState, AudioPlayer},
 };
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc,
@@ -282,8 +281,10 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
                     s.suite.thumbs.insert(path.clone(), make_tex("suite-thumb", pic));
                 }
                 if !found {
+                    s.suite.missing.insert(path);
                     continue;
                 }
+                s.suite.missing.remove(&path);
                 let length = duration.map(|d| ticks(d as f64));
                 for proj in &mut s.suite.projects {
                     proj.learn_file(&path, length, size, fps, has_audio);
@@ -416,7 +417,13 @@ pub fn show(ui: &mut Ui, area: Rect, s: &mut State) {
             s.say("Clip split at playhead", false);
         }
         if plain(Key::Delete) || plain(Key::Backspace) {
-            s.suite.delete_selected();
+            s.suite.delete_selected(false);
+        }
+        if ui.input(|i| i.modifiers.shift_only() && (i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace))) {
+            s.suite.delete_selected(true);
+        }
+        if command(Key::A, false) {
+            s.suite.project_mut().select_all();
         }
         if plain(Key::ArrowLeft) {
             s.suite.step(-1);
@@ -769,6 +776,7 @@ fn media_bin(ui: &mut Ui, r: Rect, s: &mut State) {
     let mut child = ui.new_child(UiBuilder::new().max_rect(list_r));
     child.spacing_mut().item_spacing.y = 4.0;
     let mut remove_id = None;
+    let mut relink_id = None;
     let mut double_clicked_id = None;
     let mut drag_started_id = None;
     let faded = ScrollArea::vertical().id_salt("suite-media-scroll").auto_shrink(false).show(&mut child, |ui| {
@@ -804,12 +812,20 @@ fn media_bin(ui: &mut Ui, r: Rect, s: &mut State) {
             let text_x = thumb_r.right() + 8.0;
             let text_w_avail = (row_r.right() - text_x - 24.0).max(20.0);
             p.text(pos2(text_x, row_r.top() + 18.0), Align2::LEFT_CENTER, elide(ui, &asset.name, sb(12.5), text_w_avail), sb(12.5), TEXT);
+            let missing = s.suite.missing.contains(&asset.path);
             let meta = match asset.kind {
+                _ if missing => "Missing: relink it".to_owned(),
                 MediaKind::Photo => format!("Photo · {}×{}", asset.size.0, asset.size.1),
                 MediaKind::Video => format!("Video · {}", clock(asset.duration)),
                 MediaKind::Audio => format!("Audio · {}", clock(asset.duration)),
             };
-            p.text(pos2(text_x, row_r.top() + 37.0), Align2::LEFT_CENTER, elide(ui, &meta, f(11.5), text_w_avail), f(11.5), DIM);
+            p.text(pos2(text_x, row_r.top() + 37.0), Align2::LEFT_CENTER, elide(ui, &meta, f(11.5), text_w_avail), f(11.5), if missing { ACCENT } else { DIM });
+            if missing {
+                let link_r = Rect::from_min_size(pos2(row_r.right() - 28.0, row_r.bottom() - 28.0), vec2(24.0, 24.0));
+                if icon_button(ui, link_r, ("relink", asset.id), ico::LINK).on_hover_text("Find this file where it is now").clicked() {
+                    relink_id = Some(asset.id);
+                }
+            }
 
             if resp.drag_started() {
                 drag_started_id = Some(asset.id);
@@ -826,6 +842,9 @@ fn media_bin(ui: &mut Ui, r: Rect, s: &mut State) {
     if let Some(id) = remove_id {
         s.suite.remove_media(id);
     }
+    if let Some(id) = relink_id {
+        s.actions.push(Action::Relink(id));
+    }
     if let Some(id) = double_clicked_id {
         s.suite.add_asset_to_timeline(id, None);
     }
@@ -840,8 +859,8 @@ fn preview_panel(ui: &mut Ui, r: Rect, s: &mut State) {
     let p = ui.painter();
     p.rect_filled(view, R - 2.0, Color32::BLACK);
 
-    let proj_empty = s.suite.project().doc.video_clips.is_empty() && s.suite.project().doc.text_clips.is_empty();
-    let audio_only = proj_empty && !s.suite.project().doc.audio_clips.is_empty();
+    let proj_empty = s.suite.project().doc.video_clips().next().is_none() && s.suite.project().doc.text_clips().next().is_none();
+    let audio_only = proj_empty && s.suite.project().doc.audio_clips().next().is_some();
 
     if proj_empty && !audio_only {
         p.text(view.center(), Align2::CENTER_CENTER, "Drag media onto the timeline to begin editing", f(13.5), FAINT);
@@ -853,10 +872,10 @@ fn preview_panel(ui: &mut Ui, r: Rect, s: &mut State) {
         p.galley(view.center() - text.size() / 2.0, text, DIM);
     } else if let Some(tex) = &s.suite.preview {
         let shown = picture(ui, view.shrink(2.0), tex, 0.0);
-        if let Some(Selection::Text(tid)) = s.suite.project().selected {
+        if let Some(Selection::Text(tid)) = s.suite.project().selected() {
             let drag_resp = ui.interact(shown, ui.scope_id().with("suite-text-drag"), Sense::drag());
             if let (true, Some(pos)) = (drag_resp.dragged(), drag_resp.interact_pointer_pos()) {
-                if let Some(tc) = s.suite.project_mut().doc.text_clips.iter_mut().find(|c| c.id == tid) {
+                if let Some(tc) = s.suite.project_mut().doc.text_clip_mut(tid) {
                     tc.overlay.x = ((pos.x - shown.left()) / shown.width().max(1.0)).clamp(0.05, 0.95);
                     tc.overlay.y = ((pos.y - shown.top()) / shown.height().max(1.0)).clamp(0.05, 0.95);
                     s.suite.mark_dirty();
@@ -893,7 +912,7 @@ fn preview_panel(ui: &mut Ui, r: Rect, s: &mut State) {
 
 /// Top-right tile: Inspector for the selected Video/Photo, Text, or Audio clip.
 fn inspector_panel(ui: &mut Ui, r: Rect, s: &mut State) {
-    let sel = s.suite.project().selected;
+    let sel = s.suite.project().selected();
     let title = match sel {
         Some(Selection::Video(_)) => "Clip Inspector",
         Some(Selection::Text(_)) => "Text Inspector",
@@ -954,7 +973,7 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     let mut want_detach = false;
 
     let tab = s.suite.project().inspector_tab;
-    let Some(clip) = s.suite.project_mut().doc.video_clips.iter_mut().find(|c| c.id == id) else { return };
+    let Some(clip) = s.suite.project_mut().doc.video_clip_mut(id) else { return };
     let mut child = ui.new_child(UiBuilder::new().max_rect(body));
     child.spacing_mut().item_spacing.y = 4.0;
     let faded = ScrollArea::vertical().id_salt("suite-insp-scroll").auto_shrink(false).show(&mut child, |ui| {
@@ -999,7 +1018,7 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
                 }
             } else {
                 let (nr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-                ui.painter().text(nr.left_center(), Align2::LEFT_CENTER, "Audio detached (see A1 track)", f(12.0), DIM);
+                ui.painter().text(nr.left_center(), Align2::LEFT_CENTER, "Its sound is on an audio track", f(12.0), DIM);
             }
         }
     });
@@ -1009,14 +1028,14 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
         s.suite.mark_dirty();
     }
     if want_detach && s.suite.detach_audio() {
-        s.say("Audio detached to A1 track", false);
+        s.say("Sound detached onto an audio track", false);
     }
 }
 
 fn text_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     let mut dirty = false;
     let body = Rect::from_min_max(inner.min, pos2(inner.right() - 6.0, inner.bottom()));
-    let Some(tc) = s.suite.project_mut().doc.text_clips.iter_mut().find(|c| c.id == id) else { return };
+    let Some(tc) = s.suite.project_mut().doc.text_clip_mut(id) else { return };
     let mut child = ui.new_child(UiBuilder::new().max_rect(body));
     child.spacing_mut().item_spacing.y = 6.0;
     let faded = ScrollArea::vertical().id_salt("suite-text-insp").auto_shrink(false).show(&mut child, |ui| {
@@ -1105,7 +1124,7 @@ fn text_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
 
 fn audio_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     let mut dirty = false;
-    let Some(ac) = s.suite.project_mut().doc.audio_clips.iter_mut().find(|c| c.id == id) else { return };
+    let Some(ac) = s.suite.project_mut().doc.audio_clip_mut(id) else { return };
     let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
     child.spacing_mut().item_spacing.y = 6.0;
     dirty |= slider_row(&mut child, "a-vol", "Volume", &mut ac.volume, 0.0, 2.0, |v| format!("{:.0}%", v * 100.0));
@@ -1117,44 +1136,108 @@ fn audio_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     }
 }
 
-/// Bottom tile: Multi-track Timeline (T1 Text, V1 Video/Photo, A1 Audio).
-fn timeline_panel(ui: &mut Ui, r: Rect, s: &mut State) {
-    card(ui, r, PANEL);
-    let inner = r.shrink(8.0);
+const TRACK_H: f32 = 38.0;
+const TRACK_GAP: f32 = 2.0;
+const HEAD_W: f32 = 112.0;
+const RULER_H: f32 = 22.0;
+const SNAP_PX: f32 = 8.0;
 
-    let bar = Rect::from_min_size(inner.min, vec2(inner.width(), 30.0));
+fn lane_order(doc: &Doc) -> Vec<TrackRef> {
+    let refs = |kind, count: usize| (0..count).map(move |index| TrackRef { kind, index });
+    refs(TrackKind::Text, doc.text.len()).rev().chain(refs(TrackKind::Video, doc.video.len()).rev()).chain(refs(TrackKind::Audio, doc.audio.len())).collect()
+}
+
+fn lane_y(top: f32, lane: usize) -> f32 {
+    top + lane as f32 * (TRACK_H + TRACK_GAP)
+}
+
+fn lane_at(top: f32, y: f32) -> Option<usize> {
+    let lane = ((y - top) / (TRACK_H + TRACK_GAP)).floor();
+    (lane >= 0.0).then_some(lane as usize)
+}
+
+struct ClipView {
+    sel: Selection,
+    span: Span,
+    label: String,
+    fill: Color32,
+    missing: bool,
+}
+
+fn clip_views(doc: &Doc, lane: TrackRef, missing: &HashSet<PathBuf>, shown: impl Fn(Span, u64) -> bool) -> Vec<ClipView> {
+    match lane.kind {
+        TrackKind::Video => doc.video[lane.index]
+            .clips
+            .iter()
+            .filter(|c| shown(c.span(), c.id))
+            .map(|c| ClipView {
+                sel: Selection::Video(c.id),
+                span: c.span(),
+                label: format!("{}{}", c.name, if !c.is_photo && !c.audio_linked { " · no sound" } else { "" }),
+                fill: if c.is_photo { Color32::from_rgb(52, 64, 82) } else { Color32::from_rgb(56, 56, 62) },
+                missing: missing.contains(&c.path),
+            })
+            .collect(),
+        TrackKind::Audio => doc.audio[lane.index]
+            .clips
+            .iter()
+            .filter(|c| shown(c.span(), c.id))
+            .map(|c| ClipView {
+                sel: Selection::Audio(c.id),
+                span: c.span(),
+                label: c.name.clone(),
+                fill: if c.muted { Color32::from_rgb(44, 44, 44) } else { Color32::from_rgb(36, 74, 68) },
+                missing: missing.contains(&c.path),
+            })
+            .collect(),
+        TrackKind::Text => doc.text[lane.index]
+            .clips
+            .iter()
+            .filter(|c| shown(c.span(), c.id))
+            .map(|c| ClipView { sel: Selection::Text(c.id), span: c.span(), label: format!("T: {}", c.overlay.text.lines().next().unwrap_or("Text")), fill: Color32::from_rgb(88, 56, 46), missing: false })
+            .collect(),
+    }
+}
+
+fn timeline_bar(ui: &mut Ui, bar: Rect, s: &mut State) {
     let mut row = Row(bar);
     if button(ui, row.left(button_w(ui, ico::CUT, "Split", false)), "tl-split", ico::CUT, "Split", false, Kind::Plain)
-        .on_hover_text("Split selected clip at playhead (S)")
+        .on_hover_text("Split the selected clips, or the picture under the playhead, at the playhead (S)")
         .clicked()
     {
         if s.suite.split_at_playhead() {
-            s.say("Split clip at playhead", false);
+            s.say("Split at the playhead", false);
         } else {
-            s.say("Move playhead inside a clip to split it", true);
+            s.say("Move the playhead inside a clip to split it", true);
         }
     }
     if button(ui, row.left(button_w(ui, ico::MUSIC, "Detach audio", false)), "tl-detach", ico::MUSIC, "Detach audio", false, Kind::Plain)
-        .on_hover_text("Split audio from selected video clip onto the A1 track")
+        .on_hover_text("Move the selected video clip's sound onto an audio track")
         .clicked()
     {
         if s.suite.detach_audio() {
-            s.say("Audio detached to A1 track", false);
+            s.say("Sound detached onto an audio track", false);
         } else {
-            s.say("Select a video clip with linked audio first", true);
+            s.say("Select a video clip with sound first", true);
         }
     }
     if button(ui, row.left(button_w(ui, ico::TEXT, "Add text", false)), "tl-text", ico::TEXT, "Add text", false, Kind::Plain)
-        .on_hover_text("Add a text overlay at the playhead")
+        .on_hover_text("Add a text clip at the playhead")
         .clicked()
     {
         s.suite.add_text_clip();
     }
     if button(ui, row.left(button_w(ui, ico::DELETE, "Delete", false)), "tl-del", ico::DELETE, "Delete", false, Kind::Ghost)
-        .on_hover_text("Delete selected clip (Del)")
+        .on_hover_text("Delete the selected clips (Del)")
         .clicked()
     {
-        s.suite.delete_selected();
+        s.suite.delete_selected(false);
+    }
+    if button(ui, row.left(button_w(ui, ico::DELETE, "Ripple delete", false)), "tl-ripple", ico::DELETE, "Ripple delete", false, Kind::Ghost)
+        .on_hover_text("Delete the selected clips and close the gaps they leave (Shift+Del)")
+        .clicked()
+    {
+        s.suite.delete_selected(true);
     }
 
     let zoom_r = row.right(120.0);
@@ -1162,6 +1245,26 @@ fn timeline_panel(ui: &mut Ui, r: Rect, s: &mut State) {
     if let Some(z) = slider(ui, zoom_r, "tl-zoom", s.suite.project().zoom, 20.0, 240.0) {
         s.suite.project_mut().zoom = z;
     }
+    row.right(10.0);
+    let snap_r = row.right(40.0);
+    let snap_r = Rect::from_center_size(snap_r.center(), vec2(40.0, 20.0));
+    if toggle(ui, snap_r, "tl-snap", s.suite.snapping) {
+        s.suite.snapping = !s.suite.snapping;
+    }
+    ui.painter().text(row.right(40.0).right_center(), Align2::RIGHT_CENTER, "Snap", f(12.0), DIM);
+    row.right(6.0);
+    let track_r = row.right(button_w(ui, ico::PLUS, "Track", true));
+    let add = button(ui, track_r, "tl-add-track", ico::PLUS, "Track", true, Kind::Plain).on_hover_text("Add a video, audio or text track");
+    if let Some(pick) = popup(ui, &add, track_r, &["Video track", "Audio track", "Text track"], usize::MAX) {
+        s.suite.add_track([TrackKind::Video, TrackKind::Audio, TrackKind::Text][pick]);
+    }
+}
+
+fn timeline_panel(ui: &mut Ui, r: Rect, s: &mut State) {
+    card(ui, r, PANEL);
+    let inner = r.shrink(8.0);
+    let bar = Rect::from_min_size(inner.min, vec2(inner.width(), 30.0));
+    timeline_bar(ui, bar, s);
 
     if ui.rect_contains_pointer(r) {
         let zoom_delta = ui.input(|i| i.zoom_delta());
@@ -1172,128 +1275,295 @@ fn timeline_panel(ui: &mut Ui, r: Rect, s: &mut State) {
     }
 
     let body = Rect::from_min_max(pos2(inner.left(), bar.bottom() + 6.0), inner.max);
-    let label_w = 68.0;
-    let tracks_rect = Rect::from_min_max(pos2(body.left() + label_w, body.top()), body.max);
-    let ruler_h = 22.0;
-    let track_h = ((body.height() - ruler_h - 8.0) / 3.0).clamp(32.0, 48.0);
+    let ruler_r = Rect::from_min_max(pos2(body.left() + HEAD_W, body.top()), pos2(body.right(), body.top() + RULER_H));
+    let lanes_r = Rect::from_min_max(pos2(ruler_r.left(), ruler_r.bottom() + 4.0), body.max);
+    let heads_r = Rect::from_min_max(pos2(body.left(), lanes_r.top()), pos2(body.left() + HEAD_W - 4.0, body.bottom()));
 
-    let p = ui.painter();
-    for (idx, name) in [(0, "T1 Text"), (1, "V1 Video"), (2, "A1 Audio")] {
-        let ty = body.top() + ruler_h + 4.0 + idx as f32 * (track_h + 2.0);
-        let lr = Rect::from_min_size(pos2(body.left(), ty), vec2(label_w - 4.0, track_h));
-        card(ui, lr, INSET);
-        p.text(lr.center(), Align2::CENTER_CENTER, name, sb(11.0), DIM);
-    }
-
+    let order = lane_order(&s.suite.project().doc);
     let zoom = s.suite.project().zoom;
     let total_secs = (secs(s.suite.duration()) + 10.0).max(20.0);
-    let canvas_w = (total_secs * zoom).max(tracks_rect.width());
+    let canvas_size = vec2((total_secs * zoom).max(lanes_r.width()), (lane_y(0.0, order.len()) - TRACK_GAP).max(lanes_r.height()));
 
-    let mut scroll_ui = ui.new_child(UiBuilder::new().max_rect(tracks_rect));
-    let scroll_out = ScrollArea::horizontal().id_salt("suite-tl-scroll").auto_shrink(false).show(&mut scroll_ui, |ui| {
-        let (canvas, _) = ui.allocate_exact_size(vec2(canvas_w, body.height()), Sense::hover());
-        let p = ui.painter();
-        card(ui, canvas, SUNK);
-
-        let ruler = Rect::from_min_size(canvas.min, vec2(canvas.width(), ruler_h));
-        p.rect_filled(ruler, 0.0, INSET);
-        let ruler_resp = ui.interact(ruler, ui.scope_id().with("tl-ruler"), Sense::click_and_drag());
-        let step_secs = if zoom >= 100.0 { 1.0 } else if zoom >= 45.0 { 2.0 } else { 5.0 };
-        let mut sec = 0.0f32;
-        while sec <= total_secs {
-            let x = canvas.left() + sec * zoom;
-            p.vline(x, (ruler.bottom() - 6.0)..=ruler.bottom(), Stroke::new(1.0, LINE));
-            p.text(pos2(x + 3.0, ruler.center().y - 1.0), Align2::LEFT_CENTER, mmss(sec as u32), f(10.5), DIM);
-            sec += step_secs;
+    let mut lanes_ui = ui.new_child(UiBuilder::new().max_rect(lanes_r));
+    let scrolled = ScrollArea::both().id_salt("suite-tl-scroll").auto_shrink(false).show(&mut lanes_ui, |ui| {
+        let (canvas, _) = ui.allocate_exact_size(canvas_size, Sense::hover());
+        ui.painter().rect_filled(canvas, 0.0, SUNK);
+        let bg = ui.interact(canvas, ui.scope_id().with("tl-bg"), Sense::click_and_drag());
+        for lane in 0..order.len() {
+            let y = lane_y(canvas.top(), lane);
+            ui.painter().rect_filled(Rect::from_min_size(pos2(canvas.left(), y), vec2(canvas.width(), TRACK_H)), 2.0, Color32::from_rgb(24, 24, 26));
         }
-
-        let tracks_bg = Rect::from_min_max(pos2(canvas.left(), ruler.bottom()), canvas.max);
-        let bg_resp = ui.interact(tracks_bg, ui.scope_id().with("tl-bg"), Sense::click_and_drag());
-
-        let lane_y = |idx: usize| canvas.top() + ruler_h + 4.0 + idx as f32 * (track_h + 2.0);
-        for idx in 0..3 {
-            let y = lane_y(idx);
-            p.rect_filled(Rect::from_min_size(pos2(canvas.left(), y), vec2(canvas.width(), track_h)), 2.0, Color32::from_rgb(24, 24, 26));
-        }
-
-        draw_text_track(ui, canvas.left(), lane_y(0), track_h, zoom, &mut s.suite);
-        draw_video_track(ui, canvas.left(), lane_y(1), track_h, zoom, &mut s.suite);
-        draw_audio_track(ui, canvas.left(), lane_y(2), track_h, zoom, &mut s.suite);
-
-        let px = canvas.left() + secs(s.suite.project().playhead) * zoom;
-        let head_hit = Rect::from_min_max(pos2(px - 8.0, ruler.top()), pos2(px + 8.0, canvas.bottom()));
-        let head_resp = ui.interact(head_hit, ui.scope_id().with("tl-playhead"), Sense::click_and_drag());
-        if head_resp.hovered() || head_resp.dragged() {
-            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
-        }
-        let scrubbing_now = ruler_resp.dragged() || head_resp.dragged() || bg_resp.dragged();
-        let clicked_now = ruler_resp.clicked() || head_resp.clicked() || bg_resp.clicked();
-        if let Some(pos) = ruler_resp
-            .interact_pointer_pos()
-            .or_else(|| head_resp.interact_pointer_pos())
-            .or_else(|| bg_resp.interact_pointer_pos())
-        {
-            let before = s.suite.project().playhead;
-            s.suite.project_mut().set_playhead(ticks(((pos.x - canvas.left()) / zoom).max(0.0) as f64));
-            if s.suite.project().playhead != before {
-                if s.suite.playing {
-                    s.suite.playing = false;
-                    s.actions.push(Action::StopAudio);
-                }
-                if scrubbing_now {
-                    s.suite.mark_scrub_dirty();
-                } else {
-                    s.suite.mark_dirty();
-                }
-            }
-        }
-        if (s.suite.scrubbing && !scrubbing_now) || (clicked_now && !s.suite.preview_exact) {
-            s.suite.mark_dirty();
-        }
-        s.suite.scrubbing = scrubbing_now;
-
-        let px = canvas.left() + secs(s.suite.project().playhead) * zoom;
-        p.vline(px, canvas.top()..=canvas.bottom(), Stroke::new(1.5, LIT));
-        p.rect_filled(Rect::from_center_size(pos2(px, ruler.bottom() - 3.0), vec2(14.0, 14.0)), 3.0, LIT);
-        canvas
+        lane_clips(ui, canvas, &order, zoom, s);
+        (canvas, bg)
     });
+    fade_scroll(lanes_ui.painter(), &scrolled, PANEL);
+    let (canvas, bg) = scrolled.inner;
+    track_heads(ui, heads_r, lane_y(lanes_r.top(), 0) - scrolled.state.clamped_offset().y, &order, s);
 
-    if let Some(asset_id) = s.suite.dragging_asset {
-        if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
-            if tracks_rect.contains(pos) {
-                ui.painter().rect_stroke(tracks_rect, R, Stroke::new(1.5, LIT), StrokeKind::Inside);
-                if !ui.input(|i| i.pointer.primary_down()) {
-                    let drop_x = pos.x - tracks_rect.left() + scroll_out.state.clamped_offset().x;
-                    let drop_t = ticks((drop_x / zoom).max(0.0) as f64);
-                    let is_audio = s.suite.project().doc.media.iter().find(|m| m.id == asset_id).is_some_and(|m| m.kind == MediaKind::Audio);
-                    let (end, empty) = if is_audio {
-                        (s.suite.audio_end(), s.suite.project().doc.audio_clips.is_empty())
-                    } else {
-                        (s.suite.video_end(), s.suite.project().doc.video_clips.is_empty())
-                    };
-                    let placed = if (drop_t - end).abs() < ticks(0.4) || empty { end } else { drop_t };
-                    s.suite.add_asset_to_timeline(asset_id, Some(placed));
-                    s.suite.dragging_asset = None;
+    let p = ui.painter().with_clip_rect(ruler_r);
+    p.rect_filled(ruler_r, 0.0, INSET);
+    let step_secs = if zoom >= 100.0 { 1.0 } else if zoom >= 45.0 { 2.0 } else { 5.0 };
+    let first = ((ruler_r.left() - canvas.left()) / zoom / step_secs).floor().max(0.0) * step_secs;
+    let mut sec = first;
+    while canvas.left() + sec * zoom <= ruler_r.right() {
+        let x = canvas.left() + sec * zoom;
+        p.vline(x, (ruler_r.bottom() - 6.0)..=ruler_r.bottom(), Stroke::new(1.0, LINE));
+        p.text(pos2(x + 3.0, ruler_r.center().y - 1.0), Align2::LEFT_CENTER, mmss(sec as u32), f(10.5), DIM);
+        sec += step_secs;
+    }
+    let ruler = ui.interact(ruler_r, ui.scope_id().with("tl-ruler"), Sense::click_and_drag());
+    let px = canvas.left() + secs(s.suite.project().playhead) * zoom;
+    let head_hit = Rect::from_min_max(pos2(px - 8.0, ruler_r.top()), pos2(px + 8.0, ruler_r.bottom())).intersect(ruler_r);
+    let head = ui.interact(head_hit, ui.scope_id().with("tl-playhead"), Sense::click_and_drag());
+    if head.hovered() || head.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+    }
+    if bg.clicked() && !ui.input(|i| i.modifiers.ctrl || i.modifiers.shift) {
+        s.suite.project_mut().selection.clear();
+    }
+    let scrubbing_now = ruler.dragged() || head.dragged() || bg.dragged();
+    let clicked_now = ruler.clicked() || head.clicked() || bg.clicked();
+    if let Some(pos) = ruler.interact_pointer_pos().or_else(|| head.interact_pointer_pos()).or_else(|| bg.interact_pointer_pos()) {
+        let before = s.suite.project().playhead;
+        s.suite.project_mut().set_playhead(ticks(((pos.x - canvas.left()) / zoom).max(0.0) as f64));
+        if s.suite.project().playhead != before {
+            stop_playing(s);
+            if scrubbing_now {
+                s.suite.mark_scrub_dirty();
+            } else {
+                s.suite.mark_dirty();
+            }
+        }
+    }
+    if (s.suite.scrubbing && !scrubbing_now) || (clicked_now && !s.suite.preview_exact) {
+        s.suite.mark_dirty();
+    }
+    s.suite.scrubbing = scrubbing_now;
+
+    let px = canvas.left() + secs(s.suite.project().playhead) * zoom;
+    let p = ui.painter().with_clip_rect(ruler_r.union(lanes_r));
+    p.vline(px, ruler_r.top()..=lanes_r.bottom(), Stroke::new(1.5, LIT));
+    p.rect_filled(Rect::from_center_size(pos2(px, ruler_r.bottom() - 3.0), vec2(14.0, 14.0)), 3.0, LIT);
+
+    drop_asset(ui, lanes_r, canvas, &order, zoom, s);
+}
+
+fn drop_asset(ui: &Ui, lanes_r: Rect, canvas: Rect, order: &[TrackRef], zoom: f32, s: &mut State) {
+    let Some(asset_id) = s.suite.dragging_asset else { return };
+    let Some(pos) = ui.input(|i| i.pointer.hover_pos()).filter(|pos| lanes_r.contains(*pos)) else { return };
+    let Some(kind) = s.suite.project().doc.media.iter().find(|m| m.id == asset_id).map(|m| if m.kind == MediaKind::Audio { TrackKind::Audio } else { TrackKind::Video }) else { return };
+    let lane = lane_at(canvas.top(), pos.y).and_then(|i| order.get(i).copied()).filter(|lane| lane.kind == kind);
+    let highlight = match lane.and_then(|lane| order.iter().position(|l| *l == lane)) {
+        Some(i) => Rect::from_min_size(pos2(lanes_r.left(), lane_y(canvas.top(), i)), vec2(lanes_r.width(), TRACK_H)).intersect(lanes_r),
+        None => lanes_r,
+    };
+    ui.painter().rect_stroke(highlight, R, Stroke::new(1.5, LIT), StrokeKind::Inside);
+    if ui.input(|i| i.pointer.primary_down()) {
+        return;
+    }
+    let mut at = ticks(((pos.x - canvas.left()) / zoom).max(0.0) as f64);
+    if s.suite.snapping {
+        let mut targets = s.suite.project().doc.edges(&[]);
+        targets.push(s.suite.project().playhead);
+        at = snap_near(at, &targets, ticks((SNAP_PX / zoom) as f64)).unwrap_or(at);
+    }
+    s.suite.add_asset(asset_id, lane.map_or(0, |lane| lane.index), Some(at));
+    s.suite.dragging_asset = None;
+}
+
+fn track_heads(ui: &mut Ui, r: Rect, top: f32, order: &[TrackRef], s: &mut State) {
+    let mut heads = ui.new_child(UiBuilder::new().max_rect(r));
+    heads.set_clip_rect(r.intersect(ui.clip_rect()));
+    let mut changed = false;
+    let mut remove = None;
+    for (i, lane) in order.iter().enumerate() {
+        let head = Rect::from_min_size(pos2(r.left(), lane_y(top, i)), vec2(r.width(), TRACK_H));
+        if !head.intersects(r) {
+            continue;
+        }
+        card(&heads, head, INSET);
+        let p = heads.painter();
+        let doc = &s.suite.project().doc;
+        let (hidden, muted, empty) = match lane.kind {
+            TrackKind::Video => (Some(doc.video[lane.index].hidden), Some(doc.video[lane.index].muted), doc.video[lane.index].clips.is_empty()),
+            TrackKind::Audio => (None, Some(doc.audio[lane.index].muted), doc.audio[lane.index].clips.is_empty()),
+            TrackKind::Text => (Some(doc.text[lane.index].hidden), None, doc.text[lane.index].clips.is_empty()),
+        };
+        let removable = empty && *lane != TrackRef::MAIN && doc.tracks(lane.kind) > 1;
+        p.text(head.left_center() + vec2(10.0, if *lane == TrackRef::MAIN { -7.0 } else { 0.0 }), Align2::LEFT_CENTER, lane.name(), sb(11.5), TEXT);
+        if *lane == TrackRef::MAIN {
+            p.text(head.left_center() + vec2(10.0, 8.0), Align2::LEFT_CENTER, "Main", f(10.0), DIM);
+        }
+        let mut x = head.right() - 2.0;
+        let mut slot = |glyph: &str, salt: &str| {
+            x -= 24.0;
+            icon_button(&heads, Rect::from_min_size(pos2(x, head.top() + 5.0), vec2(24.0, TRACK_H - 10.0)), (salt, lane.kind, lane.index), glyph).clicked()
+        };
+        let proj = s.suite.project_mut();
+        if let Some(muted) = muted
+            && slot(if muted { ico::MUTED } else { ico::SOUND }, "tl-mute")
+        {
+            match lane.kind {
+                TrackKind::Video => proj.doc.video[lane.index].muted ^= true,
+                _ => proj.doc.audio[lane.index].muted ^= true,
+            }
+            changed = true;
+        }
+        if let Some(hidden) = hidden
+            && slot(if hidden { ico::HIDDEN } else { ico::EYE }, "tl-hide")
+        {
+            match lane.kind {
+                TrackKind::Video => proj.doc.video[lane.index].hidden ^= true,
+                _ => proj.doc.text[lane.index].hidden ^= true,
+            }
+            changed = true;
+        }
+        if removable && heads.rect_contains_pointer(head) && slot(ico::CLOSE, "tl-remove") {
+            remove = Some(*lane);
+        }
+    }
+    if let Some(lane) = remove {
+        s.suite.remove_track(lane);
+    }
+    if changed {
+        s.suite.mark_dirty();
+    }
+}
+
+fn lane_clips(ui: &Ui, canvas: Rect, order: &[TrackRef], zoom: f32, s: &mut State) {
+    let suite = &mut s.suite;
+    let visible = ui.clip_rect();
+    let time_at = |x: f32| ticks(((x - canvas.left()) / zoom) as f64);
+    let (lo, hi) = (time_at(visible.left()), time_at(visible.right()));
+    let held: Vec<u64> = suite.drag.iter().flat_map(|d| d.from.iter().map(|(sel, _)| sel.id())).collect();
+    let adding = ui.input(|i| i.modifiers.ctrl || i.modifiers.shift || i.modifiers.command);
+    let mut clicked = None;
+    let mut began = None;
+    for (i, lane) in order.iter().enumerate() {
+        let y = lane_y(canvas.top(), i);
+        if y > visible.bottom() || y + TRACK_H < visible.top() {
+            if held.is_empty() {
+                continue;
+            }
+        }
+        for view in clip_views(&suite.project().doc, *lane, &suite.missing, |span, id| (span.end() >= lo && span.start <= hi) || held.contains(&id)) {
+            let rect = clip_rect(canvas.left(), y, TRACK_H, zoom, view.span.start, view.span.len);
+            let hit = clip_ui(ui, rect, ("clip", view.sel.id()), view.fill, suite.project().is_selected(view.sel), view.missing, &view.label);
+            if hit.clicked {
+                clicked = Some(view.sel);
+            }
+            if let Some(edge) = hit.began {
+                began = Some((view.sel, edge));
+            }
+        }
+    }
+    let proj = suite.project_mut();
+    if let Some(sel) = clicked {
+        if adding {
+            proj.toggle_selected(sel);
+        } else {
+            proj.select(sel);
+        }
+        if sel.kind() == TrackKind::Text {
+            proj.inspector_tab = InspectorTab::Text;
+        }
+    }
+    if let Some((sel, edge)) = began {
+        if !proj.is_selected(sel) {
+            if adding {
+                proj.selection.push(sel);
+            } else {
+                proj.select(sel);
+            }
+        }
+        proj.selection.retain(|s| *s != sel);
+        proj.selection.push(sel);
+        let group = if edge == Edge::Body { proj.selection.clone() } else { vec![sel] };
+        let from = group.iter().filter_map(|g| Some((*g, proj.doc.span_of(*g)?))).collect();
+        suite.drag = Some(Drag { held: sel, edge, from });
+    }
+    let Some(drag) = suite.drag.clone() else { return };
+    if ui.input(|i| i.pointer.primary_down()) {
+        drag_clips(ui, canvas, order, zoom, suite, &drag);
+    } else {
+        for (sel, _) in &drag.from {
+            suite.project_mut().doc.settle_clip(*sel);
+        }
+        suite.drag = None;
+        suite.mark_dirty();
+    }
+}
+
+fn drag_clips(ui: &Ui, canvas: Rect, order: &[TrackRef], zoom: f32, suite: &mut SuiteState, drag: &Drag) {
+    let delta = drag_delta(ui, zoom);
+    let snapping = suite.snapping;
+    let playhead = suite.project().playhead;
+    let doc = &mut suite.project_mut().doc;
+    let rate = doc.rate;
+    let Some(&(_, from)) = drag.from.iter().find(|(sel, _)| *sel == drag.held) else { return };
+    let ids: Vec<u64> = drag.from.iter().map(|(sel, _)| sel.id()).collect();
+    let mut targets = doc.edges(&ids);
+    targets.push(playhead);
+    let reach = ticks((SNAP_PX / zoom) as f64);
+    let pull = |edges: &[Ticks]| -> Ticks {
+        if !snapping {
+            return 0;
+        }
+        edges.iter().filter_map(|edge| snap_near(*edge, &targets, reach).map(|target| target - edge)).min_by_key(|shift| shift.abs()).unwrap_or(0)
+    };
+    match drag.edge {
+        Edge::Left | Edge::Right => {
+            let source_len = doc.source_len_of(drag.held);
+            let rough = dragged(drag.edge, from, delta, rate, source_len);
+            let edge = if drag.edge == Edge::Left { rough.start } else { rough.end() };
+            let to = dragged(drag.edge, from, delta + pull(&[edge]), rate, source_len);
+            doc.set_span(drag.held, to);
+            if doc.track_of(drag.held) == Some(TrackRef::MAIN) {
+                doc.video[0].pack();
+            }
+        }
+        Edge::Body => {
+            if drag.from.len() == 1
+                && let Some(lane) = ui.input(|i| i.pointer.interact_pos()).and_then(|pos| lane_at(canvas.top(), pos.y)).and_then(|i| order.get(i))
+                && lane.kind == drag.held.kind()
+            {
+                doc.move_to_track(drag.held, lane.index);
+            }
+            if doc.track_of(drag.held) == Some(TrackRef::MAIN) {
+                doc.video[0].move_packed(drag.held.id(), from.start + delta + from.len / 2);
+            } else {
+                let lowest = -drag.from.iter().map(|(_, span)| span.start).min().unwrap_or(0);
+                let start = from.start + delta.max(lowest);
+                let delta = (delta + pull(&[start, start + from.len])).max(lowest);
+                for (sel, span) in &drag.from {
+                    if doc.track_of(*sel) != Some(TrackRef::MAIN) {
+                        doc.set_span(*sel, Span { start: rate.snap(span.start + delta).max(0), ..*span });
+                    }
                 }
             }
         }
+    }
+    if ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
+        suite.mark_dirty();
     }
 }
 
 struct ClipUi {
-    picked: bool,
+    clicked: bool,
     began: Option<Edge>,
-    moved: bool,
-    ended: bool,
 }
 
-fn clip_ui(ui: &Ui, rect: Rect, salt: (&str, u64), fill: Color32, selected: bool, label: &str) -> ClipUi {
+fn clip_ui(ui: &Ui, rect: Rect, salt: (&str, u64), fill: Color32, selected: bool, missing: bool, label: &str) -> ClipUi {
     ui.painter().rect_filled(rect, 4.0, fill);
-    ui.painter().rect_stroke(rect, 4.0, Stroke::new(if selected { 1.5 } else { 1.0 }, if selected { LIT } else { LINE }), StrokeKind::Inside);
+    let edge = if missing { ACCENT } else if selected { LIT } else { LINE };
+    ui.painter().rect_stroke(rect, 4.0, Stroke::new(if selected || missing { 1.5 } else { 1.0 }, edge), StrokeKind::Inside);
     let hw = (rect.width() * 0.25).clamp(4.0, 10.0);
     let body = ui.interact(Rect::from_min_max(pos2(rect.left() + hw, rect.top()), pos2(rect.right() - hw, rect.bottom())), ui.scope_id().with((salt, "body")), Sense::click_and_drag());
     let left = ui.interact(Rect::from_min_size(rect.min, vec2(hw, rect.height())), ui.scope_id().with((salt, "left")), Sense::click_and_drag());
     let right = ui.interact(Rect::from_min_size(pos2(rect.right() - hw, rect.top()), vec2(hw, rect.height())), ui.scope_id().with((salt, "right")), Sense::click_and_drag());
+    body.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+    left.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{label} start")));
+    right.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{label} end")));
     let all = [(&body, Edge::Body), (&left, Edge::Left), (&right, Edge::Right)];
     if left.hovered() || left.dragged() || right.hovered() || right.dragged() {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
@@ -1303,13 +1573,9 @@ fn clip_ui(ui: &Ui, rect: Rect, salt: (&str, u64), fill: Color32, selected: bool
         ui.painter().vline(rect.left() + 4.0, (rect.top() + 8.0)..=(rect.bottom() - 8.0), grip);
         ui.painter().vline(rect.right() - 4.0, (rect.top() + 8.0)..=(rect.bottom() - 8.0), grip);
     }
-    ui.painter().text(rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, elide(ui, label, sb(11.5), (rect.width() - 14.0).max(10.0)), sb(11.5), TEXT);
-    ClipUi {
-        picked: all.iter().any(|(r, _)| r.clicked() || r.drag_started()),
-        began: all.iter().find(|(r, _)| r.drag_started()).map(|(_, edge)| *edge),
-        moved: all.iter().any(|(r, _)| r.dragged()),
-        ended: all.iter().any(|(r, _)| r.drag_stopped()),
-    }
+    let label = if missing { format!("Missing · {label}") } else { label.to_owned() };
+    ui.painter().text(rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, elide(ui, &label, sb(11.5), (rect.width() - 14.0).max(10.0)), sb(11.5), TEXT);
+    ClipUi { clicked: all.iter().any(|(r, _)| r.clicked()), began: all.iter().find(|(r, _)| r.drag_started()).map(|(_, edge)| *edge) }
 }
 
 fn drag_delta(ui: &Ui, zoom: f32) -> Ticks {
@@ -1319,116 +1585,6 @@ fn drag_delta(ui: &Ui, zoom: f32) -> Ticks {
 
 fn clip_rect(origin_x: f32, y: f32, h: f32, zoom: f32, start: Ticks, len: Ticks) -> Rect {
     Rect::from_min_size(pos2(origin_x + secs(start) * zoom, y + 2.0), vec2((secs(len) * zoom).max(16.0), h - 4.0))
-}
-
-fn draw_video_track(ui: &Ui, origin_x: f32, y: f32, h: f32, zoom: f32, suite: &mut SuiteState) {
-    let delta = drag_delta(ui, zoom);
-    let drag = suite.drag;
-    let mut began = None;
-    let mut ended = None;
-    let mut dirty = false;
-    let proj = suite.project_mut();
-    let rate = proj.doc.rate;
-    for clip in &mut proj.doc.video_clips {
-        let rect = clip_rect(origin_x, y, h, zoom, clip.timeline_start, clip.duration);
-        let selected = proj.selected == Some(Selection::Video(clip.id));
-        let fill = if clip.is_photo { Color32::from_rgb(52, 64, 82) } else { Color32::from_rgb(56, 56, 62) };
-        let label = format!("{}{}", clip.name, if !clip.is_photo && !clip.audio_linked { " [No Audio]" } else { "" });
-        let hit = clip_ui(ui, rect, ("v", clip.id), fill, selected, &label);
-        if hit.picked {
-            proj.selected = Some(Selection::Video(clip.id));
-        }
-        if let Some(edge) = hit.began {
-            began = Some((clip.id, edge, Span { start: clip.timeline_start, source: clip.source_start, len: clip.duration }));
-        }
-        if let Some((_, edge, from)) = drag.filter(|d| hit.moved && d.0 == clip.id) {
-            let to = dragged(edge, from, delta, rate, (!clip.is_photo).then_some(clip.max_source_duration));
-            (clip.timeline_start, clip.source_start, clip.duration) = (to.start, to.source, to.len);
-            dirty = true;
-        }
-        if hit.ended {
-            ended = Some(clip.id);
-        }
-    }
-    if let Some((id, ..)) = began {
-        proj.bring_video_to_front(id);
-        dirty = true;
-    }
-    if let Some(id) = ended {
-        proj.resolve_video_overlaps(id);
-        dirty = true;
-    }
-    finish_drag(suite, began, ended.is_some(), dirty);
-}
-
-fn finish_drag(suite: &mut SuiteState, began: Option<(u64, Edge, Span)>, ended: bool, dirty: bool) {
-    if began.is_some() {
-        suite.drag = began;
-    }
-    if ended {
-        suite.drag = None;
-    }
-    if dirty {
-        suite.mark_dirty();
-    }
-}
-
-fn draw_audio_track(ui: &Ui, origin_x: f32, y: f32, h: f32, zoom: f32, suite: &mut SuiteState) {
-    let delta = drag_delta(ui, zoom);
-    let drag = suite.drag;
-    let mut began = None;
-    let mut ended = false;
-    let mut dirty = false;
-    let proj = suite.project_mut();
-    let rate = proj.doc.rate;
-    for clip in &mut proj.doc.audio_clips {
-        let rect = clip_rect(origin_x, y, h, zoom, clip.timeline_start, clip.duration);
-        let selected = proj.selected == Some(Selection::Audio(clip.id));
-        let fill = if clip.muted { Color32::from_rgb(44, 44, 44) } else { Color32::from_rgb(36, 74, 68) };
-        let hit = clip_ui(ui, rect, ("a", clip.id), fill, selected, &clip.name);
-        if hit.picked {
-            proj.selected = Some(Selection::Audio(clip.id));
-        }
-        if let Some(edge) = hit.began {
-            began = Some((clip.id, edge, Span { start: clip.timeline_start, source: clip.source_start, len: clip.duration }));
-        }
-        if let Some((_, edge, from)) = drag.filter(|d| hit.moved && d.0 == clip.id) {
-            let to = dragged(edge, from, delta, rate, Some(clip.max_source_duration));
-            (clip.timeline_start, clip.source_start, clip.duration) = (to.start, to.source, to.len);
-            dirty = true;
-        }
-        ended |= hit.ended;
-    }
-    finish_drag(suite, began, ended, dirty);
-}
-
-fn draw_text_track(ui: &Ui, origin_x: f32, y: f32, h: f32, zoom: f32, suite: &mut SuiteState) {
-    let delta = drag_delta(ui, zoom);
-    let drag = suite.drag;
-    let mut began = None;
-    let mut ended = false;
-    let mut dirty = false;
-    let proj = suite.project_mut();
-    let rate = proj.doc.rate;
-    for clip in &mut proj.doc.text_clips {
-        let rect = clip_rect(origin_x, y, h, zoom, clip.timeline_start, clip.duration);
-        let selected = proj.selected == Some(Selection::Text(clip.id));
-        let label = format!("T: {}", clip.overlay.text.lines().next().unwrap_or("Text"));
-        let hit = clip_ui(ui, rect, ("t", clip.id), Color32::from_rgb(88, 56, 46), selected, &label);
-        if hit.picked {
-            proj.selected = Some(Selection::Text(clip.id));
-        }
-        if let Some(edge) = hit.began {
-            began = Some((clip.id, edge, Span { start: clip.timeline_start, source: 0, len: clip.duration }));
-        }
-        if let Some((_, edge, from)) = drag.filter(|d| hit.moved && d.0 == clip.id) {
-            let to = dragged(edge, from, delta, rate, None);
-            (clip.timeline_start, clip.duration) = (to.start, to.len);
-            dirty = true;
-        }
-        ended |= hit.ended;
-    }
-    finish_drag(suite, began, ended, dirty);
 }
 
 /// Export modal matching every option from the user's reference export panel.

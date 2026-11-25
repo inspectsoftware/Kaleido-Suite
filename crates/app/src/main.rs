@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+mod doc;
 mod host;
 mod kit;
 mod state;
@@ -151,6 +152,13 @@ impl App {
                 Action::LoadMedia(path) => {
                     let _ = self.worker.tx.send(suite::SuiteAsk::LoadAsset(path));
                 }
+                Action::Relink(asset_id) => {
+                    if let Some(to) = win::pick_media_files().into_iter().next() {
+                        for path in self.state.suite.relink(asset_id, to) {
+                            let _ = self.worker.tx.send(suite::SuiteAsk::LoadAsset(path));
+                        }
+                    }
+                }
                 Action::PickExportFolder => {
                     let state = &mut self.state;
                     if let Some(folder) = win::pick_folder(&state.suite.project().export.folder) {
@@ -167,7 +175,7 @@ impl App {
                     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
                     self.worker.export_cancel = Some(cancel.clone());
                     state.suite.export_progress = Some(0.0);
-                    let _ = self.worker.tx.send(suite::SuiteAsk::Export { timeline, config, at_secs: suite_state::secs(state.suite.project().playhead), cancel });
+                    let _ = self.worker.tx.send(suite::SuiteAsk::Export { timeline, config, at_secs: doc::secs(state.suite.project().playhead), cancel });
                 }
                 Action::CancelExport => {
                     if let Some(flag) = &self.worker.export_cancel {
@@ -180,12 +188,12 @@ impl App {
                     let stem = suite.project().export.name.trim();
                     let stem = if stem.is_empty() { "Frame" } else { stem };
                     let output = suite_state::free_path(&suite.project().export.folder.join(format!("{stem}_frame.png")));
-                    let _ = self.worker.tx.send(suite::SuiteAsk::ExportFrame { timeline: suite.to_timeline_spec(), at_secs: suite_state::secs(suite.project().playhead), width, height, output, jpeg: false });
+                    let _ = self.worker.tx.send(suite::SuiteAsk::ExportFrame { timeline: suite.to_timeline_spec(), at_secs: doc::secs(suite.project().playhead), width, height, output, jpeg: false });
                 }
                 Action::PlayAudio => {
                     let suite = &mut self.state.suite;
                     suite.playing_audio_fp = Some(suite.project().audio_fingerprint());
-                    let _ = self.worker.audio_tx.send(suite::AudioAsk::Play { token: suite.play_gen, timeline: suite.to_timeline_spec(), start_secs: suite_state::secs(suite.project().playhead) });
+                    let _ = self.worker.audio_tx.send(suite::AudioAsk::Play { token: suite.play_gen, timeline: suite.to_timeline_spec(), start_secs: doc::secs(suite.project().playhead) });
                 }
                 Action::StopAudio => {
                     self.state.suite.playing_audio_fp = None;
@@ -259,6 +267,7 @@ fn zoom_for(window: Vec2) -> f32 {
 #[cfg(test)]
 mod shots {
     use super::*;
+    use egui_kittest::kittest::Queryable;
 
     static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -277,15 +286,78 @@ mod shots {
         state.codecs = vec![kaleido_engine::Codec::H264, kaleido_engine::Codec::Hevc];
         let clip = state.suite.add_media(PathBuf::from("D:\\Videos\\Kaleido\\Starfall Clip.mp4"), Some(12.0), (1920, 1080), 60.0, true);
         let cover = state.suite.add_media(PathBuf::from("D:\\Videos\\Kaleido\\Cover.png"), Some(5.0), (1920, 1080), 0.0, false);
+        let song = state.suite.add_media(PathBuf::from("D:\\Music\\Night Drive.mp3"), Some(9.0), (0, 0), 0.0, true);
         state.suite.add_asset_to_timeline(clip, Some(0));
-        state.suite.add_asset_to_timeline(cover, Some(suite_state::ticks(12.0)));
-        state.suite.project_mut().set_playhead(suite_state::ticks(4.0));
+        state.suite.add_asset_to_timeline(cover, None);
+        state.suite.add_track(doc::TrackKind::Video);
+        state.suite.add_asset(cover, 1, Some(doc::ticks(3.0)));
+        state.suite.project_mut().set_playhead(doc::ticks(4.0));
         state.suite.add_text_clip();
-        let first = state.suite.project().doc.video_clips[0].id;
-        state.suite.project_mut().selected = Some(suite_state::Selection::Video(first));
+        let first = state.suite.project().doc.video[0].clips[0].id;
+        state.suite.project_mut().select(doc::Selection::Video(first));
         state.suite.detach_audio();
-        state.suite.project_mut().selected = Some(suite_state::Selection::Video(first));
+        state.suite.add_asset(song, 1, Some(doc::ticks(2.0)));
+        state.suite.project_mut().select(doc::Selection::Video(first));
+        state.suite.missing.insert(PathBuf::from("D:\\Videos\\Kaleido\\Cover.png"));
         state
+    }
+
+    #[test]
+    fn clips_are_moved_between_tracks_reordered_snapped_and_trimmed_with_the_pointer() {
+        let mut state = State::new(PathBuf::from("D:\\Downloads"), PathBuf::from("D:\\Projects"));
+        let one = state.suite.add_media(PathBuf::from("one.mp4"), Some(4.0), (1920, 1080), 30.0, true);
+        let two = state.suite.add_media(PathBuf::from("two.mp4"), Some(2.0), (1920, 1080), 30.0, true);
+        state.suite.add_asset_to_timeline(one, None);
+        state.suite.add_asset_to_timeline(two, None);
+        state.suite.add_track(doc::TrackKind::Video);
+        let mut harness = egui_kittest::Harness::builder().with_size(DESIGN).build_ui_state(
+            |ui, state: &mut State| {
+                kit::install(ui.ctx());
+                draw(ui, state);
+                state.actions.clear();
+            },
+            state,
+        );
+        harness.run_steps(3);
+        let drag = |harness: &mut egui_kittest::Harness<State>, label: &str, by: Vec2| {
+            let from = harness.get_by_label(label).rect().center();
+            harness.hover_at(from);
+            harness.run_steps(1);
+            harness.drag_at(from);
+            harness.run_steps(1);
+            for step in 1..=4 {
+                harness.hover_at(from + by * step as f32 / 4.0);
+                harness.run_steps(1);
+            }
+            harness.drop_at(from + by);
+            harness.run_steps(3);
+        };
+        let s = doc::ticks;
+        let spans = |state: &State, track: usize| state.suite.project().doc.video[track].clips.iter().map(|c| (c.asset_id, c.timeline_start, c.duration)).collect::<Vec<_>>();
+
+        let past_two = harness.get_by_label("two.mp4").rect().center().x + 20.0 - harness.get_by_label("one.mp4").rect().center().x;
+        drag(&mut harness, "one.mp4", vec2(past_two, 0.0));
+        assert_eq!(spans(harness.state(), 0), [(two, 0, s(2.0)), (one, s(2.0), s(4.0))], "the main track reorders by the middle");
+
+        drag(&mut harness, "two.mp4", vec2(60.0, -40.0));
+        assert_eq!(spans(harness.state(), 1), [(two, s(1.0), s(2.0))], "up onto V2, a second later");
+        assert_eq!(spans(harness.state(), 0), [(one, 0, s(4.0))], "the main track closes up");
+
+        drag(&mut harness, "two.mp4", vec2(57.0, 0.0));
+        assert_eq!(spans(harness.state(), 1), [(two, s(2.0), s(2.0))], "its end snaps to the end of one.mp4");
+
+        drag(&mut harness, "one.mp4 end", vec2(-60.0, 0.0));
+        assert_eq!(spans(harness.state(), 0), [(one, 0, s(3.0))]);
+        assert!(harness.state().suite.project().can_undo());
+
+        harness.get_by_label("one.mp4").click();
+        harness.run_steps(2);
+        harness.get_by_label("two.mp4").click_modifiers(Modifiers::CTRL);
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.project().selection.len(), 2);
+        harness.key_press(Key::Delete);
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.project().doc.clip_count(), 0);
     }
 
     #[test]

@@ -29,7 +29,11 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [x] Rename a project by double-clicking its tab
 - [x] Undo and redo (Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y, and buttons), 200 steps; a drag or
       a slider held is one step
-- [ ] Relink media that moved or was deleted
+- [x] Relink media that moved or was deleted: a missing file shows in red in the bin
+      and on its clips, and finding it also finds the other missing files that are
+      in the same folder under their old names
+- [x] Project files keep a version, and a file from an older Kaleido Suite is brought
+      up to date when it is opened
 
 ## Media
 
@@ -45,19 +49,32 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 
 ## Timeline
 
-- [x] Three tracks: text (T1), video and photo (V1), detached audio (A1)
-- [x] Drag media from the bin onto the timeline
-- [x] Move a clip, trim either edge
+- [x] Any number of video, audio and text tracks, added with the Track button and
+      removed when empty; each can be hidden or muted
+- [x] Video tracks above the main one are overlays: a clip on a higher track is drawn
+      over the ones below
+- [x] A magnetic main track (V1): its clips follow one another from the start with no
+      gaps, a clip dropped or moved on it goes into the gap nearest the pointer, and
+      a trim or delete on it closes up the clips after
+- [x] Drag media from the bin onto the track under the pointer, or onto a new track
+      when that time is taken there
+- [x] Move a clip in time and onto another track of its kind, trim either edge
+- [x] Snapping: dragged edges catch other clips' edges and the playhead, and the Snap
+      switch turns it off
+- [x] Select several clips with Ctrl or Shift and a click, or all with Ctrl+A; move or
+      delete them together
+- [x] Ripple delete (Shift+Del): the clips after each deleted one move up to close
+      the gap
 - [x] Frame-exact: each timeline has a frame rate (the first video's, 23.976 to 120),
       and moves, trims, splits and the playhead land on its frames; the arrow keys step
       one frame
 - [x] Split at the playhead (S)
-- [x] Detach a video's sound onto A1
-- [x] Delete the selected clip (Del)
+- [x] Detach a video's sound onto an audio track with room for it
+- [x] Delete the selected clips (Del)
 - [x] Shortcuts act only without Ctrl, Alt or Shift held, so Ctrl+S or Ctrl+Z never
       splits or deletes
-- [x] Video clips never overlap: a clip put over others overwrites them, which are
-      trimmed, split or removed where it covers them
+- [x] Clips on a track never overlap: a clip moved over others on its track
+      overwrites them, which are trimmed, split or removed where it covers them
 - [x] A text clip at the playhead
 - [x] Zoom
 
