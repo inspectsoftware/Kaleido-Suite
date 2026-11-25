@@ -95,7 +95,10 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       playhead (,), put over what is there (.), or appended, on the track of the
       selected clip or on V1 or A1
 - [ ] Nested sequences, several sequences a project
-- [ ] Proxies
+- [x] Proxies: lighter copies of the videos (their own size up to 540 lines, H.264),
+      made in the export queue with the PC's encoder and kept in the data folder's
+      Proxies; the preview draws from them while "Use proxies" is on, and exports and
+      sound always use the files themselves
 - [ ] Docking panels and shortcuts of one's own
 - [x] Scopes: a luma waveform, a vectorscope and an RGB histogram of the picture at
       the playhead, in place of the inspector

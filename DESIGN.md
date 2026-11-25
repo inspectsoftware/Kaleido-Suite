@@ -275,7 +275,13 @@ every codec.
    (they are not saved and not undone). Inserting at the playhead splits the clip
    there and moves what follows; overwriting covers what is there, as on any track;
    the main track closes up afterwards either way (`Doc::place_video`, `place_audio`).
-19. **The installer has no `AppMutex`.** The updater runs the setup with
+19. **Proxies are made like exports and used only by the preview.** A proxy job is an
+   export of one clip, queued with the others, kept under the data folder's Proxies by
+   the source's name and a hash of its path. The media bin entry remembers it (project
+   files went to version 9). `SuiteProject::preview_spec` swaps it in for the
+   pictures when proxies are on; `to_timeline_spec`, which exports and playback's
+   sound use, never does.
+20. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

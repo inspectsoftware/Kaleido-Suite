@@ -248,6 +248,8 @@ pub struct ExportJob {
     pub output: PathBuf,
     pub state: JobState,
     pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The video this job makes a proxy of, for a proxy job.
+    pub proxy_of: Option<PathBuf>,
 }
 
 impl ExportJob {
@@ -310,7 +312,7 @@ pub struct History {
 
 const UNDO_STEPS: usize = 200;
 const PROJECT_FORMAT: &str = "kaleido-suite-project";
-const PROJECT_VERSION: u64 = 8;
+const PROJECT_VERSION: u64 = 9;
 
 /// One project: its media bin, timeline, playhead and export settings, in a tab of its
 /// own and kept in a file of its own.
@@ -329,6 +331,9 @@ pub struct SuiteProject {
     pub selection: Vec<Selection>,
     #[serde(skip)]
     pub inspector_tab: InspectorTab,
+    /// Whether the preview draws videos from their proxies.
+    #[serde(skip)]
+    pub use_proxies: bool,
     #[serde(skip)]
     pub history: History,
     #[serde(skip)]
@@ -349,6 +354,7 @@ impl SuiteProject {
             export,
             selection: Vec::new(),
             inspector_tab: InspectorTab::Color,
+            use_proxies: false,
             history: History::default(),
             file: None,
             saved: String::new(),
@@ -474,6 +480,7 @@ impl SuiteProject {
             },
             audio_tracks: 1,
             beats: Vec::new(),
+            proxy: None,
         });
         id
     }
@@ -794,6 +801,18 @@ impl SuiteProject {
         self.doc.canvas.aspect.size(source)
     }
 
+    /// The timeline as the preview draws it: with proxies in place of videos that have
+    /// one, when proxies are on. Exports and sound always use the files themselves.
+    pub fn preview_spec(&self) -> TimelineSpec {
+        let mut spec = self.to_timeline_spec();
+        if self.use_proxies {
+            for clip in &mut spec.video_clips {
+                clip.proxy = self.doc.media.iter().find(|m| m.path == clip.path).and_then(|m| m.proxy.clone()).filter(|p| p.is_file());
+            }
+        }
+        spec
+    }
+
     /// Cheap content fingerprint of all audible clip settings so live playback
     /// immediately reflects volume, mute, fade, trim, or track changes.
     pub fn audio_fingerprint(&self) -> u64 {
@@ -830,6 +849,7 @@ impl SuiteProject {
                 lut_strength: c.lut_strength,
                 audio_streams: self.doc.media.iter().find(|m| m.id == c.asset_id).map_or(1, |m| m.audio_tracks as usize),
                 speed: speed(c.pace),
+                proxy: None,
             })
             .collect();
         let audio_clips = self
@@ -1243,6 +1263,63 @@ impl SuiteState {
         done
     }
 
+    /// The exports the preview needs: one per video of the open project with no proxy yet,
+    /// a 540p H.264 copy in `folder`. Returns each one's job id and settings.
+    pub fn queue_proxies(&mut self, folder: &Path, codecs: &[Codec]) -> Vec<(u64, TimelineSpec, ExportConfig)> {
+        let wanted: Vec<MediaAsset> = self.project().doc.media.iter().filter(|m| m.kind == MediaKind::Video && m.proxy.is_none() && !self.missing.contains(&m.path)).cloned().collect();
+        let mut queued = Vec::new();
+        for asset in wanted {
+            if self.jobs.iter().any(|j| !j.finished() && j.proxy_of.as_ref() == Some(&asset.path)) {
+                continue;
+            }
+            let stem = asset.path.file_stem().map_or_else(|| "proxy".to_owned(), |s| s.to_string_lossy().into_owned());
+            let mut hash = std::hash::DefaultHasher::new();
+            std::hash::Hash::hash(&asset.path, &mut hash);
+            let output = folder.join(format!("{stem}-{:016x}.mp4", std::hash::Hasher::finish(&hash)));
+            let (w, h) = Aspect::Source.size(asset.size);
+            let scale = (540.0 / w.min(h).max(2) as f32).min(1.0);
+            let clip = VideoClipSpec {
+                path: asset.path.clone(),
+                is_photo: false,
+                timeline_start: 0.0,
+                source_start: 0.0,
+                duration: secs(asset.duration),
+                audio_linked: false,
+                volume: 0.0,
+                muted: true,
+                grade: ColorGrade::default(),
+                effects: Effects::default(),
+                transform: Transform::default(),
+                track: 0,
+                keys: Vec::new(),
+                transition: None,
+                lut: None,
+                lut_strength: 1.0,
+                audio_streams: 0,
+                speed: Speed::default(),
+                proxy: None,
+            };
+            let config = ExportConfig {
+                output_path: output.clone(),
+                include_video: true,
+                width: ((w as f32 * scale) as u32).max(2) & !1,
+                height: ((h as f32 * scale) as u32).max(2) & !1,
+                bitrate_kbps: 3_000,
+                rate_control: RateControl::Vbr,
+                codec: if codecs.contains(&Codec::H264) { Codec::H264 } else { codecs.first().copied().unwrap_or(Codec::H264) },
+                format: ExportFormat::Mp4,
+                fps: asset.fps.round().clamp(1.0, 120.0) as u32,
+                loudness_target: None,
+            };
+            let _ = std::fs::remove_file(&output);
+            let id = self.next_job;
+            self.next_job += 1;
+            self.jobs.push(ExportJob { id, output, state: JobState::Waiting, cancel: Default::default(), proxy_of: Some(asset.path.clone()) });
+            queued.push((id, TimelineSpec { video_clips: vec![clip], ..TimelineSpec::default() }, config));
+        }
+        queued
+    }
+
     /// Puts an export of the open project in the queue: its file named so it takes no
     /// existing file's name nor that of an export still waiting. Returns the job's id.
     pub fn queue_export(&mut self, config: &mut ExportConfig) -> u64 {
@@ -1250,7 +1327,7 @@ impl SuiteState {
         config.output_path = free_path_beside(&self.project().export.output_path(), &taken);
         let id = self.next_job;
         self.next_job += 1;
-        self.jobs.push(ExportJob { id, output: config.output_path.clone(), state: JobState::Waiting, cancel: Default::default() });
+        self.jobs.push(ExportJob { id, output: config.output_path.clone(), state: JobState::Waiting, cancel: Default::default(), proxy_of: None });
         id
     }
 
@@ -1332,6 +1409,7 @@ impl SuiteState {
             lut_strength: 1.0,
             audio_streams: 1,
             speed: Speed::default(),
+            proxy: None,
         };
         let video_clips = if asset.kind == MediaKind::Audio { Vec::new() } else { vec![spec] };
         Some((TimelineSpec { video_clips, ..TimelineSpec::default() }, secs(view.at)))
@@ -1509,6 +1587,28 @@ mod tests {
         assert_eq!((sound.timeline_start, sound.source_start, sound.duration), (0, s(10.0), s(20.0)), "appended to the empty A1, the rest of the song from its In");
         st.source = Some(SourceView { asset: song, at: 0, mark_in: Some(s(5.0)), mark_out: Some(s(5.0)) });
         assert!(!st.edit_from_source(true, false), "nothing is marked between an In and an Out at the same time");
+    }
+
+    #[test]
+    fn proxies_are_made_once_and_drawn_only_in_the_preview() {
+        let folder = scratch("proxies");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut st = state();
+        let a = st.add_media(PathBuf::from("big.mp4"), Some(4.0), (3840, 2160), 30.0, true);
+        st.add_asset_to_timeline(a, None);
+        let jobs = st.queue_proxies(&folder, &[Codec::H264]);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!((jobs[0].2.width, jobs[0].2.height, jobs[0].2.fps), (960, 540, 30));
+        assert!(st.queue_proxies(&folder, &[Codec::H264]).is_empty(), "one is already on its way");
+
+        let made = folder.join("big-proxy.mp4");
+        std::fs::write(&made, b"made").unwrap();
+        st.project_mut().doc.media[0].proxy = Some(made.clone());
+        assert_eq!(st.project().preview_spec().video_clips[0].proxy, None, "off until asked for");
+        st.project_mut().use_proxies = true;
+        assert_eq!(st.project().preview_spec().video_clips[0].proxy, Some(made));
+        assert_eq!(st.to_timeline_spec().video_clips[0].proxy, None, "exports use the file itself");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
@@ -1761,7 +1861,7 @@ mod tests {
         assert_eq!(project.doc.video[0].clips[0].id, 2);
         assert_eq!(project.doc.audio.iter().map(|t| t.clips.len()).collect::<Vec<_>>(), [1, 1], "overlapping sounds get a track each");
         assert!(project.save(&folder).unwrap(), "it is written again in the new form");
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 8"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 9"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

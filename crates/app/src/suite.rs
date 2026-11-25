@@ -341,6 +341,15 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
             }
             SuiteFound::JobDone(id, res) => {
                 let Some(job) = s.suite.jobs.iter_mut().find(|j| j.id == id) else { continue };
+                if let (Some(original), Ok(made)) = (job.proxy_of.clone(), &res) {
+                    job.state = JobState::Done;
+                    let made = made.clone();
+                    for proj in &mut s.suite.projects {
+                        proj.learn(|doc| doc.media.iter_mut().filter(|m| m.path == original).for_each(|m| m.proxy = Some(made.clone())));
+                    }
+                    s.suite.mark_dirty();
+                    continue;
+                }
                 let name = job.output.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 job.state = match res {
                     Ok(_) => JobState::Done,
@@ -460,7 +469,7 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
         let source = s.suite.source.and_then(|view| s.suite.project().doc.media.iter().find(|m| m.id == view.asset)).map(|m| m.size).filter(|size| size.0 > 1 && size.1 > 1);
         let (w, h) = source.unwrap_or_else(|| s.suite.canvas_size());
         let fit = 800.0 / w.max(h) as f32;
-        let (timeline, t) = s.suite.source_spec().unwrap_or_else(|| (s.suite.to_timeline_spec(), secs(s.suite.project().playhead)));
+        let (timeline, t) = s.suite.source_spec().unwrap_or_else(|| (s.suite.project().preview_spec(), secs(s.suite.project().playhead)));
         let _ = worker.tx.send(SuiteAsk::RenderPreview {
             t,
             exact: s.suite.preview_exact,
@@ -970,7 +979,20 @@ fn media_bin(ui: &mut Ui, r: Rect, s: &mut State) {
         s.actions.push(Action::ImportMedia);
     }
 
-    let list_r = Rect::from_min_max(pos2(inner.left(), bar.bottom() + 8.0), inner.max);
+    let tools = Rect::from_min_size(pos2(inner.left(), bar.bottom() + 6.0), vec2(inner.width(), 28.0));
+    let mut tools_row = Row(tools);
+    if button(ui, tools_row.left(button_w(ui, "", "Make proxies", false)), "suite-proxies", "", "Make proxies", false, Kind::Ghost).on_hover_text("Lighter copies of the videos for a smooth preview; exports still use the files themselves").clicked() {
+        s.actions.push(Action::MakeProxies);
+    }
+    let switch = tools_row.right(40.0);
+    let mut using = s.suite.project().use_proxies;
+    if toggle(ui, Rect::from_center_size(switch.center(), vec2(40.0, 20.0)), "suite-use-proxies", using) {
+        using = !using;
+        s.suite.project_mut().use_proxies = using;
+        s.suite.mark_dirty();
+    }
+    ui.painter().text(tools_row.right(80.0).right_center(), Align2::RIGHT_CENTER, "Use proxies", f(12.0), DIM);
+    let list_r = Rect::from_min_max(pos2(inner.left(), tools.bottom() + 6.0), inner.max);
     if s.suite.project().doc.media.is_empty() {
         let p = ui.painter();
         let text = p.layout("Import videos, photos or audio from the PC, or send them here with Open in Kaleido Suite in Kaleido's Library, then drag them to the timeline.".to_owned(), f(12.5), FAINT, list_r.width() - 16.0);
@@ -1021,7 +1043,7 @@ fn media_bin(ui: &mut Ui, r: Rect, s: &mut State) {
             let meta = match asset.kind {
                 _ if missing => "Missing: relink it".to_owned(),
                 MediaKind::Photo => format!("Photo · {}×{}", asset.size.0, asset.size.1),
-                MediaKind::Video => format!("Video · {}", clock(asset.duration)),
+                MediaKind::Video => format!("Video · {}{}", clock(asset.duration), if asset.proxy.is_some() { " · proxy" } else { "" }),
                 MediaKind::Audio => format!("Audio · {}", clock(asset.duration)),
             };
             p.text(pos2(text_x, row_r.top() + 37.0), Align2::LEFT_CENTER, elide(ui, &meta, f(11.5), text_w_avail), f(11.5), if missing { ACCENT } else { DIM });

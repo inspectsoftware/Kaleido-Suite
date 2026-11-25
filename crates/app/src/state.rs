@@ -12,6 +12,7 @@ pub enum Action {
     PickLut(u64),
     FindBeats(PathBuf),
     MeasureLoudness,
+    MakeProxies,
     /// Saves the edit for another editor: an OpenTimelineIO file when true, an EDL when false.
     HandOver(bool),
     PickExportFolder,

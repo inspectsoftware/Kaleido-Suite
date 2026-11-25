@@ -174,6 +174,22 @@ impl App {
                         Err(why) => self.state.say(format!("Could not save {}: {why}", file.display()), true),
                     }
                 }
+                Action::MakeProxies => {
+                    let folder = win::projects_folder().with_file_name("Proxies");
+                    let _ = std::fs::create_dir_all(&folder);
+                    let codecs = self.state.codecs.clone();
+                    let jobs = self.state.suite.queue_proxies(&folder, &codecs);
+                    let count = jobs.len();
+                    for (job, timeline, config) in jobs {
+                        let cancel = self.state.suite.jobs.iter().find(|j| j.id == job).map(|j| j.cancel.clone()).unwrap_or_default();
+                        let _ = self.worker.tx.send(suite::SuiteAsk::Export { job, timeline, config, at_secs: 0.0, cancel });
+                    }
+                    if count == 0 {
+                        self.state.say("Every video has a proxy", false);
+                    } else {
+                        self.state.say(format!("Making {count} {}: see Exports", if count == 1 { "proxy" } else { "proxies" }), false);
+                    }
+                }
                 Action::MeasureLoudness => {
                     let _ = self.worker.audio_tx.send(suite::AudioAsk::Measure(self.state.suite.to_timeline_spec()));
                 }

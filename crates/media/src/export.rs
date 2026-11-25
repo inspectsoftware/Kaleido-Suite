@@ -98,6 +98,8 @@ pub struct VideoClipSpec {
     /// How many sound tracks its file has; its sound plays them all.
     pub audio_streams: usize,
     pub speed: Speed,
+    /// A lighter copy of the file to draw its pictures from; its sound comes from `path`.
+    pub proxy: Option<PathBuf>,
 }
 
 /// How fast a clip plays its source: `rate` times (zero holds one frame), backwards
@@ -276,9 +278,10 @@ impl Renderer {
             let raw = if clip.is_photo {
                 self.photos.entry(clip.path.clone()).or_insert_with(|| load_photo(&clip.path, Some((width as u32, height as u32))).ok()).clone()
             } else {
+                let file = clip.proxy.as_ref().unwrap_or(&clip.path);
                 self.viewers
-                    .entry(clip.path.clone())
-                    .or_insert_with(|| Viewer::open_within(&clip.path, (width as u32, height as u32)))
+                    .entry(file.clone())
+                    .or_insert_with(|| Viewer::open_within(file, (width as u32, height as u32)))
                     .as_mut()
                     .and_then(|v| v.frame_mode(Duration::from_secs_f32((clip.source_start + clip.speed.offset(local_t, clip.duration)).max(0.0)), exact))
             };
@@ -452,6 +455,7 @@ mod tests {
             lut_strength: 1.0,
             audio_streams: 1,
             speed: Speed::default(),
+            proxy: None,
         };
         let timeline = TimelineSpec { video_clips: vec![clip(0.0, None), clip(2.0, Some((TransitionKind::Dissolve, 1.0)))], ..TimelineSpec::default() };
         let drawn = |t: f32| timeline.drawn_at(t).iter().map(|(c, shape)| (c.timeline_start, (shape.opacity * 10.0).round())).collect::<Vec<_>>();
@@ -488,6 +492,7 @@ mod tests {
             lut_strength: 1.0,
             audio_streams: 1,
             speed: Speed::default(),
+            proxy: None,
         };
         let timeline = TimelineSpec {
             video_clips: vec![clip(Transform { scale: 0.5, x: 0.25, ..Transform::default() })],
