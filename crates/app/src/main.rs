@@ -151,6 +151,7 @@ impl App {
         for action in std::mem::take(&mut self.state.actions) {
             match action {
                 Action::ImportMedia => self.add_media(win::pick_media_files()),
+                Action::AddFiles(paths) => self.add_media(paths),
                 Action::LoadMedia(path) => {
                     let _ = self.worker.tx.send(suite::SuiteAsk::LoadAsset(path));
                 }
@@ -343,7 +344,7 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).expect("the bundled icon is a valid PNG");
-    let viewport = ViewportBuilder::default().with_inner_size(DESIGN).with_min_inner_size([960.0, 600.0]).with_icon(icon).with_visible(!hidden);
+    let viewport = ViewportBuilder::default().with_inner_size(DESIGN).with_min_inner_size([960.0, 600.0]).with_icon(icon).with_visible(!hidden).with_drag_and_drop(true);
     let viewport = if hidden { viewport.with_position(OFF_EVERY_DISPLAY).with_taskbar(false) } else { viewport };
     eframe::run_native(concat!("Kaleido Suite v", env!("CARGO_PKG_VERSION")), eframe::NativeOptions { viewport, ..Default::default() }, Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, hidden, paths)))))
 }

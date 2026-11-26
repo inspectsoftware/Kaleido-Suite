@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 pub enum Action {
     ImportMedia,
+    AddFiles(Vec<PathBuf>),
     LoadMedia(PathBuf),
     Relink(u64),
     PickLut(u64),

@@ -2220,6 +2220,19 @@ mod tests {
     }
 
     #[test]
+    fn dropped_files_and_folders_give_the_media_in_them() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/drop-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("shoot")).unwrap();
+        for name in ["shoot/b.MOV", "shoot/a.wav", "shoot/notes.txt", "cover.png", "readme.md"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let found = crate::doc::media_in(&[dir.join("shoot"), dir.join("cover.png"), dir.join("readme.md"), dir.join("gone.mp4")]);
+        assert_eq!(found, [dir.join("shoot/a.wav"), dir.join("shoot/b.MOV"), dir.join("cover.png")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_track_s_meter_reads_its_clip_s_waveform_through_its_levels() {
         let mut st = state();
         let song = st.add_media(PathBuf::from("song.wav"), Some(10.0), (0, 0), 0.0, true);

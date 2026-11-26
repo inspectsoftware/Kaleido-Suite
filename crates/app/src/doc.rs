@@ -78,7 +78,33 @@ pub enum MediaKind {
     Audio,
 }
 
+/// The files among `dropped` that Suite can use, and those directly inside dropped
+/// folders, in name order within each folder.
+pub fn media_in(dropped: &[PathBuf]) -> Vec<PathBuf> {
+    let usable = |p: &Path| p.is_file() && MediaKind::is_media(p);
+    let mut found = Vec::new();
+    for path in dropped {
+        if path.is_dir() {
+            let mut inside: Vec<PathBuf> = std::fs::read_dir(path).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| usable(p)).collect();
+            inside.sort();
+            found.extend(inside);
+        } else if usable(path) {
+            found.push(path.clone());
+        }
+    }
+    found
+}
+
 impl MediaKind {
+    /// Whether the file's extension is one Suite reads.
+    pub fn is_media(path: &Path) -> bool {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        matches!(
+            ext.as_str(),
+            "mp4" | "mov" | "mkv" | "avi" | "wmv" | "m4v" | "mts" | "webm" | "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "wav" | "mp3" | "m4a" | "aac" | "flac" | "ogg" | "wma"
+        )
+    }
+
     pub fn from_path(path: &Path) -> Self {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         match ext.as_str() {

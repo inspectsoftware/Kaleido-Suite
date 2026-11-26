@@ -45,7 +45,8 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       takes them on the command line and from a running copy's host window; the
       Kaleido release with the button is not out yet
 - [x] One copy at a time: a second start hands its files to the first
-- [ ] Drag and drop from Explorer
+- [x] Drag and drop from Explorer: files, or folders (the media directly in them),
+      with a hint while they hover; other files are left out
 
 ## Timeline
 

@@ -684,6 +684,28 @@ pub fn show(ui: &mut Ui, area: Rect, s: &mut State) {
     if s.shortcuts_open {
         shortcuts_modal(ui, area, s);
     }
+    take_dropped_files(ui, area, s);
+}
+
+/// Files dragged in from Explorer: a hint while they hover, and the media among them
+/// added when they are let go.
+fn take_dropped_files(ui: &mut Ui, area: Rect, s: &mut State) {
+    let (hovering, dropped): (bool, Vec<PathBuf>) = ui.input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect()));
+    if hovering {
+        let p = ui.ctx().layer_painter(eframe::egui::LayerId::new(Order::Foreground, ui.scope_id().with("suite-drop")));
+        p.rect_filled(area, 0.0, Color32::from_black_alpha(150));
+        outline(&p, area.shrink(12.0), R, 2.0, ACCENT);
+        p.text(area.center(), Align2::CENTER_CENTER, "Drop to add to Media", sb(18.0), TEXT);
+    }
+    if dropped.is_empty() {
+        return;
+    }
+    let media = crate::doc::media_in(&dropped);
+    if media.is_empty() {
+        s.say("Nothing to add: drop videos, photos, sound, or a folder of them", true);
+    } else {
+        s.actions.push(Action::AddFiles(media));
+    }
 }
 
 fn shortcuts_modal(ui: &mut Ui, full: Rect, s: &mut State) {
