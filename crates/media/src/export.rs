@@ -6,6 +6,7 @@ use crate::{
     gpu::{Compositor, Layer, Look, NodeLook},
     loudness::{gain_to, measure},
     mix::{SoundCache, mix, voices},
+    plugins::{Chain, PluginSlot},
     motion::{Key, Shape, SpeedCurve, TransitionKind, source_offset, transform_at},
     retime::{Retime, blend, flow},
 };
@@ -66,6 +67,10 @@ pub struct ExportConfig {
 /// The timeline's sound for `config`: mixed, then brought to its loudness target.
 fn mixed_for(timeline: &TimelineSpec, config: &ExportConfig) -> std::result::Result<Vec<[f32; 2]>, String> {
     let mut mixed = mix_timeline_audio(timeline)?;
+    let problems = through_effects(timeline, &mut mixed);
+    if !problems.is_empty() {
+        return Err(problems.join("; "));
+    }
     if let Some(target) = config.loudness_target {
         let gain = 10f32.powf(gain_to(measure(&mixed), target) / 20.0);
         mixed.iter_mut().for_each(|s| *s = [s[0] * gain, s[1] * gain]);
@@ -173,6 +178,8 @@ pub struct TimelineSpec {
     pub audio_clips: Vec<AudioClipSpec>,
     pub text_clips: Vec<TextClipSpec>,
     pub background: Background,
+    /// The plugins the whole mix goes through, in order.
+    pub effects: Vec<PluginSlot>,
 }
 
 impl TimelineSpec {
@@ -215,6 +222,10 @@ impl TimelineSpec {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.duration().to_bits().hash(&mut h);
+        for slot in self.effects.iter().filter(|s| s.enabled) {
+            (&slot.path, &slot.id).hash(&mut h);
+            slot.params.iter().for_each(|p| (p.id, p.value.to_bits()).hash(&mut h));
+        }
         for v in &self.video_clips {
             if !v.is_photo && v.audio_linked && !v.muted && v.volume > 1e-4 && v.duration > 0.0 {
                 1u8.hash(&mut h);
@@ -247,6 +258,17 @@ impl TimelineSpec {
         }
         h.finish()
     }
+}
+
+/// Runs `mixed` through the timeline's plugins, and says which of them could not be
+/// used.
+pub fn through_effects(timeline: &TimelineSpec, mixed: &mut [[f32; 2]]) -> Vec<String> {
+    if timeline.effects.iter().all(|slot| !slot.enabled) {
+        return Vec::new();
+    }
+    let mut chain = Chain::build(&timeline.effects, f64::from(RATE));
+    chain.process(mixed);
+    chain.problems
 }
 
 /// Mixes the timeline's sound for an export, failing on a clip whose sound cannot
@@ -584,6 +606,32 @@ mod tests {
     }
 
     #[test]
+    fn the_mix_goes_through_the_timeline_s_plugins() {
+        let file = Path::new("built-in/export-gain.clap");
+        crate::plugins::gain::install(file);
+        let slot = |value: f64, enabled: bool| crate::plugins::PluginSlot {
+            path: file.to_path_buf(),
+            id: "test.gain".to_owned(),
+            name: "Test Gain".to_owned(),
+            enabled,
+            params: vec![crate::plugins::Param { id: 7, name: "Gain".to_owned(), min: 0.0, max: 2.0, value }],
+        };
+        let mut timeline = TimelineSpec { effects: vec![slot(0.25, true)], ..TimelineSpec::default() };
+        let mut sound = vec![[0.4f32, 0.4]; 100];
+        assert!(through_effects(&timeline, &mut sound).is_empty());
+        assert!((sound[50][0] - 0.1).abs() < 1e-6);
+        let before = timeline.audio_fingerprint();
+        timeline.effects[0].params[0].value = 0.5;
+        assert_ne!(timeline.audio_fingerprint(), before, "a changed setting is heard at once");
+        timeline.effects = vec![slot(0.25, false)];
+        let mut untouched = vec![[0.4f32, 0.4]; 10];
+        through_effects(&timeline, &mut untouched);
+        assert_eq!(untouched[0], [0.4, 0.4]);
+        timeline.effects.push(crate::plugins::PluginSlot { path: PathBuf::from("gone.clap"), name: "Gone".to_owned(), ..Default::default() });
+        assert_eq!(through_effects(&timeline, &mut untouched).len(), 1, "an export says which plugin it could not use");
+    }
+
+    #[test]
     fn a_still_frame_draws_its_layers_where_they_were_put() {
         let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/still-test");
@@ -627,6 +675,7 @@ mod tests {
             audio_clips: Vec::new(),
             text_clips: Vec::new(),
             background: Background::White,
+            effects: Vec::new(),
         };
         let out = dir.join("still.png");
         export_still_frame(&timeline, 1.0, 160, 90, &out, false).unwrap();
@@ -666,6 +715,7 @@ mod tests {
             audio_clips: Vec::new(),
             text_clips: vec![TextClipSpec { timeline_start: 0.0, duration: 1.0, overlay: TextOverlay::default() }],
             background: Background::Black,
+            effects: Vec::new(),
         };
         let cfg = ExportConfig {
             output_path: out.clone(),

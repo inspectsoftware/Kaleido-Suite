@@ -2,7 +2,10 @@
 //! Keeps a persistent low-latency WASAPI render stream alive while active so
 //! pressing Play outputs audio immediately without Windows stream-start fade-in,
 //! and publishes an atomic playback clock so video stays in lockstep with audio.
-use crate::mix::Voice;
+use crate::{
+    mix::Voice,
+    plugins::{Chain, MAX_BLOCK, PluginSlot},
+};
 use kaleido_engine::SAMPLE_RATE as RATE;
 use std::{
     sync::{
@@ -104,9 +107,51 @@ impl AudioClock {
 }
 
 enum Cmd {
-    Play { token: u64, voices: Arc<[Voice]>, start_frame: usize, end_frame: usize },
-    Mix { voices: Arc<[Voice]>, end_frame: usize },
+    Play { token: u64, voices: Arc<[Voice]>, start_frame: usize, end_frame: usize, effects: Vec<PluginSlot> },
+    Mix { voices: Arc<[Voice]>, end_frame: usize, effects: Vec<PluginSlot> },
     Silence,
+}
+
+/// The mix's plugins as the playing thread runs them: made there, fed a block at a
+/// time, and started over when playing jumps.
+#[derive(Default)]
+struct Effects {
+    slots: Vec<PluginSlot>,
+    chain: Option<Chain>,
+    block: Vec<[f32; 2]>,
+    at: usize,
+    ready: bool,
+}
+
+impl Effects {
+    fn set(&mut self, slots: Vec<PluginSlot>) {
+        if slots != self.slots {
+            self.chain = Some(Chain::build(&slots, f64::from(RATE))).filter(|chain| !chain.is_empty());
+            self.slots = slots;
+            self.ready = false;
+        }
+    }
+
+    fn frame(&mut self, voices: &[Voice], frame: usize) -> [f32; 2] {
+        let mixed = |at: usize| voices.iter().fold([0.0, 0.0], |sum, voice| {
+            let s = voice.at_frame(at);
+            [sum[0] + s[0], sum[1] + s[1]]
+        });
+        let Some(chain) = &mut self.chain else { return mixed(frame) };
+        let end = self.at + self.block.len();
+        if !self.ready || frame < self.at || frame >= end {
+            let start = if self.ready && frame >= end && frame < end + 4 {
+                end
+            } else {
+                chain.reset();
+                frame
+            };
+            self.block = (start..start + MAX_BLOCK).map(mixed).collect();
+            chain.process(&mut self.block);
+            (self.at, self.ready) = (start, true);
+        }
+        self.block[frame - self.at]
+    }
 }
 
 enum StreamState {
@@ -141,14 +186,14 @@ impl AudioPlayer {
 
     /// Plays `voices` from timeline frame `start_frame` until `end_frame`, on the
     /// stream that is already open.
-    pub fn play(&self, token: u64, voices: Arc<[Voice]>, start_frame: usize, end_frame: usize) {
-        self.send(Cmd::Play { token, voices, start_frame, end_frame });
+    pub fn play(&self, token: u64, voices: Arc<[Voice]>, start_frame: usize, end_frame: usize, effects: Vec<PluginSlot>) {
+        self.send(Cmd::Play { token, voices, start_frame, end_frame, effects });
     }
 
     /// Goes on playing from where it is, with `voices` in place of the ones it had: a
     /// change of volume, a mute or a trim is heard within a few milliseconds.
-    pub fn remix(&self, voices: Arc<[Voice]>, end_frame: usize) {
-        self.send(Cmd::Mix { voices, end_frame });
+    pub fn remix(&self, voices: Arc<[Voice]>, end_frame: usize, effects: Vec<PluginSlot>) {
+        self.send(Cmd::Mix { voices, end_frame, effects });
     }
 
     fn send(&self, cmd: Cmd) {
@@ -196,6 +241,7 @@ unsafe fn write_frames(
     is_float: bool,
     step: f64,
     state: &mut StreamState,
+    effects: &mut Effects,
 ) {
     unsafe {
         for i in 0..frames {
@@ -204,10 +250,7 @@ unsafe fn write_frames(
                 StreamState::Playing { voices, pos, .. } => {
                     let frame = *pos as usize;
                     *pos += step;
-                    voices.iter().fold([0.0, 0.0], |sum, voice| {
-                        let s = voice.at_frame(frame);
-                        [sum[0] + s[0], sum[1] + s[1]]
-                    })
+                    effects.frame(voices, frame)
                 }
             };
             let base = ptr.add(i * out_channels * bytes_per_sample);
@@ -270,10 +313,11 @@ fn run_playback(
         let idle_cushion = period_frames.clamp(1, (buffer_frames / 2).max(1));
 
         let mut state = StreamState::Paused;
+        let mut effects = Effects::default();
         if buffer_frames > 0 {
             let prefill = idle_cushion.min(buffer_frames);
             let ptr = render.GetBuffer(prefill as u32)?;
-            write_frames(ptr, prefill, out_channels, bytes_per_sample, is_float, step, &mut state);
+            write_frames(ptr, prefill, out_channels, bytes_per_sample, is_float, step, &mut state, &mut effects);
             render.ReleaseBuffer(prefill as u32, 0)?;
         }
         client.Start()?;
@@ -282,8 +326,13 @@ fn run_playback(
             let commands = pending.lock().map(|mut queue| std::mem::take(&mut *queue)).unwrap_or_default();
             for cmd in commands {
                 match cmd {
-                    Cmd::Play { token, voices, start_frame, end_frame } => state = StreamState::Playing { token, voices, start_frame, end_frame, pos: start_frame as f64 },
-                    Cmd::Mix { voices: new, end_frame: new_end } => {
+                    Cmd::Play { token, voices, start_frame, end_frame, effects: slots } => {
+                        effects.set(slots);
+                        effects.ready = false;
+                        state = StreamState::Playing { token, voices, start_frame, end_frame, pos: start_frame as f64 };
+                    }
+                    Cmd::Mix { voices: new, end_frame: new_end, effects: slots } => {
+                        effects.set(slots);
                         if let StreamState::Playing { voices, end_frame, .. } = &mut state {
                             (*voices, *end_frame) = (new, new_end);
                         }
@@ -298,14 +347,14 @@ fn run_playback(
                     if padding < idle_cushion && avail > 0 {
                         let to_write = (idle_cushion - padding).min(avail);
                         let ptr = render.GetBuffer(to_write as u32)?;
-                        write_frames(ptr, to_write, out_channels, bytes_per_sample, is_float, step, &mut state);
+                        write_frames(ptr, to_write, out_channels, bytes_per_sample, is_float, step, &mut state, &mut effects);
                         render.ReleaseBuffer(to_write as u32, 0)?;
                     }
                 }
                 StreamState::Playing { .. } => {
                     let written = if avail > 0 {
                         let ptr = render.GetBuffer(avail as u32)?;
-                        write_frames(ptr, avail, out_channels, bytes_per_sample, is_float, step, &mut state);
+                        write_frames(ptr, avail, out_channels, bytes_per_sample, is_float, step, &mut state, &mut effects);
                         render.ReleaseBuffer(avail as u32, 0)?;
                         avail
                     } else {

@@ -204,6 +204,16 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       puts each on an audio track of its own (a Kaleido recording's microphone and
       desktop sound)
 
+## Plugins
+
+- [x] CLAP audio effects on the master: found in the usual CLAP folders, added from
+      the mixer, switched off or taken out, every setting a slider; heard while
+      playing, measured for loudness, and in every export
+- [ ] A plugin's own window
+- [ ] Effects on single tracks and buses
+- [ ] VST3 audio effects
+- [ ] OpenFX video effects
+
 ## Export
 
 - [x] MP4 and MOV

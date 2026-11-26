@@ -12,9 +12,10 @@ use crate::{
 use eframe::egui::*;
 use kaleido_engine::{Codec, RateControl};
 use kaleido_suite_media::{
+    plugins::{Plugin, PluginSlot, describe, folders as plugin_folders, installed},
     retime::Retime,
     export::{
-        ExportConfig, TimelineSpec, Renderer, export_still_frame, export_timeline, mix_timeline_audio_cached,
+        ExportConfig, TimelineSpec, Renderer, export_still_frame, export_timeline, mix_timeline_audio_cached, through_effects,
     },
     fx::{Background, Blend, ColorGrade, Curve, Effects, FILTERS, FONTS, KeyKind, Keyer, MAX_NODES, Node, Qualifier, SourceColour, TextAlign, TextMotion, Tone, Transform, Window, WindowShape, load_photo},
     motion::{Ease, SpeedCurve, TransitionKind},
@@ -42,6 +43,7 @@ pub enum SuiteAsk {
     Export { job: u64, timeline: TimelineSpec, config: ExportConfig, at_secs: f32, cancel: Arc<AtomicBool> },
     ExportFrame { timeline: TimelineSpec, at_secs: f32, width: u32, height: u32, output: PathBuf, jpeg: bool },
     TrackWindow(TrackRequest),
+    LoadPlugin(PathBuf),
 }
 
 pub enum AudioAsk {
@@ -65,6 +67,7 @@ pub enum SuiteFound {
     JobDone(u64, Result<PathBuf, String>),
     FrameDone(Result<PathBuf, String>),
     Tracked { clip: u64, node: usize, path: Result<Vec<[f32; 3]>, String> },
+    PluginLoaded(Result<PluginSlot, String>),
     Codecs(Vec<Codec>),
 }
 
@@ -128,7 +131,7 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                             let voices: Arc<[Voice]> = voices(&timeline, &mut sounds).into();
                             let (start, end) = (frames(start_secs), frames(timeline.duration()));
                             match live {
-                                Some(player) if voices.iter().any(|v| v.end() > start) => player.play(token, voices, start, end),
+                                Some(player) if voices.iter().any(|v| v.end() > start) => player.play(token, voices, start, end, timeline.effects.clone()),
                                 _ => {
                                     if let Some(player) = live {
                                         player.silence();
@@ -140,11 +143,13 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                         }
                         Some(AudioAsk::Remix { timeline }) => {
                             if let Some(player) = live {
-                                player.remix(voices(&timeline, &mut sounds).into(), frames(timeline.duration()));
+                                player.remix(voices(&timeline, &mut sounds).into(), frames(timeline.duration()), timeline.effects.clone());
                             }
                         }
                         Some(AudioAsk::Measure(timeline)) => {
-                            let found = measure(&mix_timeline_audio_cached(&timeline, &mut sounds));
+                            let mut mixed = mix_timeline_audio_cached(&timeline, &mut sounds);
+                            through_effects(&timeline, &mut mixed);
+                            let found = measure(&mixed);
                             let _ = tx_peaks.send(SuiteFound::Measured(timeline.audio_fingerprint(), found));
                             wake_audio();
                         }
@@ -281,6 +286,19 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                             wake_exp();
                         });
                     }
+                    SuiteAsk::LoadPlugin(path) => {
+                        let tx_plugin = tx_out.clone();
+                        let wake_plugin = wake.clone();
+                        let _ = std::thread::Builder::new().name("suite-plugin".into()).spawn(move || {
+                            let loaded = describe(&path).and_then(|listed| {
+                                let (id, name) = listed.into_iter().next().ok_or_else(|| "The file holds no plugins".to_owned())?;
+                                let params = Plugin::open(&path, &id, 48_000.0)?.params();
+                                Ok(PluginSlot { path, id, name, enabled: true, params })
+                            });
+                            let _ = tx_plugin.send(SuiteFound::PluginLoaded(loaded));
+                            wake_plugin();
+                        });
+                    }
                     SuiteAsk::TrackWindow(ask) => {
                         let tx_track = tx_out.clone();
                         let wake_track = wake.clone();
@@ -378,6 +396,14 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
                     _ => {}
                 }
             }
+            SuiteFound::PluginLoaded(loaded) => match loaded {
+                Ok(slot) => {
+                    s.say(format!("{} added to the master", slot.name), false);
+                    s.suite.project_mut().doc.effects.push(slot);
+                    s.suite.mark_dirty();
+                }
+                Err(why) => s.say(why, true),
+            },
             SuiteFound::Tracked { clip, node, path } => match path {
                 Ok(path) if s.suite.tracked(clip, node, path.clone()) => s.say(format!("Window tracked over {:.1} s", path.last().map_or(0.0, |p| p[0]) - path.first().map_or(0.0, |p| p[0])), false),
                 Ok(_) => {}
@@ -1403,6 +1429,8 @@ fn mixer_panel(ui: &mut Ui, r: Rect, s: &mut State) {
         s.suite.mixer_open = false;
         return;
     }
+    let installed = s.suite.installed_plugins.get_or_insert_with(|| installed(&plugin_folders())).clone();
+    let mut want_plugin = None;
     let doc = &s.suite.project().doc;
     let tracks: Vec<TrackRef> = (0..doc.video.len()).map(|index| TrackRef { kind: TrackKind::Video, index }).chain((0..doc.audio.len()).map(|index| TrackRef { kind: TrackKind::Audio, index })).collect();
     let levels: Vec<f32> = tracks.iter().map(|t| s.suite.level(*t)).collect();
@@ -1490,10 +1518,59 @@ fn mixer_panel(ui: &mut Ui, r: Rect, s: &mut State) {
             doc.master = v;
             changed = true;
         }
+        let (label, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+        ui.painter().text(label.left_center(), Align2::LEFT_CENTER, "Master effects", f(12.0), DIM);
+        let mut gone = None;
+        for (i, slot) in doc.effects.iter_mut().enumerate() {
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+            card(ui, row, INSET);
+            let mut parts = Row(row.shrink2(vec2(10.0, 4.0)));
+            let open_id = ui.scope_id().with(("fx-open", i));
+            let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+            if toggle(ui, Rect::from_center_size(parts.left(40.0).center(), vec2(40.0, 20.0)), ("fx-on", i), slot.enabled) {
+                slot.enabled ^= true;
+                changed = true;
+            }
+            parts.left(6.0);
+            if icon_button(ui, parts.right(26.0), ("fx-remove", i), ico::CLOSE).on_hover_text("Take the effect out").clicked() {
+                gone = Some(i);
+            }
+            let name_r = parts.left(parts.0.width());
+            let label = format!("{}  ·  {} settings", slot.name, slot.params.len());
+            if ui.interact(name_r, ui.scope_id().with(("fx-name", i)), Sense::click()).on_hover_text("Show or hide its settings").clicked() {
+                ui.data_mut(|d| d.insert_temp(open_id, !open));
+            }
+            ui.painter().text(name_r.left_center(), Align2::LEFT_CENTER, elide(ui, &label, sb(11.5), name_r.width()), sb(11.5), TEXT);
+            if open {
+                for param in &mut slot.params {
+                    let mut value = param.value as f32;
+                    if slider_row(ui, ("fx-param", i, param.id), &param.name, &mut value, param.min as f32, param.max as f32, |v| format!("{v:.2}")) {
+                        param.value = f64::from(value);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Some(i) = gone {
+            doc.effects.remove(i);
+            changed = true;
+        }
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+        let add = button(ui, row, "fx-add", ico::PLUS, "Add a CLAP effect", true, Kind::Ghost);
+        let names: Vec<String> = installed.iter().map(|p| p.file_stem().map_or_else(String::new, |n| n.to_string_lossy().into_owned())).collect();
+        let options: Vec<&str> = if names.is_empty() { vec!["No CLAP plugins found"] } else { names.iter().map(String::as_str).collect() };
+        if let Some(pick) = popup(ui, &add, row, &options, usize::MAX)
+            && let Some(path) = installed.get(pick)
+        {
+            want_plugin = Some(path.clone());
+        }
     });
     fade_scroll(child.painter(), &faded, PANEL);
     if changed {
         s.suite.mark_dirty();
+    }
+    if let Some(path) = want_plugin {
+        s.actions.push(Action::AddPlugin(path));
     }
 }
 

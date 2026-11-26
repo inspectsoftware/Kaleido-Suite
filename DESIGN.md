@@ -67,6 +67,7 @@ beside it.
 | Beats | `beats.rs` | A song's beats: how much louder each hundredth of a second gets (low sound counted twice), the tempo as the shortest strong period of that between 60 and 180 beats a minute, and a grid at that tempo placed where the onsets line up best. Tested on a click track. |
 | Tracking | `track.rs` | Follows a window's patch through a clip: the file decoded small and in grey, around the playhead up to thirty seconds each way, each frame's patch found in the next by the least sum of differences within ten pixels. Tested on a moving square, and on a real file in the hardware test. |
 | Retiming | `retime.rs` | The picture between two frames: blended, or by optical flow — block motion on a quarter-size grey picture (8 × 8 blocks, six steps each way, a nudge toward no motion, a 3 × 3 median after), interpolated per pixel, both frames sampled along it to the moment and mixed. Tested on a moving square. |
+| Plugins | `plugins.rs` | A CLAP host written against the C ABI: finding `.clap` files, loading each once (its entry kept until its last plugin goes), listing its plugins, making one at 48 kHz, reading and setting its parameters (as events with the next block), and running it over stereo sound in blocks of 512. A chain is the slots of a timeline made into plugins. Tested with a gain plugin built into the tests. |
 | Sync | `sync.rs` | How much later the same sound comes in one recording than another: the lag at which their loudness envelopes, each less its mean, agree the most. Tested on claps. |
 | Loudness | `loudness.rs` | ITU-R BS.1770 / EBU R128: K-weighting (two biquads at 48 kHz), 400 ms blocks a quarter apart, the absolute gate at -70 LUFS and the relative gate 10 LU down; the peak; and the gain that brings a mix to a target without passing -1 dBFS. Tested on a 1 kHz tone. |
 | Scopes | `scopes.rs` | A luma waveform (256 × 128), a vectorscope (Rec. 709 Cb and Cr, 128 × 128) and an RGB histogram, drawn from the preview picture on the worker when the scopes are open. |
@@ -361,7 +362,14 @@ every codec.
    quarter size and honest about its limits (fine detail moving differently inside
    a block smears). Scrubbing shows the nearest frame; the made frames appear when
    the preview settles and in every export.
-31. **The installer has no `AppMutex`.** The updater runs the setup with
+31. **Plugins are CLAP, on the master, in every place sound is made.** CLAP is a plain
+   C ABI, so the host needs no SDK and no C++; VST3's COM interfaces and OpenFX's
+   suites are much larger and wait. The chain runs after the mix wherever a mix is
+   made: an export, a loudness measurement, and the playing thread, which mixes a
+   block of 512 frames ahead, runs it through plugins it made itself, and starts
+   them over after a jump. The tests never load a plugin from the PC (one could open
+   a window or ask for a licence); a gain plugin built into the tests stands in.
+32. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

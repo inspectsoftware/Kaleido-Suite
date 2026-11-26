@@ -313,7 +313,7 @@ pub struct History {
 
 const UNDO_STEPS: usize = 200;
 const PROJECT_FORMAT: &str = "kaleido-suite-project";
-const PROJECT_VERSION: u64 = 19;
+const PROJECT_VERSION: u64 = 20;
 
 /// One project: its media bin, timeline, playhead and export settings, in a tab of its
 /// own and kept in a file of its own.
@@ -1184,7 +1184,8 @@ impl SuiteProject {
             .flat_map(|t| &t.clips)
             .map(|c| TextClipSpec { timeline_start: secs(c.timeline_start), duration: secs(c.duration), overlay: c.overlay.clone() })
             .collect();
-        TimelineSpec { video_clips, audio_clips, text_clips, background: doc.canvas.background }
+        let effects = if depth == 0 { doc.effects.clone() } else { Vec::new() };
+        TimelineSpec { video_clips, audio_clips, text_clips, background: doc.canvas.background, effects }
     }
 }
 
@@ -1347,6 +1348,8 @@ pub struct SuiteState {
     pub waveforms: HashMap<(PathBuf, usize), std::sync::Arc<[f32]>>,
     /// The colour node whose mask the preview shows, by clip and node.
     pub mask_shown: Option<(u64, usize)>,
+    /// The CLAP plugin files found on the PC, looked for when first needed.
+    pub installed_plugins: Option<Vec<PathBuf>>,
     /// The clip whose key and matte the preview shows in grey.
     pub matte_shown: Option<u64>,
     /// The colour node the inspector shows: 0 for the clip's own grade, then its nodes.
@@ -1402,6 +1405,7 @@ impl SuiteState {
             mask_shown: None,
             grade_node: 0,
             matte_shown: None,
+            installed_plugins: None,
             renaming: None,
             projects_list: None,
             export_open: false,
@@ -2484,7 +2488,7 @@ mod tests {
         assert_eq!(project.doc.video[0].clips[0].id, 2);
         assert_eq!(project.doc.audio.iter().map(|t| t.clips.len()).collect::<Vec<_>>(), [1, 1], "overlapping sounds get a track each");
         assert!(project.save(&folder).unwrap(), "it is written again in the new form");
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 19"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 20"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

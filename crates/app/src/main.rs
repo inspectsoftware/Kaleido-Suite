@@ -197,6 +197,10 @@ impl App {
                 Action::FindBeats(path) => {
                     let _ = self.worker.audio_tx.send(suite::AudioAsk::FindBeats(path));
                 }
+                Action::AddPlugin(path) => {
+                    let _ = self.worker.tx.send(suite::SuiteAsk::LoadPlugin(path));
+                    self.state.say("Loading the plugin…", false);
+                }
                 Action::TrackWindow(clip, node) => match self.state.suite.track_request(clip, node) {
                     Some(ask) => {
                         let _ = self.worker.tx.send(suite::SuiteAsk::TrackWindow(ask));
@@ -600,8 +604,10 @@ mod shots {
             let music = doc.add_bus("Music");
             doc.add_bus("Dialogue");
             doc.audio[1].bus = Some(music);
+            doc.effects.push(kaleido_suite_media::plugins::PluginSlot { path: PathBuf::from(r"C:\Program Files\Common Files\CLAP\Limiter.clap"), id: "limiter".to_owned(), name: "Limiter".to_owned(), enabled: true, params: Vec::new() });
+            suite.installed_plugins = Some(vec![PathBuf::from(r"C:\Program Files\Common Files\CLAP\Limiter.clap")]);
         }
-        shot_at(vec2(1280.0, 800.0), 1.5, "suite-mixer.png");
+        shot_at(vec2(1280.0, 1000.0), 1.5, "suite-mixer.png");
         state.borrow_mut().suite.mixer_open = false;
         {
             let state = &mut state.borrow_mut();
