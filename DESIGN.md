@@ -496,7 +496,13 @@ every codec.
    needed, so it costs nothing on the processor at play time; evening the light is
    a change of exposure in the grade. Both follow the source's time, so trims and
    speed keep them. Only shifts are held, not turns.
-49. **The installer has no `AppMutex`.** The updater runs the setup with
+49. **Studio shows source and program at once.** The worker draws the source
+   monitor's picture as a second picture beside the program's, from its own
+   timeline of the one file, so marking a part never hides the edit it goes into.
+   Bars that cannot fit in half the width drop their least needed controls first,
+   the ones with keys of their own. The mixer docks where the media bin is, so the
+   inspector stays beside it.
+50. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

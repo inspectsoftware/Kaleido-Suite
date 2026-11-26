@@ -42,7 +42,7 @@ type Picture = (usize, usize, Vec<u8>);
 
 pub enum SuiteAsk {
     LoadAsset(PathBuf),
-    RenderPreview { t: f32, exact: bool, timeline: TimelineSpec, size: (usize, usize), scopes: bool, before: Option<TimelineSpec> },
+    RenderPreview { t: f32, exact: bool, timeline: TimelineSpec, size: (usize, usize), scopes: bool, before: Option<TimelineSpec>, source: Option<(TimelineSpec, f32, (usize, usize))> },
     Export { job: u64, timeline: TimelineSpec, config: ExportConfig, at_secs: f32, cancel: Arc<AtomicBool> },
     ExportFrame { timeline: TimelineSpec, at_secs: f32, width: u32, height: u32, output: PathBuf, jpeg: bool },
     TrackWindow(TrackRequest),
@@ -69,7 +69,7 @@ pub enum SuiteFound {
     Peaks { path: PathBuf, stream: usize, peaks: Arc<[f32]> },
     Beats { path: PathBuf, beats: Vec<f32> },
     Measured(u64, Loudness),
-    Preview { picture: Picture, undecodable: bool, scopes: Option<[Picture; 3]>, before: Option<Picture> },
+    Preview { picture: Picture, undecodable: bool, scopes: Option<[Picture; 3]>, before: Option<Picture>, source: Option<Picture> },
     JobProgress(u64, f32),
     JobDone(u64, Result<PathBuf, String>),
     FrameDone(Result<PathBuf, String>),
@@ -269,11 +269,12 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                         let _ = tx_out.send(SuiteFound::AssetLoaded { path, found, duration, size, fps, audio_tracks, thumb });
                         wake();
                     }
-                    SuiteAsk::RenderPreview { t, exact, timeline, size: (pw, ph), scopes, before } => {
+                    SuiteAsk::RenderPreview { t, exact, timeline, size: (pw, ph), scopes, before, source } => {
                         let (rgba, undecodable) = renderer.render(&timeline, t, pw, ph, exact).unwrap_or_else(|why| (vec![0; pw * ph * 4], Some(PathBuf::from(why))));
                         let scopes = scopes.then(|| [waveform(&rgba, pw, ph), vectorscope(&rgba), histogram(&rgba)]);
                         let before = before.and_then(|spec| renderer.render(&spec, t, pw, ph, exact).ok()).map(|(pixels, _)| (pw, ph, pixels));
-                        let _ = tx_out.send(SuiteFound::Preview { picture: (pw, ph, rgba), undecodable: undecodable.is_some(), scopes, before });
+                        let source = source.and_then(|(spec, at, (sw, sh))| renderer.render(&spec, at, sw, sh, exact).ok().map(|(pixels, _)| (sw, sh, pixels)));
+                        let _ = tx_out.send(SuiteFound::Preview { picture: (pw, ph, rgba), undecodable: undecodable.is_some(), scopes, before, source });
                         wake();
                     }
                     SuiteAsk::Export { job, timeline, config, at_secs, cancel } => {
@@ -401,7 +402,8 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
                     proj.learn_file(&path, length, size, fps, audio_tracks);
                 }
             }
-            SuiteFound::Preview { picture, undecodable, scopes, before } => {
+            SuiteFound::Preview { picture, undecodable, scopes, before, source } => {
+                s.suite.source_preview = source.map(|picture| make_tex("suite-source", picture));
                 s.suite.preview_undecodable = undecodable;
                 if let Some(pictures) = scopes {
                     s.suite.scopes = Some(pictures.map(|picture| make_tex("suite-scope", picture)));
@@ -602,14 +604,19 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
 
     if s.suite.preview_dirty {
         s.suite.preview_dirty = false;
-        let source = s.suite.source.and_then(|view| s.suite.project().doc.media.iter().find(|m| m.id == view.asset)).map(|m| m.size).filter(|size| size.0 > 1 && size.1 > 1);
-        let (w, h) = source.unwrap_or_else(|| s.suite.canvas_size());
+        let fitted = |(w, h): (u32, u32)| {
+            let fit = 800.0 / w.max(h).max(1) as f32;
+            (((w as f32 * fit) as usize).max(2), ((h as f32 * fit) as usize).max(2))
+        };
+        let (w, h) = s.suite.canvas_size();
+        let source_size = s.suite.source.and_then(|view| s.suite.project().doc.media.iter().find(|m| m.id == view.asset)).map(|m| m.size).filter(|size| size.0 > 1 && size.1 > 1).unwrap_or((w, h));
         let fit = 800.0 / w.max(h) as f32;
         let selected = s.suite.project().selected();
         let mask = s.suite.mask_shown.filter(|(id, _)| selected == Some(Selection::Video(*id)));
         let matte = s.suite.matte_shown.filter(|id| selected == Some(Selection::Video(*id)));
-        let (timeline, t) = s.suite.source_spec().unwrap_or_else(|| (s.suite.project().preview_spec_showing(mask, matte), secs(s.suite.project().playhead)));
-        let before = (s.page == Page::Spectrum && s.suite.compare == Compare::Before && s.suite.source.is_none()).then(|| ungraded(timeline.clone()));
+        let (timeline, t) = (s.suite.project().preview_spec_showing(mask, matte), secs(s.suite.project().playhead));
+        let source = s.suite.source_spec().filter(|_| s.page == Page::Studio).map(|(spec, at)| (spec, at, fitted(source_size)));
+        let before = (s.page == Page::Spectrum && s.suite.compare == Compare::Before).then(|| ungraded(timeline.clone()));
         let _ = worker.tx.send(SuiteAsk::RenderPreview {
             t,
             exact: s.suite.preview_exact,
@@ -617,6 +624,7 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
             size: (((w as f32 * fit) as usize).max(2), ((h as f32 * fit) as usize).max(2)),
             scopes: s.suite.scopes_open || s.page == Page::Spectrum,
             before,
+            source,
         });
     }
 }
@@ -728,10 +736,21 @@ pub fn show(ui: &mut Ui, area: Rect, s: &mut State) {
         Page::Studio => {
             let panes = panes(ui, work, s, Some((work.width() * 0.22).clamp(230.0, 290.0)), (work.width() * 0.25).clamp(280.0, 340.0), (work.height() * 0.34).clamp(200.0, 265.0));
             if let Some(left) = panes.left {
-                media_bin(ui, left, s);
+                if s.suite.mixer_open {
+                    mixer_panel(ui, left, s);
+                } else {
+                    media_bin(ui, left, s);
+                }
             }
-            preview_panel(ui, panes.centre, s);
-            inspector_panel(ui, panes.right, s, &[InspectorTab::Color, InspectorTab::Effects, InspectorTab::Layer, InspectorTab::Speed, InspectorTab::Graph], true);
+            match s.suite.source {
+                Some(view) => {
+                    let middle = panes.centre.center().x;
+                    source_panel(ui, Rect::from_min_max(panes.centre.min, pos2(middle - GAP / 2.0, panes.centre.bottom())), s, view);
+                    preview_panel(ui, Rect::from_min_max(pos2(middle + GAP / 2.0, panes.centre.top()), panes.centre.max), s);
+                }
+                None => preview_panel(ui, panes.centre, s),
+            }
+            inspector_panel(ui, panes.right, s, &[InspectorTab::Layer, InspectorTab::Speed, InspectorTab::Sound, InspectorTab::Color, InspectorTab::Effects, InspectorTab::Graph], true);
             timeline_panel(ui, panes.bottom, s);
         }
         Page::Spectrum => {
@@ -1661,7 +1680,7 @@ fn source_panel(ui: &mut Ui, r: Rect, s: &mut State, view: SourceView) {
     let rate = s.suite.project().doc.rate;
     if asset.kind == MediaKind::Audio {
         p.text(picture_r.center(), Align2::CENTER_CENTER, format!("Sound: {}", asset.name), f(13.5), DIM);
-    } else if let Some(texture) = &s.suite.preview {
+    } else if let Some(texture) = &s.suite.source_preview {
         picture(ui, picture_r.shrink(2.0), texture, 0.0);
     }
     p.text(picture_r.left_top() + vec2(12.0, 14.0), Align2::LEFT_CENTER, format!("SOURCE · {}", asset.name), sb(11.5), TEXT);
@@ -1691,20 +1710,28 @@ fn source_panel(ui: &mut Ui, r: Rect, s: &mut State, view: SourceView) {
     }
 
     let mut row = Row(bar);
-    digits(ui, row.left(132.0).left_center() + vec2(4.0, 0.0), Align2::LEFT_CENTER, &timecode(view.at, rate), 1.8, TEXT);
-    let marked = format!("{} long", timecode(to - from, rate));
-    ui.painter().text(row.left(130.0).left_center(), Align2::LEFT_CENTER, marked, f(12.0), DIM);
+    if bar.width() >= 560.0 {
+        digits(ui, row.left(132.0).left_center() + vec2(4.0, 0.0), Align2::LEFT_CENTER, &timecode(view.at, rate), 1.8, TEXT);
+    } else {
+        ui.painter().text(picture_r.right_top() + vec2(-12.0, 14.0), Align2::RIGHT_CENTER, timecode(view.at, rate), mono(12.0), TEXT);
+    }
+    if bar.width() > 700.0 {
+        let marked = format!("{} long", timecode(to - from, rate));
+        ui.painter().text(row.left(130.0).left_center(), Align2::LEFT_CENTER, marked, f(12.0), DIM);
+    }
     if icon_button(ui, row.right(34.0), "source-close", ico::CLOSE).on_hover_text("Back to the timeline (Esc)").clicked() {
         s.suite.source = None;
         s.suite.mark_dirty();
         return;
     }
     let act = |ui: &Ui, row: &mut Row, salt: &str, label: &str, hint: &str, kind: Kind| button(ui, row.right(button_w(ui, "", label, false)), salt, "", label, false, kind).on_hover_text(hint).clicked();
-    let append = act(ui, &mut row, "source-append", "Append", "Put it after the last clip of the target track", Kind::Ghost);
+    let room = row.0.width();
+    let need = |labels: &[&str]| labels.iter().map(|l| button_w(ui, "", l, false)).sum::<f32>();
+    let append = room >= need(&["Append", "Overwrite", "Insert", "Out", "In"]) && act(ui, &mut row, "source-append", "Append", "Put it after the last clip of the target track", Kind::Ghost);
     let over = act(ui, &mut row, "source-over", "Overwrite", "Put it at the playhead over what is there (.)", Kind::Plain);
     let insert = act(ui, &mut row, "source-insert", "Insert", "Put it at the playhead, moving what follows later (,)", Kind::Plain);
-    let out = act(ui, &mut row, "source-out", "Out", "Mark where the part ends (O)", Kind::Ghost);
-    let inn = act(ui, &mut row, "source-in", "In", "Mark where the part starts (I)", Kind::Ghost);
+    let out = row.0.width() >= need(&["Out", "In"]) && act(ui, &mut row, "source-out", "Out", "Mark where the part ends (O)", Kind::Ghost);
+    let inn = row.0.width() >= need(&["In"]) && act(ui, &mut row, "source-in", "In", "Mark where the part starts (I)", Kind::Ghost);
     if inn || out {
         s.suite.source = Some(SourceView { mark_in: if inn { Some(view.at) } else { view.mark_in }, mark_out: if out { Some(view.at) } else { view.mark_out }, ..view });
     }
@@ -1714,9 +1741,6 @@ fn source_panel(ui: &mut Ui, r: Rect, s: &mut State, view: SourceView) {
 }
 
 fn preview_panel(ui: &mut Ui, r: Rect, s: &mut State) {
-    if let Some(view) = s.suite.source {
-        return source_panel(ui, r, s, view);
-    }
     card(ui, r, PANEL);
     let inner = r.shrink(8.0);
     let bar = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 34.0), inner.max);
@@ -1805,21 +1829,24 @@ fn preview_panel(ui: &mut Ui, r: Rect, s: &mut State) {
         s.suite.project_mut().export.sync_preset_bitrate(src);
         s.suite.export_open = true;
     }
-    if s.page != Page::Spectrum && icon_button(ui, row.right(34.0), "suite-scopes", ico::SCOPES).on_hover_text("Scopes: waveform, vectorscope and histogram").clicked() {
+    if s.page != Page::Spectrum && row.0.width() >= 34.0 && icon_button(ui, row.right(34.0), "suite-scopes", ico::SCOPES).on_hover_text("Scopes: waveform, vectorscope and histogram").clicked() {
         s.suite.scopes_open ^= true;
         s.suite.mixer_open = false;
         s.suite.mark_dirty();
     }
-    if !matches!(s.page, Page::Spectrum | Page::Fx) && icon_button(ui, row.right(34.0), "suite-mixer", ico::SOUND).on_hover_text("Mixer: track levels, buses and the master").clicked() {
+    if !matches!(s.page, Page::Spectrum | Page::Fx) && row.0.width() >= 34.0 && icon_button(ui, row.right(34.0), "suite-mixer", ico::SOUND).on_hover_text("Mixer: track levels, buses and the master").clicked() {
         s.suite.mixer_open ^= true;
         s.suite.scopes_open = false;
     }
-    if icon_button(ui, row.right(34.0), "suite-export-frame", ico::CAMERA).on_hover_text("Save the picture under the playhead as a PNG").clicked() {
+    if row.0.width() >= 34.0 && icon_button(ui, row.right(34.0), "suite-export-frame", ico::CAMERA).on_hover_text("Save the picture under the playhead as a PNG").clicked() {
         s.actions.push(Action::ExportFrame);
     }
     row.right(6.0);
     if s.page == Page::Spectrum {
         return compare_controls(ui, &mut row, s);
+    }
+    if s.page == Page::Studio && s.suite.source.is_some() {
+        return;
     }
     if s.page == Page::Fx {
         let label = if s.suite.board_open { "Timeline" } else { "Node board" };
@@ -2022,7 +2049,7 @@ fn meter(ui: &Ui, r: Rect, level: f32) {
 
 fn mixer_panel(ui: &mut Ui, r: Rect, s: &mut State) {
     let inner = tile(ui, r, "Mixer", "", false);
-    if icon_button(ui, Rect::from_min_size(pos2(inner.right() - 28.0, r.top() + 6.0), vec2(28.0, 28.0)), "mixer-close", ico::CLOSE).on_hover_text("Back to the inspector").clicked() {
+    if icon_button(ui, Rect::from_min_size(pos2(inner.right() - 28.0, r.top() + 6.0), vec2(28.0, 28.0)), "mixer-close", ico::CLOSE).on_hover_text("Back to the media").clicked() {
         s.suite.mixer_open = false;
         return;
     }
@@ -2507,9 +2534,6 @@ fn effects_rows(ui: &mut Ui, place: PluginTarget, effects: &mut Vec<PluginSlot>,
 }
 
 fn inspector_panel(ui: &mut Ui, r: Rect, s: &mut State, tabs: &[InspectorTab], studio: bool) {
-    if studio && s.suite.mixer_open {
-        return mixer_panel(ui, r, s);
-    }
     if studio && s.suite.scopes_open {
         return scopes_panel(ui, r, s, true);
     }
@@ -2942,12 +2966,19 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64, tabs: &[Ins
     let tab = tabs.get(tab_idx).copied().unwrap_or(InspectorTab::Color);
     let mut top = inner.top();
     if tabs.len() > 1 {
-        let tab_r = Rect::from_min_size(inner.min, vec2(inner.width(), 28.0));
-        let labels: Vec<&str> = tabs.iter().map(|t| t.label()).collect();
-        if let Some(pick) = segmented(ui, tab_r, "suite-insp-tabs", &labels, tab_idx) {
-            s.suite.project_mut().inspector_tab = tabs[pick];
+        let rows: Vec<&[InspectorTab]> = if tabs.len() > 4 { tabs.chunks(tabs.len().div_ceil(2)).collect() } else { vec![tabs] };
+        let mut first = 0;
+        for (n, part) in rows.iter().enumerate() {
+            let tab_r = Rect::from_min_size(pos2(inner.left(), top), vec2(inner.width(), 28.0));
+            let labels: Vec<&str> = part.iter().map(|t| t.label()).collect();
+            let chosen = tab_idx.checked_sub(first).filter(|i| *i < part.len()).unwrap_or(usize::MAX);
+            if let Some(pick) = segmented(ui, tab_r, ("suite-insp-tabs", n), &labels, chosen) {
+                s.suite.project_mut().inspector_tab = part[pick];
+            }
+            first += part.len();
+            top = tab_r.bottom() + 4.0;
         }
-        top = tab_r.bottom() + 8.0;
+        top += 4.0;
     }
 
     let body = Rect::from_min_max(pos2(inner.left(), top), pos2(inner.right() - 6.0, inner.bottom()));
@@ -2992,7 +3023,8 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64, tabs: &[Ins
             }
             ui.add_space(6.0);
         }
-        if tab == InspectorTab::Focus {
+        if tab == InspectorTab::Sound {
+        } else if tab == InspectorTab::Focus {
             let pct = |v: f32| format!("{:.0}%", v * 100.0);
             let signed = |v: f32| format!("{:+.0}", v * 100.0);
             let fixed = &mut clip.correction;
@@ -3225,12 +3257,11 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64, tabs: &[Ins
             dirty |= node_rows(ui, clip, &mut grade_node, &mut mask_shown, &mut want_track);
         }
 
-        if !clip.is_photo {
-            ui.add_space(6.0);
-            let (div, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-            ui.painter().hline(div.x_range(), div.center().y, Stroke::new(1.0, LINE));
-            ui.add_space(4.0);
-            if clip.audio_linked {
+        if tab == InspectorTab::Sound {
+            if clip.is_photo {
+                let (nr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+                ui.painter().text(nr.left_center(), Align2::LEFT_CENTER, "A photo has no sound", f(12.0), DIM);
+            } else if clip.audio_linked {
                 dirty |= slider_row(ui, "v-vol", "Audio Volume", &mut clip.volume, 0.0, 2.0, |v| format!("{:.0}%", v * 100.0));
                 dirty |= toggle_row(ui, "v-mute", "Mute Audio", &mut clip.muted);
                 let (dr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());

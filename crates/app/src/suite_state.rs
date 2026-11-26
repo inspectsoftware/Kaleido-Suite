@@ -180,6 +180,7 @@ pub enum InspectorTab {
     Text,
     Graph,
     Focus,
+    Sound,
 }
 
 impl InspectorTab {
@@ -192,6 +193,7 @@ impl InspectorTab {
             InspectorTab::Text => "Text",
             InspectorTab::Graph => "Graph",
             InspectorTab::Focus => "Focus",
+            InspectorTab::Sound => "Sound",
         }
     }
 }
@@ -1678,6 +1680,8 @@ pub struct SuiteState {
     pub compare: Compare,
     /// Where the wipe between the comparison and the picture is, from 0 to 1 across.
     pub wipe: f32,
+    /// The source monitor's picture, beside the program's in Studio.
+    pub source_preview: Option<eframe::egui::TextureHandle>,
     /// The picture with its grades left out, while the viewer compares with it.
     pub before: Option<eframe::egui::TextureHandle>,
     /// The last preview picture's pixels, kept for a still.
@@ -1745,6 +1749,7 @@ impl SuiteState {
             jobs_anchor: eframe::egui::Pos2::ZERO,
             next_job: 1,
             compare: Compare::Off,
+            source_preview: None,
             wipe: 0.5,
             before: None,
             shown: None,
