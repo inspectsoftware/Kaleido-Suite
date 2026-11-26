@@ -1,7 +1,10 @@
 //! The timeline's sound as voices: each audible clip's decoded sound, where it starts,
 //! which part of its file it plays, and how loud. Playback mixes them as it goes, so a
 //! change of volume or a mute is heard at once; the export mixes them the same way.
-use crate::export::{Speed, TimelineSpec};
+use crate::{
+    export::{Speed, TimelineSpec},
+    plugins::{Chain, MAX_BLOCK, PluginSlot},
+};
 use kaleido_engine::{SAMPLE_RATE as RATE, decode_full};
 use std::{
     collections::HashMap,
@@ -36,6 +39,9 @@ pub struct Voice {
     pub fade_in: usize,
     pub fade_out: usize,
     pub speed: Speed,
+    /// The chain of plugins it goes through first (its track's, or its bus's), by its
+    /// place in the timeline's chains; none sends it straight to the master.
+    pub route: Option<u16>,
 }
 
 impl Voice {
@@ -83,22 +89,22 @@ fn frames(secs: f32) -> usize {
 /// hold yet. A video clip's sound plays every sound track of its file.
 pub fn voices(timeline: &TimelineSpec, cache: &mut SoundCache) -> Vec<Voice> {
     let mut voices = Vec::new();
-    let mut add = |file: &Path, stream: usize, start: f32, from: f32, len: f32, gain: f32, fades: (f32, f32), speed: Speed| {
+    let mut add = |file: &Path, stream: usize, start: f32, from: f32, len: f32, gain: f32, fades: (f32, f32), speed: Speed, route: Option<u16>| {
         if gain <= 1e-4 || len <= 0.0 || speed.rate <= 0.0 {
             return;
         }
         let sound = sound(cache, file, stream);
         if !sound.is_empty() {
-            voices.push(Voice { sound, at: frames(start), from: frames(from), frames: frames(len), gain, fade_in: frames(fades.0), fade_out: frames(fades.1), speed });
+            voices.push(Voice { sound, at: frames(start), from: frames(from), frames: frames(len), gain, fade_in: frames(fades.0), fade_out: frames(fades.1), speed, route });
         }
     };
     for v in timeline.video_clips.iter().filter(|v| !v.is_photo && v.audio_linked && !v.muted && v.nested.is_none()) {
         for stream in 0..v.audio_streams.max(1) {
-            add(&v.path, stream, v.timeline_start, v.source_start, v.duration, v.volume, (v.effects.fade_in, v.effects.fade_out), v.speed);
+            add(&v.path, stream, v.timeline_start, v.source_start, v.duration, v.volume, (v.effects.fade_in, v.effects.fade_out), v.speed, v.route);
         }
     }
     for a in timeline.audio_clips.iter().filter(|a| !a.muted) {
-        add(&a.path, a.stream, a.timeline_start, a.source_start, a.duration, a.volume, (a.fade_in, a.fade_out), a.speed);
+        add(&a.path, a.stream, a.timeline_start, a.source_start, a.duration, a.volume, (a.fade_in, a.fade_out), a.speed, a.route);
     }
     voices.extend(nested_voices(timeline, cache));
     voices
@@ -107,7 +113,8 @@ pub fn voices(timeline: &TimelineSpec, cache: &mut SoundCache) -> Vec<Voice> {
 /// `voice`, of a nested timeline that starts `offset` frames into the outer one, kept
 /// to the outer clip's `window` and made `gain` times as loud. A voice at another speed
 /// is kept only whole.
-fn placed(mut voice: Voice, offset: i64, window: (usize, usize), gain: f32) -> Option<Voice> {
+fn placed(mut voice: Voice, offset: i64, window: (usize, usize), gain: f32, route: Option<u16>) -> Option<Voice> {
+    voice.route = route;
     let at = voice.at as i64 + offset;
     let (start, end) = ((at.max(window.0 as i64)) as usize, ((at + voice.frames as i64).min(window.1 as i64)).max(0) as usize);
     if end <= start {
@@ -132,7 +139,7 @@ fn nested_voices(timeline: &TimelineSpec, cache: &mut SoundCache) -> Vec<Voice> 
         let Some(inner) = &v.nested else { continue };
         let offset = frames(v.timeline_start) as i64 - frames(v.source_start) as i64;
         let window = (frames(v.timeline_start), frames(v.timeline_start + v.duration));
-        found.extend(voices(inner, cache).into_iter().filter_map(|voice| placed(voice, offset, window, v.volume)));
+        found.extend(voices(inner, cache).into_iter().filter_map(|voice| placed(voice, offset, window, v.volume, v.route)));
     }
     found
 }
@@ -146,6 +153,89 @@ pub fn mix(voices: &[Voice], frames: usize) -> Vec<[f32; 2]> {
     out
 }
 
+/// A chain of plugins in the mix, and where its sound goes after: into another chain
+/// (a track's into its bus's, always later in the list) or, with none, the master.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChainSpec {
+    pub slots: Vec<PluginSlot>,
+    pub into: Option<u16>,
+}
+
+/// Every plugin of a mix: the chains of tracks and buses, and the master's.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InsertSlots {
+    pub chains: Vec<ChainSpec>,
+    pub master: Vec<PluginSlot>,
+}
+
+impl InsertSlots {
+    pub fn any(&self) -> bool {
+        self.chains.iter().flat_map(|c| &c.slots).chain(&self.master).any(|s| s.enabled)
+    }
+}
+
+/// The plugins of a mix, made, with the voices run through them a block at a time.
+/// Every chain hears every block, silent or not, so the tails of echoes and reverbs
+/// play out.
+pub struct Inserts {
+    chains: Vec<(Chain, Option<u16>)>,
+    master: Chain,
+    pub problems: Vec<String>,
+}
+
+impl Inserts {
+    pub fn build(slots: &InsertSlots, rate: f64) -> Inserts {
+        let mut problems = Vec::new();
+        let mut made = |list: &[PluginSlot]| {
+            let chain = Chain::build(list, rate);
+            problems.extend(chain.problems.iter().cloned());
+            chain
+        };
+        let chains = slots.chains.iter().map(|c| (made(&c.slots), c.into)).collect();
+        let master = made(&slots.master);
+        Inserts { chains, master, problems }
+    }
+
+    /// The voices' frames from `first` on, as many as `out` holds (at most a block),
+    /// through the chains they are routed to and then the master's.
+    pub fn block(&mut self, voices: &[Voice], first: usize, out: &mut [[f32; 2]]) {
+        out.fill([0.0; 2]);
+        let mut sends = vec![vec![[0.0f32; 2]; out.len()]; self.chains.len()];
+        let end = first + out.len();
+        for voice in voices.iter().filter(|v| v.at < end && v.end() > first) {
+            match voice.route.and_then(|r| sends.get_mut(usize::from(r))) {
+                Some(send) => voice.add_into(send, first),
+                None => voice.add_into(out, first),
+            }
+        }
+        for i in 0..self.chains.len() {
+            let mut sound = std::mem::take(&mut sends[i]);
+            let (chain, into) = &mut self.chains[i];
+            chain.process(&mut sound);
+            let target = into.and_then(|t| Some(usize::from(t)).filter(|t| *t > i && *t < sends.len())).map_or(&mut *out, |t| sends[t].as_mut_slice());
+            for (to, from) in target.iter_mut().zip(&sound) {
+                to[0] += from[0];
+                to[1] += from[1];
+            }
+        }
+        self.master.process(out);
+    }
+
+    /// The voices' first `frames` frames, all through the plugins.
+    pub fn render(&mut self, voices: &[Voice], frames: usize) -> Vec<[f32; 2]> {
+        let mut out = vec![[0.0f32; 2]; frames];
+        for (n, block) in out.chunks_mut(MAX_BLOCK).enumerate() {
+            self.block(voices, n * MAX_BLOCK, block);
+        }
+        out
+    }
+
+    pub fn reset(&mut self) {
+        self.chains.iter_mut().for_each(|(chain, _)| chain.reset());
+        self.master.reset();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,7 +243,7 @@ mod tests {
     #[test]
     fn a_voice_plays_its_part_faded_at_its_ends() {
         let sound: Sound = vec![[1.0, 0.5]; 100].into();
-        let voice = Voice { sound, at: 10, from: 20, frames: 50, gain: 0.5, fade_in: 10, fade_out: 10, speed: Speed::default() };
+        let voice = Voice { sound, at: 10, from: 20, frames: 50, gain: 0.5, fade_in: 10, fade_out: 10, speed: Speed::default(), route: None };
         assert_eq!(voice.at_frame(9), [0.0, 0.0]);
         assert_eq!(voice.at_frame(10), [0.0, 0.0]);
         assert_eq!(voice.at_frame(15), [0.25, 0.125]);
@@ -164,13 +254,36 @@ mod tests {
         assert_eq!(peaks(&[[0.2, -0.7]; 960]), [0.7, 0.7]);
 
         let ramp: Sound = (0..100).map(|i| [i as f32, 0.0]).collect::<Vec<_>>().into();
-        let fast = Voice { sound: ramp.clone(), at: 0, from: 10, frames: 20, gain: 1.0, fade_in: 0, fade_out: 0, speed: Speed { rate: 2.0, ..Speed::default() } };
+        let fast = Voice { sound: ramp.clone(), at: 0, from: 10, frames: 20, gain: 1.0, fade_in: 0, fade_out: 0, speed: Speed { rate: 2.0, ..Speed::default() }, route: None };
         assert_eq!((fast.at_frame(0)[0], fast.at_frame(5)[0]), (10.0, 20.0));
         let back = Voice { speed: Speed { rate: 1.0, reverse: true, curve: None }, ..fast.clone() };
         let plain = Voice { speed: Speed::default(), ..fast };
-        let inside = placed(plain.clone(), 100, (105, 112), 0.5).unwrap();
+        let inside = placed(plain.clone(), 100, (105, 112), 0.5, None).unwrap();
         assert_eq!((inside.at, inside.from, inside.frames, inside.gain), (105, 15, 7, 0.5), "a nested sound is cut to its clip");
-        assert!(placed(plain, 100, (0, 50), 1.0).is_none());
+        assert!(placed(plain, 100, (0, 50), 1.0, None).is_none());
         assert_eq!((back.at_frame(0)[0], back.at_frame(19)[0]), (29.0, 10.0));
+    }
+
+    #[test]
+    fn a_track_s_plugins_feed_its_bus_s_then_the_master_s() {
+        let file = Path::new("built-in/mix-gain.clap");
+        crate::plugins::gain::install(file);
+        let gain = |value: f64| PluginSlot {
+            path: file.to_path_buf(),
+            id: "test.gain".to_owned(),
+            name: "Test Gain".to_owned(),
+            enabled: true,
+            params: vec![crate::plugins::Param { id: 7, name: "Gain".to_owned(), min: 0.0, max: 2.0, value }],
+        };
+        let one: Sound = vec![[1.0, 1.0]; 2000].into();
+        let voice = |route: Option<u16>| Voice { sound: one.clone(), at: 0, from: 0, frames: 2000, gain: 0.25, fade_in: 0, fade_out: 0, speed: Speed::default(), route };
+        let slots = InsertSlots { chains: vec![ChainSpec { slots: vec![gain(2.0)], into: Some(1) }, ChainSpec { slots: vec![gain(0.5)], into: None }], master: Vec::new() };
+        assert!(slots.any());
+        let mut inserts = Inserts::build(&slots, 48_000.0);
+        assert!(inserts.problems.is_empty());
+        let out = inserts.render(&[voice(Some(0)), voice(Some(1)), voice(None)], 1500);
+        assert_eq!(out.len(), 1500);
+        assert!(out.iter().all(|s| (s[0] - 0.625).abs() < 1e-5), "0.25 × 2 × 0.5 + 0.25 × 0.5 + 0.25: {:?}", out[700]);
+        assert!(!InsertSlots::default().any());
     }
 }

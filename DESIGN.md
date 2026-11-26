@@ -369,7 +369,14 @@ every codec.
    block of 512 frames ahead, runs it through plugins it made itself, and starts
    them over after a jump. The tests never load a plugin from the PC (one could open
    a window or ask for a licence); a gain plugin built into the tests stands in.
-32. **The installer has no `AppMutex`.** The updater runs the setup with
+32. **A mix with plugins is made a block at a time.** Each voice is routed to one chain
+   (its track's, or else its bus's, or none for the master); a track's chain feeds
+   its bus's, which always comes later in the list. The mix fills each chain's own
+   buffer for a block of 512 frames, runs the chains in order, adds each into the
+   one it feeds, and runs the master last. Volumes are applied before the plugins
+   (post-fader), and chains with nothing switched on are left out, so a mix without
+   plugins is mixed in one pass as before.
+33. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

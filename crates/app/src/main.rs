@@ -198,8 +198,8 @@ impl App {
                 Action::FindBeats(path) => {
                     let _ = self.worker.audio_tx.send(suite::AudioAsk::FindBeats(path));
                 }
-                Action::AddPlugin(path) => {
-                    let _ = self.worker.tx.send(suite::SuiteAsk::LoadPlugin(path));
+                Action::AddPlugin(path, place) => {
+                    let _ = self.worker.tx.send(suite::SuiteAsk::LoadPlugin(path, place));
                     self.state.say("Loading the plugin…", false);
                 }
                 Action::TrackWindow(clip, node) => match self.state.suite.track_request(clip, node) {

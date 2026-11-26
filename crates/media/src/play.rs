@@ -3,8 +3,8 @@
 //! pressing Play outputs audio immediately without Windows stream-start fade-in,
 //! and publishes an atomic playback clock so video stays in lockstep with audio.
 use crate::{
-    mix::Voice,
-    plugins::{Chain, MAX_BLOCK, PluginSlot},
+    mix::{InsertSlots, Inserts, Voice},
+    plugins::MAX_BLOCK,
 };
 use kaleido_engine::SAMPLE_RATE as RATE;
 use std::{
@@ -107,8 +107,8 @@ impl AudioClock {
 }
 
 enum Cmd {
-    Play { token: u64, voices: Arc<[Voice]>, start_frame: usize, end_frame: usize, effects: Vec<PluginSlot> },
-    Mix { voices: Arc<[Voice]>, end_frame: usize, effects: Vec<PluginSlot> },
+    Play { token: u64, voices: Arc<[Voice]>, start_frame: usize, end_frame: usize, effects: InsertSlots },
+    Mix { voices: Arc<[Voice]>, end_frame: usize, effects: InsertSlots },
     Silence,
 }
 
@@ -116,38 +116,39 @@ enum Cmd {
 /// time, and started over when playing jumps.
 #[derive(Default)]
 struct Effects {
-    slots: Vec<PluginSlot>,
-    chain: Option<Chain>,
+    slots: InsertSlots,
+    inserts: Option<Inserts>,
     block: Vec<[f32; 2]>,
     at: usize,
     ready: bool,
 }
 
 impl Effects {
-    fn set(&mut self, slots: Vec<PluginSlot>) {
+    fn set(&mut self, slots: InsertSlots) {
         if slots != self.slots {
-            self.chain = Some(Chain::build(&slots, f64::from(RATE))).filter(|chain| !chain.is_empty());
+            self.inserts = slots.any().then(|| Inserts::build(&slots, f64::from(RATE)));
             self.slots = slots;
             self.ready = false;
         }
     }
 
     fn frame(&mut self, voices: &[Voice], frame: usize) -> [f32; 2] {
-        let mixed = |at: usize| voices.iter().fold([0.0, 0.0], |sum, voice| {
-            let s = voice.at_frame(at);
-            [sum[0] + s[0], sum[1] + s[1]]
-        });
-        let Some(chain) = &mut self.chain else { return mixed(frame) };
+        let Some(inserts) = &mut self.inserts else {
+            return voices.iter().fold([0.0, 0.0], |sum, voice| {
+                let s = voice.at_frame(frame);
+                [sum[0] + s[0], sum[1] + s[1]]
+            });
+        };
         let end = self.at + self.block.len();
         if !self.ready || frame < self.at || frame >= end {
             let start = if self.ready && frame >= end && frame < end + 4 {
                 end
             } else {
-                chain.reset();
+                inserts.reset();
                 frame
             };
-            self.block = (start..start + MAX_BLOCK).map(mixed).collect();
-            chain.process(&mut self.block);
+            self.block.resize(MAX_BLOCK, [0.0; 2]);
+            inserts.block(voices, start, &mut self.block);
             (self.at, self.ready) = (start, true);
         }
         self.block[frame - self.at]
@@ -186,13 +187,13 @@ impl AudioPlayer {
 
     /// Plays `voices` from timeline frame `start_frame` until `end_frame`, on the
     /// stream that is already open.
-    pub fn play(&self, token: u64, voices: Arc<[Voice]>, start_frame: usize, end_frame: usize, effects: Vec<PluginSlot>) {
+    pub fn play(&self, token: u64, voices: Arc<[Voice]>, start_frame: usize, end_frame: usize, effects: InsertSlots) {
         self.send(Cmd::Play { token, voices, start_frame, end_frame, effects });
     }
 
     /// Goes on playing from where it is, with `voices` in place of the ones it had: a
     /// change of volume, a mute or a trim is heard within a few milliseconds.
-    pub fn remix(&self, voices: Arc<[Voice]>, end_frame: usize, effects: Vec<PluginSlot>) {
+    pub fn remix(&self, voices: Arc<[Voice]>, end_frame: usize, effects: InsertSlots) {
         self.send(Cmd::Mix { voices, end_frame, effects });
     }
 

@@ -1,4 +1,5 @@
 use crate::{
+    doc::PluginTarget,
     suite_state::{SuiteState, saved_projects},
     updater::{UpdateInfo, UpdateState},
 };
@@ -13,7 +14,7 @@ pub enum Action {
     Relink(u64),
     PickLut(u64),
     TrackWindow(u64, usize),
-    AddPlugin(PathBuf),
+    AddPlugin(PathBuf, PluginTarget),
     FindBeats(PathBuf),
     MeasureLoudness,
     MakeProxies,

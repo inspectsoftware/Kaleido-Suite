@@ -313,7 +313,7 @@ pub struct History {
 
 const UNDO_STEPS: usize = 200;
 const PROJECT_FORMAT: &str = "kaleido-suite-project";
-const PROJECT_VERSION: u64 = 20;
+const PROJECT_VERSION: u64 = 21;
 
 /// One project: its media bin, timeline, playhead and export settings, in a tab of its
 /// own and kept in a file of its own.
@@ -1115,6 +1115,8 @@ impl SuiteProject {
     /// `doc` as the media code draws and mixes it, with the sequences its nested clips
     /// play drawn inside it, `depth` levels down.
     fn spec_of(&self, doc: &Doc, depth: usize) -> TimelineSpec {
+        let (chains, routes) = if depth == 0 { doc.chains() } else { Default::default() };
+        let route = |kind: TrackKind, index: usize| routes.get(&(kind, index)).copied();
         let video_clips = doc
             .video
             .iter()
@@ -1139,6 +1141,7 @@ impl SuiteProject {
                 matte: c.matte,
                 show_matte: false,
                 retime: c.retime,
+                route: route(TrackKind::Video, track),
                 fps: doc.media.iter().find(|m| m.id == c.asset_id).map_or(0.0, |m| m.fps),
                 effects: c.effects,
                 transform: c.transform,
@@ -1162,9 +1165,11 @@ impl SuiteProject {
         let audio_clips = doc
             .audio
             .iter()
-            .filter(|t| !t.muted)
-            .flat_map(|t| t.clips.iter().map(move |c| (t.volume * doc.routed_gain(t.bus), c)))
-            .map(|(track_volume, c)| AudioClipSpec {
+            .enumerate()
+            .filter(|(_, t)| !t.muted)
+            .flat_map(|(index, t)| t.clips.iter().map(move |c| (index, t.volume * doc.routed_gain(t.bus), c)))
+            .map(|(index, track_volume, c)| AudioClipSpec {
+                route: route(TrackKind::Audio, index),
                 speed: speed(c.pace),
                 path: c.path.clone(),
                 stream: c.stream,
@@ -1185,7 +1190,7 @@ impl SuiteProject {
             .map(|c| TextClipSpec { timeline_start: secs(c.timeline_start), duration: secs(c.duration), overlay: c.overlay.clone() })
             .collect();
         let effects = if depth == 0 { doc.effects.clone() } else { Vec::new() };
-        TimelineSpec { video_clips, audio_clips, text_clips, background: doc.canvas.background, effects }
+        TimelineSpec { video_clips, audio_clips, text_clips, background: doc.canvas.background, effects, chains }
     }
 }
 
@@ -1659,6 +1664,7 @@ impl SuiteState {
                 show_matte: false,
                 retime: Retime::Nearest,
                 fps: 0.0,
+            route: None,
                 audio_streams: 0,
                 speed: Speed::default(),
                 proxy: None,
@@ -1781,6 +1787,7 @@ impl SuiteState {
             show_matte: false,
             retime: Retime::Nearest,
             fps: 0.0,
+            route: None,
             audio_streams: 1,
             speed: Speed::default(),
             proxy: None,
@@ -2233,6 +2240,28 @@ mod tests {
     }
 
     #[test]
+    fn clips_go_through_their_track_s_plugins_then_their_bus_s() {
+        let mut st = state();
+        let song = st.add_media(PathBuf::from("song.wav"), Some(4.0), (0, 0), 0.0, true);
+        st.add_asset_to_timeline(song, Some(0));
+        st.add_track(TrackKind::Audio);
+        st.add_asset(song, 1, Some(0));
+        let slot = |name: &str| kaleido_suite_media::plugins::PluginSlot { name: name.to_owned(), ..Default::default() };
+        let doc = &mut st.project_mut().doc;
+        let bus = doc.add_bus("Music");
+        doc.audio[0].bus = Some(bus);
+        doc.audio[1].bus = Some(bus);
+        doc.effects_mut(PluginTarget::Track(TrackRef { kind: TrackKind::Audio, index: 0 })).unwrap().push(slot("Comp"));
+        doc.effects_mut(PluginTarget::Bus(bus)).unwrap().push(slot("Reverb"));
+        let spec = st.to_timeline_spec();
+        assert_eq!(spec.chains.iter().map(|c| (c.slots[0].name.as_str(), c.into)).collect::<Vec<_>>(), [("Comp", Some(1)), ("Reverb", None)]);
+        assert_eq!(spec.audio_clips.iter().map(|c| c.route).collect::<Vec<_>>(), [Some(0), Some(1)], "A2 has none of its own, so it goes to its bus's");
+        st.project_mut().doc.buses[0].effects[0].enabled = false;
+        let spec = st.to_timeline_spec();
+        assert_eq!((spec.chains.len(), spec.chains[0].into, spec.audio_clips[1].route), (1, None, None), "a bus with nothing on is passed by");
+    }
+
+    #[test]
     fn a_track_s_meter_reads_its_clip_s_waveform_through_its_levels() {
         let mut st = state();
         let song = st.add_media(PathBuf::from("song.wav"), Some(10.0), (0, 0), 0.0, true);
@@ -2501,7 +2530,7 @@ mod tests {
         assert_eq!(project.doc.video[0].clips[0].id, 2);
         assert_eq!(project.doc.audio.iter().map(|t| t.clips.len()).collect::<Vec<_>>(), [1, 1], "overlapping sounds get a track each");
         assert!(project.save(&folder).unwrap(), "it is written again in the new form");
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 20"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 21"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

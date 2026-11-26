@@ -3,13 +3,17 @@
 //! overlap, and the main track (V1) is magnetic: its clips follow one another from
 //! the start with no gaps.
 use kaleido_suite_media::{
+    mix::ChainSpec,
     plugins::PluginSlot,
     retime::Retime,
     fx::{Background, ColorGrade, Effects, Keyer, Node, SourceColour, TextOverlay, Tone, Transform, Window},
     motion::{Ease, Key, SpeedCurve, TransitionKind, source_offset, transform_at},
 };
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 /// A point or a length on a timeline, in flicks: 705,600,000 to a second, which every
 /// common frame rate (23.976 to 120) and audio rate divides exactly.
@@ -669,12 +673,15 @@ pub struct Track<C> {
     /// The bus its sound goes to; none sends it straight to the master.
     #[serde(default)]
     pub bus: Option<u64>,
+    /// The plugins its sound goes through before its bus.
+    #[serde(default)]
+    pub effects: Vec<PluginSlot>,
     pub clips: Vec<C>,
 }
 
 impl<C: Clip> Track<C> {
     pub fn new(id: u64) -> Self {
-        Self { id, hidden: false, muted: false, volume: 1.0, bus: None, clips: Vec::new() }
+        Self { id, hidden: false, muted: false, volume: 1.0, bus: None, effects: Vec::new(), clips: Vec::new() }
     }
 
     pub fn end(&self) -> Ticks {
@@ -847,6 +854,17 @@ pub struct Bus {
     pub volume: f32,
     #[serde(default)]
     pub muted: bool,
+    /// The plugins the sound of its tracks goes through, together.
+    #[serde(default)]
+    pub effects: Vec<PluginSlot>,
+}
+
+/// A place in the mix that can hold plugins.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PluginTarget {
+    Master,
+    Track(TrackRef),
+    Bus(u64),
 }
 
 impl Default for Doc {
@@ -1018,8 +1036,46 @@ impl Doc {
     /// Adds a bus called `name` and returns its id.
     pub fn add_bus(&mut self, name: &str) -> u64 {
         let id = self.alloc_id();
-        self.buses.push(Bus { id, name: name.to_owned(), volume: 1.0, muted: false });
+        self.buses.push(Bus { id, name: name.to_owned(), volume: 1.0, muted: false, effects: Vec::new() });
         id
+    }
+
+    /// The plugins at `place`, when it is there.
+    pub fn effects_mut(&mut self, place: PluginTarget) -> Option<&mut Vec<PluginSlot>> {
+        match place {
+            PluginTarget::Master => Some(&mut self.effects),
+            PluginTarget::Track(TrackRef { kind: TrackKind::Video, index }) => self.video.get_mut(index).map(|t| &mut t.effects),
+            PluginTarget::Track(TrackRef { kind: TrackKind::Audio, index }) => self.audio.get_mut(index).map(|t| &mut t.effects),
+            PluginTarget::Track(_) => None,
+            PluginTarget::Bus(id) => self.buses.iter_mut().find(|b| b.id == id).map(|b| &mut b.effects),
+        }
+    }
+
+    /// The chains of plugins of its tracks (video tracks' sound, then audio tracks) and
+    /// then of its buses, as the mix runs them, with the chain each track's clips go
+    /// through first, by kind and index.
+    pub fn chains(&self) -> (Vec<ChainSpec>, HashMap<(TrackKind, usize), u16>) {
+        let live = |slots: &[PluginSlot]| slots.iter().any(|s| s.enabled);
+        let buses: Vec<&Bus> = self.buses.iter().filter(|b| live(&b.effects)).collect();
+        let tracks: Vec<(TrackKind, usize, &Vec<PluginSlot>, Option<u64>)> = self
+            .video
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (TrackKind::Video, i, &t.effects, t.bus))
+            .chain(self.audio.iter().enumerate().map(|(i, t)| (TrackKind::Audio, i, &t.effects, t.bus)))
+            .collect();
+        let with_chain: Vec<_> = tracks.iter().filter(|t| live(t.2)).collect();
+        let bus_chain = |bus: Option<u64>| bus.and_then(|id| buses.iter().position(|b| b.id == id)).map(|i| (with_chain.len() + i) as u16);
+        let mut chains: Vec<ChainSpec> = with_chain.iter().map(|t| ChainSpec { slots: t.2.clone(), into: bus_chain(t.3) }).collect();
+        chains.extend(buses.iter().map(|b| ChainSpec { slots: b.effects.clone(), into: None }));
+        let routes = tracks
+            .iter()
+            .filter_map(|t| {
+                let own = with_chain.iter().position(|w| w.0 == t.0 && w.1 == t.1).map(|i| i as u16);
+                Some(((t.0, t.1), own.or_else(|| bus_chain(t.3))?))
+            })
+            .collect();
+        (chains, routes)
     }
 
     /// Removes bus `id`; its tracks go straight to the master.
@@ -1489,7 +1545,7 @@ mod tests {
 
     #[test]
     fn overwriting_cuts_splits_or_removes_what_is_under() {
-        let mut track = Track { id: 1, hidden: false, muted: false, volume: 1.0, bus: None, clips: vec![text(1, 0.0, 4.0), text(2, 4.0, 2.0), text(3, 6.0, 4.0)] };
+        let mut track = Track { id: 1, hidden: false, muted: false, volume: 1.0, bus: None, effects: Vec::new(), clips: vec![text(1, 0.0, 4.0), text(2, 4.0, 2.0), text(3, 6.0, 4.0)] };
         track.clips.push(text(9, 1.0, 6.0));
         let mut next = 10;
         track.overwrite(9, s(0.1), &mut next);
@@ -1503,7 +1559,7 @@ mod tests {
 
     #[test]
     fn the_main_track_closes_up_and_reorders_by_the_middle() {
-        let mut track = Track { id: 1, hidden: false, muted: false, volume: 1.0, bus: None, clips: vec![text(1, 0.0, 2.0), text(2, 5.0, 3.0)] };
+        let mut track = Track { id: 1, hidden: false, muted: false, volume: 1.0, bus: None, effects: Vec::new(), clips: vec![text(1, 0.0, 2.0), text(2, 5.0, 3.0)] };
         track.pack();
         assert_eq!(spans(&track), [(1, 0, s(2.0)), (2, s(2.0), s(3.0))]);
         track.insert_packed(text(3, 0.0, 1.0), s(0.5));

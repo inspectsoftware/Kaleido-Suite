@@ -551,12 +551,15 @@ pub mod gain {
     //! A CLAP plugin built into the tests: one parameter, the gain, applied to both
     //! channels.
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static GAIN: AtomicU64 = AtomicU64::new(0);
+    #[repr(C)]
+    struct Instance {
+        plugin: ClapPlugin,
+        gain: f64,
+    }
 
-    fn gain() -> f64 {
-        f64::from_bits(GAIN.load(Ordering::Relaxed))
+    unsafe fn instance<'a>(plugin: *const ClapPlugin) -> &'a mut Instance {
+        unsafe { &mut *(plugin as *mut Instance) }
     }
 
     struct Strings;
@@ -579,8 +582,6 @@ pub mod gain {
 
     struct SyncDescriptor(ClapPluginDescriptor);
     unsafe impl Sync for SyncDescriptor {}
-    struct SyncPlugin(ClapPlugin);
-    unsafe impl Sync for SyncPlugin {}
 
     unsafe extern "C" fn yes(_: *const ClapPlugin) -> bool {
         true
@@ -591,7 +592,11 @@ pub mod gain {
     }
     unsafe extern "C" fn on_main(_: *const ClapPlugin) {}
 
-    unsafe extern "C" fn process(_: *const ClapPlugin, p: *const ClapProcess) -> i32 {
+    unsafe extern "C" fn destroy(plugin: *const ClapPlugin) {
+        drop(unsafe { Box::from_raw(plugin as *mut Instance) });
+    }
+
+    unsafe extern "C" fn process(plugin: *const ClapPlugin, p: *const ClapProcess) -> i32 {
         unsafe {
             let p = &*p;
             let events = &*p.in_events;
@@ -600,7 +605,7 @@ pub mod gain {
                 if (*header).kind == EVENT_PARAM_VALUE {
                     let event = &*(header as *const ClapEventParamValue);
                     if event.param_id == 7 {
-                        GAIN.store(event.value.to_bits(), Ordering::Relaxed);
+                        instance(plugin).gain = event.value;
                     }
                 }
             }
@@ -609,7 +614,7 @@ pub mod gain {
                 let from = *input.data32.add(ch);
                 let to = *output.data32.add(ch);
                 for i in 0..p.frames_count as usize {
-                    *to.add(i) = *from.add(i) * gain() as f32;
+                    *to.add(i) = *from.add(i) * instance(plugin).gain as f32;
                 }
             }
             1
@@ -635,8 +640,8 @@ pub mod gain {
         }
         true
     }
-    unsafe extern "C" fn get_value(_: *const ClapPlugin, _: u32, value: *mut f64) -> bool {
-        unsafe { *value = gain() };
+    unsafe extern "C" fn get_value(plugin: *const ClapPlugin, _: u32, value: *mut f64) -> bool {
+        unsafe { *value = instance(plugin).gain };
         true
     }
     unsafe extern "C" fn to_text(_: *const ClapPlugin, _: u32, _: f64, _: *mut c_char, _: u32) -> bool {
@@ -655,20 +660,22 @@ pub mod gain {
         if unsafe { CStr::from_ptr(id) } == c"clap.params" { (&PARAMS.0 as *const ClapPluginParams).cast() } else { std::ptr::null() }
     }
 
-    static PLUGIN: SyncPlugin = SyncPlugin(ClapPlugin {
-        desc: &DESCRIPTOR.0,
-        plugin_data: std::ptr::null_mut(),
-        init: yes,
-        destroy: nothing,
-        activate,
-        deactivate: nothing,
-        start_processing: yes,
-        stop_processing: nothing,
-        reset: nothing,
-        process,
-        get_extension: extension,
-        on_main_thread: on_main,
-    });
+    fn made() -> ClapPlugin {
+        ClapPlugin {
+            desc: &DESCRIPTOR.0,
+            plugin_data: std::ptr::null_mut(),
+            init: yes,
+            destroy,
+            activate,
+            deactivate: nothing,
+            start_processing: yes,
+            stop_processing: nothing,
+            reset: nothing,
+            process,
+            get_extension: extension,
+            on_main_thread: on_main,
+        }
+    }
 
     unsafe extern "C" fn plugin_count(_: *const ClapPluginFactory) -> u32 {
         1
@@ -677,8 +684,10 @@ pub mod gain {
         &DESCRIPTOR.0
     }
     unsafe extern "C" fn create(_: *const ClapPluginFactory, _: *const ClapHost, id: *const c_char) -> *const ClapPlugin {
-        GAIN.store(1f64.to_bits(), Ordering::Relaxed);
-        if unsafe { CStr::from_ptr(id) } == Strings::ID { &PLUGIN.0 } else { std::ptr::null() }
+        if unsafe { CStr::from_ptr(id) } != Strings::ID {
+            return std::ptr::null();
+        }
+        Box::into_raw(Box::new(Instance { plugin: made(), gain: 1.0 })).cast()
     }
 
     struct SyncFactory(ClapPluginFactory);

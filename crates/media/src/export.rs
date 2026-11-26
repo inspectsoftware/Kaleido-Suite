@@ -5,8 +5,8 @@ use crate::{
     fx::{Background, ColorGrade, Effects, Keyer, Lut, MAX_NODES, Node, SourceColour, TextOverlay, Tone, Transform, Window, composite_text, load_photo, steady},
     gpu::{Compositor, Layer, Look, NodeLook},
     loudness::{gain_to, measure},
-    mix::{SoundCache, mix, voices},
-    plugins::{Chain, PluginSlot},
+    mix::{ChainSpec, InsertSlots, Inserts, SoundCache, mix, voices},
+    plugins::PluginSlot,
     motion::{Key, Shape, SpeedCurve, TransitionKind, source_offset, transform_at},
     retime::{Retime, blend, flow},
 };
@@ -67,10 +67,6 @@ pub struct ExportConfig {
 /// The timeline's sound for `config`: mixed, then brought to its loudness target.
 fn mixed_for(timeline: &TimelineSpec, config: &ExportConfig) -> std::result::Result<Vec<[f32; 2]>, String> {
     let mut mixed = mix_timeline_audio(timeline)?;
-    let problems = through_effects(timeline, &mut mixed);
-    if !problems.is_empty() {
-        return Err(problems.join("; "));
-    }
     if let Some(target) = config.loudness_target {
         let gain = 10f32.powf(gain_to(measure(&mixed), target) / 20.0);
         mixed.iter_mut().for_each(|s| *s = [s[0] * gain, s[1] * gain]);
@@ -116,6 +112,8 @@ pub struct VideoClipSpec {
     pub show_matte: bool,
     /// How the moments between its file's frames are shown.
     pub retime: Retime,
+    /// The chain of plugins its sound goes through first, by its place in `chains`.
+    pub route: Option<u16>,
     /// Its file's frames a second (0 when not known).
     pub fps: f32,
     /// How many sound tracks its file has; its sound plays them all.
@@ -162,6 +160,8 @@ pub struct AudioClipSpec {
     pub muted: bool,
     pub fade_in: f32,
     pub fade_out: f32,
+    /// The chain of plugins its sound goes through first, by its place in `chains`.
+    pub route: Option<u16>,
 }
 
 #[derive(Clone, Debug)]
@@ -180,9 +180,16 @@ pub struct TimelineSpec {
     pub background: Background,
     /// The plugins the whole mix goes through, in order.
     pub effects: Vec<PluginSlot>,
+    /// The chains of plugins of its tracks and buses, which clips are routed to.
+    pub chains: Vec<ChainSpec>,
 }
 
 impl TimelineSpec {
+    /// Every plugin of its mix.
+    pub fn inserts(&self) -> InsertSlots {
+        InsertSlots { chains: self.chains.clone(), master: self.effects.clone() }
+    }
+
     /// The video clips drawn at `t`, from the bottom up, each with what a transition
     /// does to it. Across a transition both clips are drawn, each held on its last or
     /// first frame past its own end.
@@ -222,9 +229,16 @@ impl TimelineSpec {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.duration().to_bits().hash(&mut h);
-        for slot in self.effects.iter().filter(|s| s.enabled) {
-            (&slot.path, &slot.id).hash(&mut h);
+        let chains = self.chains.iter().flat_map(|c| c.slots.iter().map(move |s| (s, c.into)));
+        for (slot, into) in self.effects.iter().map(|s| (s, None)).chain(chains).filter(|(s, _)| s.enabled) {
+            (&slot.path, &slot.id, into).hash(&mut h);
             slot.params.iter().for_each(|p| (p.id, p.value.to_bits()).hash(&mut h));
+        }
+        for v in &self.video_clips {
+            v.route.hash(&mut h);
+        }
+        for a in &self.audio_clips {
+            a.route.hash(&mut h);
         }
         for v in &self.video_clips {
             if !v.is_photo && v.audio_linked && !v.muted && v.volume > 1e-4 && v.duration > 0.0 {
@@ -260,22 +274,14 @@ impl TimelineSpec {
     }
 }
 
-/// Runs `mixed` through the timeline's plugins, and says which of them could not be
-/// used.
-pub fn through_effects(timeline: &TimelineSpec, mixed: &mut [[f32; 2]]) -> Vec<String> {
-    if timeline.effects.iter().all(|slot| !slot.enabled) {
-        return Vec::new();
-    }
-    let mut chain = Chain::build(&timeline.effects, f64::from(RATE));
-    chain.process(mixed);
-    chain.problems
-}
-
 /// Mixes the timeline's sound for an export, failing on a clip whose sound cannot
 /// be decoded instead of leaving it silent.
 pub fn mix_timeline_audio(timeline: &TimelineSpec) -> std::result::Result<Vec<[f32; 2]>, String> {
     let mut cache = SoundCache::new();
-    let mixed = mix_timeline_audio_cached(timeline, &mut cache);
+    let (mixed, problems) = mix_with_inserts(timeline, &mut cache);
+    if !problems.is_empty() {
+        return Err(problems.join("; "));
+    }
     for ((path, _), sound) in &cache {
         if sound.is_empty() && kaleido_engine::probe(path).is_none_or(|info| info.audio_tracks > 0) {
             return Err(format!("Could not decode the sound of {}", file_name(path)));
@@ -291,11 +297,24 @@ fn file_name(path: &Path) -> String {
 /// Mixes all audible clips in `timeline` into a 48 kHz stereo `f32` buffer, reusing
 /// the sound already decoded into `cache`.
 pub fn mix_timeline_audio_cached(timeline: &TimelineSpec, cache: &mut SoundCache) -> Vec<[f32; 2]> {
+    mix_with_inserts(timeline, cache).0
+}
+
+/// The timeline's sound through its tracks', buses' and master's plugins, and which of
+/// those plugins could not be used.
+pub fn mix_with_inserts(timeline: &TimelineSpec, cache: &mut SoundCache) -> (Vec<[f32; 2]>, Vec<String>) {
     let total = timeline.duration();
     if total <= 0.0 {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
-    mix(&voices(timeline, cache), ((total as f64) * RATE as f64).ceil() as usize)
+    let (voices, frames) = (voices(timeline, cache), ((total as f64) * RATE as f64).ceil() as usize);
+    let slots = timeline.inserts();
+    if !slots.any() {
+        return (mix(&voices, frames), Vec::new());
+    }
+    let mut inserts = Inserts::build(&slots, f64::from(RATE));
+    let mixed = inserts.render(&voices, frames);
+    (mixed, inserts.problems)
 }
 
 /// The picture of `viewer`'s file at `at` seconds: its frame there, or for a moment
@@ -592,6 +611,7 @@ mod tests {
             show_matte: false,
             retime: Retime::Nearest,
             fps: 0.0,
+            route: None,
             audio_streams: 1,
             speed: Speed::default(),
             proxy: None,
@@ -606,29 +626,17 @@ mod tests {
     }
 
     #[test]
-    fn the_mix_goes_through_the_timeline_s_plugins() {
-        let file = Path::new("built-in/export-gain.clap");
-        crate::plugins::gain::install(file);
-        let slot = |value: f64, enabled: bool| crate::plugins::PluginSlot {
-            path: file.to_path_buf(),
-            id: "test.gain".to_owned(),
-            name: "Test Gain".to_owned(),
-            enabled,
-            params: vec![crate::plugins::Param { id: 7, name: "Gain".to_owned(), min: 0.0, max: 2.0, value }],
-        };
-        let mut timeline = TimelineSpec { effects: vec![slot(0.25, true)], ..TimelineSpec::default() };
-        let mut sound = vec![[0.4f32, 0.4]; 100];
-        assert!(through_effects(&timeline, &mut sound).is_empty());
-        assert!((sound[50][0] - 0.1).abs() < 1e-6);
+    fn a_changed_plugin_setting_or_route_is_heard_at_once() {
+        let slot = |value: f64| PluginSlot { path: PathBuf::from("a.clap"), id: "a".to_owned(), name: "A".to_owned(), enabled: true, params: vec![crate::plugins::Param { id: 7, name: "Gain".to_owned(), min: 0.0, max: 2.0, value }] };
+        let mut timeline = TimelineSpec { effects: vec![slot(0.25)], ..TimelineSpec::default() };
         let before = timeline.audio_fingerprint();
         timeline.effects[0].params[0].value = 0.5;
-        assert_ne!(timeline.audio_fingerprint(), before, "a changed setting is heard at once");
-        timeline.effects = vec![slot(0.25, false)];
-        let mut untouched = vec![[0.4f32, 0.4]; 10];
-        through_effects(&timeline, &mut untouched);
-        assert_eq!(untouched[0], [0.4, 0.4]);
-        timeline.effects.push(crate::plugins::PluginSlot { path: PathBuf::from("gone.clap"), name: "Gone".to_owned(), ..Default::default() });
-        assert_eq!(through_effects(&timeline, &mut untouched).len(), 1, "an export says which plugin it could not use");
+        assert_ne!(timeline.audio_fingerprint(), before);
+        let before = timeline.audio_fingerprint();
+        timeline.chains.push(ChainSpec { slots: vec![slot(1.0)], into: None });
+        assert_ne!(timeline.audio_fingerprint(), before);
+        let mut cache = SoundCache::new();
+        assert_eq!(mix_with_inserts(&timeline, &mut cache), (Vec::new(), Vec::new()), "nothing to mix, nothing loaded");
     }
 
     #[test]
@@ -665,6 +673,7 @@ mod tests {
             show_matte: false,
             retime: Retime::Nearest,
             fps: 0.0,
+            route: None,
             audio_streams: 1,
             speed: Speed::default(),
             proxy: None,
@@ -676,6 +685,7 @@ mod tests {
             text_clips: Vec::new(),
             background: Background::White,
             effects: Vec::new(),
+            chains: Vec::new(),
         };
         let out = dir.join("still.png");
         export_still_frame(&timeline, 1.0, 160, 90, &out, false).unwrap();
@@ -716,6 +726,7 @@ mod tests {
             text_clips: vec![TextClipSpec { timeline_start: 0.0, duration: 1.0, overlay: TextOverlay::default() }],
             background: Background::Black,
             effects: Vec::new(),
+            chains: Vec::new(),
         };
         let cfg = ExportConfig {
             output_path: out.clone(),
