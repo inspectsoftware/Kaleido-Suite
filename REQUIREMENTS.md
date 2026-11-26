@@ -199,9 +199,9 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [x] Waveforms on audio clips
 - [x] Beat marks: a song's beats found on the PC (its tempo from 60 to 180 beats a
       minute, the grid placed on its onsets), marked on its clips, and snapped to
-- [ ] Captions from speech with Whisper, on the PC: whisper.cpp does not build on the
-      development PC yet (CMake finds no C++ compiler through the Build Tools), and the
-      speech model (about 150 MB) has to come from somewhere
+- [x] Captions from speech, on the PC: whisper.cpp's own tool (bundled), its base
+      speech model downloaded once, the timeline's sound heard in any language, the
+      lines laid on a text track of their own, low in the picture
 - [ ] Background removal: needs a segmentation model and a runtime for it
 - [x] Every sound track of a file: a video's sound plays them all, and detaching it
       puts each on an audio track of its own (a Kaleido recording's microphone and

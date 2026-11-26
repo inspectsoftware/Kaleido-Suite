@@ -97,6 +97,7 @@ $text = [IO.File]::ReadAllText($toml, $utf8)
 [IO.File]::WriteAllText($toml, [regex]::Replace($text, '(?m)^version = "[^"]+"', "version = `"$Version`""), $utf8)
 
 Step "FFmpeg" { powershell -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\fetch-ffmpeg.ps1" } | Where-Object { $_ -match '^ok:' }
+Step "whisper.cpp" { powershell -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\fetch-whisper.ps1" } | Where-Object { $_ -match '^ok:' }
 Step "tests" { cargo test --workspace } | Where-Object { $_ -match '^ok:|test result: ok\. [1-9]' }
 if ($Hardware) {
     Step "hardware tests" { cargo test -p kaleido-suite-media -- --ignored --test-threads=1 } | Where-Object { $_ -match '^ok:|test result' }

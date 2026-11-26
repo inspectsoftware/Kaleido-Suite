@@ -29,6 +29,9 @@ Source: "..\third_party\ffmpeg\bin\ffmpeg.exe"; DestDir: "{app}\ffmpeg"; Flags: 
 Source: "..\third_party\ffmpeg\bin\ffprobe.exe"; DestDir: "{app}\ffmpeg"; Flags: ignoreversion
 Source: "..\third_party\ffmpeg\bin\*.dll"; DestDir: "{app}\ffmpeg"; Flags: ignoreversion
 Source: "..\third_party\ffmpeg\LICENSE.txt"; DestDir: "{app}\ffmpeg"; Flags: ignoreversion
+Source: "..\third_party\whisper\Release\whisper-cli.exe"; DestDir: "{app}\whisper"; Flags: ignoreversion
+Source: "..\third_party\whisper\Release\whisper.dll"; DestDir: "{app}\whisper"; Flags: ignoreversion
+Source: "..\third_party\whisper\Release\ggml*.dll"; DestDir: "{app}\whisper"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Kaleido Suite"; Filename: "{app}\KaleidoSuite.exe"

@@ -15,6 +15,7 @@ pub enum Action {
     PickLut(u64),
     TrackWindow(u64, usize),
     AddPlugin(PathBuf, PluginTarget),
+    MakeCaptions,
     OpenEditor(PluginTarget, usize),
     AddFilter(crate::suite_state::FilterAsk),
     FindBeats(PathBuf),

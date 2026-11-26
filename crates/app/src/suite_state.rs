@@ -3,6 +3,7 @@
 //! and the project files they are kept in.
 use kaleido_engine::{Codec, RateControl};
 use kaleido_suite_media::{
+    whisper::Caption,
     filters::FilterSlot,
     plugins::{Effect, open as open_plugin},
     retime::Retime,
@@ -1990,6 +1991,35 @@ impl SuiteState {
         }
     }
 
+    /// Puts `captions` on a text track of their own in the open sequence, each from its
+    /// start until the next begins (or its own end), low in the picture. Returns how
+    /// many it put.
+    pub fn add_captions(&mut self, captions: &[Caption]) -> usize {
+        let proj = self.project_mut();
+        let rate = proj.doc.rate;
+        let index = proj.doc.text.len();
+        proj.doc.add_track(TrackKind::Text);
+        let mut placed = 0;
+        for (i, caption) in captions.iter().enumerate() {
+            let start = rate.snap(ticks(f64::from(caption.start)));
+            let next = captions.get(i + 1).map_or(f64::MAX, |c| f64::from(c.start));
+            let end = rate.snap(ticks(f64::from(caption.end).min(next).max(f64::from(caption.start) + 0.5)));
+            if end <= start {
+                continue;
+            }
+            let id = proj.doc.alloc_id();
+            let overlay = TextOverlay { text: caption.text.clone(), font_size: 40.0, y: 0.86, ..TextOverlay::default() };
+            if let Some(track) = proj.doc.text.get_mut(index) {
+                track.clips.push(TextClip { id, timeline_start: start, duration: end - start, overlay });
+                placed += 1;
+            }
+        }
+        if placed > 0 {
+            self.mark_dirty();
+        }
+        placed
+    }
+
     /// Puts a loaded video effect on clip `id`, wherever that clip is: in place of
     /// its effect `replace`, or after the others.
     pub fn add_filter(&mut self, id: u64, slot: FilterSlot, replace: Option<usize>) -> bool {
@@ -2388,6 +2418,18 @@ mod tests {
         assert_eq!((kept.params[0].value, kept.state.clone()), (0.5, Some(0.5f64.to_le_bytes().to_vec())), "closing keeps its state");
         assert!(st.editors.is_empty());
         assert!(st.open_editor(PluginTarget::Master, 5).is_err(), "no such effect");
+    }
+
+    #[test]
+    fn captions_land_on_a_track_of_their_own_and_never_overlap() {
+        let mut st = state();
+        let before = st.project().doc.text.len();
+        let lines = [Caption { start: 0.0, end: 2.4, text: "Hello there.".to_owned() }, Caption { start: 2.0, end: 3.0, text: "Hi.".to_owned() }, Caption { start: 5.0, end: 5.1, text: "Bye.".to_owned() }];
+        assert_eq!(st.add_captions(&lines), 3);
+        let track = &st.project().doc.text[before];
+        let spans: Vec<(Ticks, Ticks, &str)> = track.clips.iter().map(|c| (c.timeline_start, c.timeline_start + c.duration, c.overlay.text.as_str())).collect();
+        assert_eq!(spans, [(0, s(2.0), "Hello there."), (s(2.0), s(3.0), "Hi."), (s(5.0), s(5.5), "Bye.")], "each runs until the next, and at least half a second");
+        assert!(track.clips.iter().all(|c| c.overlay.y > 0.8));
     }
 
     #[test]

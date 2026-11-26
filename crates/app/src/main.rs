@@ -176,6 +176,12 @@ impl App {
                         Err(why) => self.state.say(format!("Could not save {}: {why}", file.display()), true),
                     }
                 }
+                Action::MakeCaptions => {
+                    let models = win::projects_folder().with_file_name("Models");
+                    let first = !models.join(kaleido_suite_media::whisper::MODEL.0).is_file();
+                    let _ = self.worker.tx.send(suite::SuiteAsk::Captions(self.state.suite.to_timeline_spec(), models));
+                    self.state.say(if first { "Getting the speech model (142 MB) once, then listening…" } else { "Listening for speech…" }, false);
+                }
                 Action::MakeProxies => {
                     let folder = win::projects_folder().with_file_name("Proxies");
                     let _ = std::fs::create_dir_all(&folder);

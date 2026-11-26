@@ -46,6 +46,7 @@ pub enum SuiteAsk {
     TrackWindow(TrackRequest),
     LoadPlugin(PathBuf, PluginTarget),
     LoadFilter(FilterAsk),
+    Captions(TimelineSpec, PathBuf),
 }
 
 pub enum AudioAsk {
@@ -71,6 +72,7 @@ pub enum SuiteFound {
     Tracked { clip: u64, node: usize, path: Result<Vec<[f32; 3]>, String> },
     PluginLoaded(PluginTarget, Result<PluginSlot, String>),
     FilterLoaded(FilterAsk, Result<FilterSlot, String>),
+    Captions(Result<Vec<kaleido_suite_media::whisper::Caption>, String>),
     Codecs(Vec<Codec>),
 }
 
@@ -279,6 +281,21 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                             wake_exp();
                         });
                     }
+                    SuiteAsk::Captions(timeline, models) => {
+                        let tx_words = tx_out.clone();
+                        let wake_words = wake.clone();
+                        let _ = std::thread::Builder::new().name("suite-captions".into()).spawn(move || {
+                            use kaleido_suite_media::whisper::{MODEL, model, transcribe};
+                            let heard = kaleido_suite_media::export::mix_timeline_audio(&timeline).and_then(|sound| {
+                                if sound.is_empty() {
+                                    return Err("There is no sound to listen to".to_owned());
+                                }
+                                transcribe(&sound, &model(&models, MODEL.0, MODEL.1)?, "auto")
+                            });
+                            let _ = tx_words.send(SuiteFound::Captions(heard));
+                            wake_words();
+                        });
+                    }
                     SuiteAsk::LoadFilter(ask) => {
                         let tx_filter = tx_out.clone();
                         let wake_filter = wake.clone();
@@ -402,6 +419,14 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
                     _ => {}
                 }
             }
+            SuiteFound::Captions(heard) => match heard {
+                Ok(lines) if lines.is_empty() => s.say("No speech was heard", true),
+                Ok(lines) => {
+                    let placed = s.suite.add_captions(&lines);
+                    s.say(format!("{placed} captions on a new text track"), false);
+                }
+                Err(why) => s.say(why, true),
+            },
             SuiteFound::FilterLoaded(ask, loaded) => match loaded {
                 Ok(slot) => {
                     let name = slot.name.clone();
@@ -2631,6 +2656,12 @@ fn timeline_bar(ui: &mut Ui, bar: Rect, s: &mut State) {
         .clicked()
     {
         s.suite.add_text_clip();
+    }
+    if button(ui, row.left(button_w(ui, "", "Captions", false)), "tl-captions", "", "Captions", false, Kind::Plain)
+        .on_hover_text("Captions from what is said in the timeline, on this PC, on a text track of their own")
+        .clicked()
+    {
+        s.actions.push(Action::MakeCaptions);
     }
     if button(ui, row.left(button_w(ui, ico::DELETE, "Delete", false)), "tl-del", ico::DELETE, "Delete", false, Kind::Ghost)
         .on_hover_text("Delete the selected clips (Del)")

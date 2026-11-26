@@ -16,6 +16,10 @@ cargo build --release -p kaleido-suite     # target\release\kaleido-suite.exe
 Debug builds compile the dependencies, the engine and `kaleido-suite-media` with
 optimisations (see `Cargo.toml`): unoptimised, the preview cannot keep up.
 
+whisper.cpp's tools are fetched into `third_party\whisper` by
+`tools\fetch-whisper.ps1` (add `-Model` for the tiny speech model the caption test
+uses).
+
 FFmpeg's LGPL build is fetched into `third_party\ffmpeg` (ignored by git) by
 `powershell -ExecutionPolicy Bypass -File tools\fetch-ffmpeg.ps1`; the release script
 does it too. Without it the app still runs and reads what Windows reads, and the

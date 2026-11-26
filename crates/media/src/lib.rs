@@ -17,3 +17,4 @@ pub mod scopes;
 pub mod sync;
 pub mod track;
 pub mod vst3;
+pub mod whisper;
