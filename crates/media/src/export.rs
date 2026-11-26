@@ -2,6 +2,7 @@
 //! Composites video/photo clips, color grades, effects, text overlays, and mixed
 //! audio tracks into MP4, MOV, PNG, JPG, or WAV.
 use crate::{
+    filters::{Filter, FilterSlot, open as open_filter},
     fx::{Background, ColorGrade, Effects, Keyer, Lut, MAX_NODES, Node, SourceColour, TextOverlay, Tone, Transform, Window, composite_text, load_photo, steady},
     gpu::{Compositor, Layer, Look, NodeLook},
     loudness::{gain_to, measure},
@@ -112,6 +113,8 @@ pub struct VideoClipSpec {
     pub show_matte: bool,
     /// How the moments between its file's frames are shown.
     pub retime: Retime,
+    /// Video effects from plugins, run on its pictures in order before the grade.
+    pub filters: Vec<FilterSlot>,
     /// The chain of plugins its sound goes through first, by its place in `chains`.
     pub route: Option<u16>,
     /// Its file's frames a second (0 when not known).
@@ -346,6 +349,7 @@ pub struct Renderer {
     toned: HashMap<u64, (PathBuf, Lut)>,
     inputs: HashMap<SourceColour, (PathBuf, Lut)>,
     settled: HashMap<PathBuf, (f32, Vec<u8>)>,
+    filters: HashMap<(PathBuf, String, usize), Box<dyn Filter>>,
     gpu: Option<Compositor>,
 }
 
@@ -410,6 +414,17 @@ impl Renderer {
                 undecodable = Some(clip.path.clone());
                 continue;
             };
+            for (n, slot) in clip.filters.iter().enumerate().filter(|(_, s)| s.enabled) {
+                let key = (slot.path.clone(), slot.id.clone(), n);
+                if !self.filters.contains_key(&key) {
+                    let Ok((filter, _)) = open_filter(slot.format, &slot.path, &slot.id) else { continue };
+                    self.filters.insert(key.clone(), filter);
+                }
+                if let Some(filter) = self.filters.get_mut(&key) {
+                    slot.params.iter().for_each(|p| filter.set(p.id, p.value));
+                    filter.apply(f64::from(clip.source_start + clip.speed.offset(local_t, clip.duration)), &mut rgba, w, h);
+                }
+            }
             if clip.effects.denoise_time > 0.0 && !clip.is_photo && clip.nested.is_none() {
                 let at = clip.source_start + clip.speed.offset(local_t, clip.duration);
                 if let Some((before, previous)) = self.settled.get(&clip.path)
@@ -610,6 +625,7 @@ mod tests {
             matte: None,
             show_matte: false,
             retime: Retime::Nearest,
+            filters: Vec::new(),
             fps: 0.0,
             route: None,
             audio_streams: 1,
@@ -672,6 +688,7 @@ mod tests {
             matte: None,
             show_matte: false,
             retime: Retime::Nearest,
+            filters: Vec::new(),
             fps: 0.0,
             route: None,
             audio_streams: 1,
@@ -708,6 +725,11 @@ mod tests {
         assert!((i32::from(rgba[0]) - 128).abs() <= 3 && rgba[1] < 3 && rgba[2] < 3, "the red curve halves the red: {:?}", &rgba[..3]);
         let (rgba, _) = renderer.render(&toned(Tone::default()), 1.0, 16, 9, true).unwrap();
         assert_eq!(&rgba[..3], [255, 0, 0], "and a straight one leaves it");
+        let invert = Path::new("built-in/render-invert.dll");
+        crate::frei0r::invert::install(invert);
+        let filtered = TimelineSpec { video_clips: vec![VideoClipSpec { filters: vec![FilterSlot { path: invert.to_path_buf(), name: "Test Invert".to_owned(), ..FilterSlot::default() }], ..clip(Transform::default()) }], background: Background::Black, ..TimelineSpec::default() };
+        let (rgba, _) = renderer.render(&filtered, 1.0, 16, 9, true).unwrap();
+        assert_eq!(&rgba[..3], [0, 255, 255], "a frei0r filter runs on the clip's picture");
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(at(120, 45), [255, 0, 0], "the nested timeline, drawn as one layer, half size, three quarters across");
         assert_eq!(at(40, 45), [255, 255, 255]);

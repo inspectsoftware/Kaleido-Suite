@@ -215,6 +215,9 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       master's; every chain hears every block, so echoes and reverbs ring out
 - [x] VST3 audio effects, beside CLAP in the same chains: found in the usual VST3
       folders (files and bundles), each parameter a slider from 0 to 1
+- [x] frei0r video effects on clips: found in `FREI0R_PATH` and the folders frei0r,
+      Shotcut and Kdenlive install them in; numbers, switches, colours and positions
+      as sliders; run on the clip's pictures before its grade, in order
 - [ ] OpenFX video effects
 
 ## Export

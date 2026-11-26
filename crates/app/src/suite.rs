@@ -12,6 +12,7 @@ use crate::{
 use eframe::egui::*;
 use kaleido_engine::{Codec, RateControl};
 use kaleido_suite_media::{
+    filters::{FilterFormat, FilterSlot, folders as filter_folders, installed as installed_filters, slot_for},
     plugins::{PluginFormat, PluginSlot, describe, folders as plugin_folders, installed, open as open_plugin},
     retime::Retime,
     export::{
@@ -44,6 +45,7 @@ pub enum SuiteAsk {
     ExportFrame { timeline: TimelineSpec, at_secs: f32, width: u32, height: u32, output: PathBuf, jpeg: bool },
     TrackWindow(TrackRequest),
     LoadPlugin(PathBuf, PluginTarget),
+    LoadFilter(PathBuf, u64),
 }
 
 pub enum AudioAsk {
@@ -68,6 +70,7 @@ pub enum SuiteFound {
     FrameDone(Result<PathBuf, String>),
     Tracked { clip: u64, node: usize, path: Result<Vec<[f32; 3]>, String> },
     PluginLoaded(PluginTarget, Result<PluginSlot, String>),
+    FilterLoaded(u64, Result<FilterSlot, String>),
     Codecs(Vec<Codec>),
 }
 
@@ -284,6 +287,14 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                             wake_exp();
                         });
                     }
+                    SuiteAsk::LoadFilter(path, clip) => {
+                        let tx_filter = tx_out.clone();
+                        let wake_filter = wake.clone();
+                        let _ = std::thread::Builder::new().name("suite-filter".into()).spawn(move || {
+                            let _ = tx_filter.send(SuiteFound::FilterLoaded(clip, slot_for(&path)));
+                            wake_filter();
+                        });
+                    }
                     SuiteAsk::LoadPlugin(path, place) => {
                         let tx_plugin = tx_out.clone();
                         let wake_plugin = wake.clone();
@@ -394,6 +405,15 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
                     _ => {}
                 }
             }
+            SuiteFound::FilterLoaded(clip, loaded) => match loaded {
+                Ok(slot) => {
+                    let name = slot.name.clone();
+                    if s.suite.add_filter(clip, slot) {
+                        s.say(format!("{name} added to the clip"), false);
+                    }
+                }
+                Err(why) => s.say(why, true),
+            },
             SuiteFound::PluginLoaded(place, loaded) => match loaded {
                 Ok(slot) => {
                     let name = slot.name.clone();
@@ -1593,6 +1613,59 @@ fn effects_button(ui: &Ui, r: Rect, place: PluginTarget, count: usize) -> bool {
     open
 }
 
+/// A clip's video effects from plugins: each switched on or off, taken out, its
+/// settings shown by a click on its name; and the PC's effect plugins to add one from.
+fn filter_rows(ui: &mut Ui, filters: &mut Vec<FilterSlot>, installed: &[PathBuf]) -> (bool, Option<PathBuf>) {
+    let mut changed = false;
+    ui.add_space(6.0);
+    let (label, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    ui.painter().text(label.left_center(), Align2::LEFT_CENTER, "Plugin effects", f(12.0), DIM);
+    let mut gone = None;
+    for (i, slot) in filters.iter_mut().enumerate() {
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+        card(ui, row, INSET);
+        let mut parts = Row(row.shrink2(vec2(10.0, 4.0)));
+        let open_id = ui.scope_id().with(("vf-open", i));
+        let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+        if toggle(ui, Rect::from_center_size(parts.left(40.0).center(), vec2(40.0, 20.0)), ("vf-on", i), slot.enabled) {
+            slot.enabled ^= true;
+            changed = true;
+        }
+        parts.left(6.0);
+        if icon_button(ui, parts.right(26.0), ("vf-remove", i), ico::CLOSE).on_hover_text("Take the effect off").clicked() {
+            gone = Some(i);
+        }
+        let name_r = parts.left(parts.0.width());
+        let label = format!("{}  ·  {}  ·  {} settings", slot.name, slot.format.name(), slot.params.len());
+        if ui.interact(name_r, ui.scope_id().with(("vf-name", i)), Sense::click()).on_hover_text("Show or hide its settings").clicked() {
+            ui.data_mut(|d| d.insert_temp(open_id, !open));
+        }
+        ui.painter().text(name_r.left_center(), Align2::LEFT_CENTER, elide(ui, &label, sb(11.5), name_r.width()), sb(11.5), TEXT);
+        if open {
+            for param in &mut slot.params {
+                let mut value = param.value as f32;
+                if slider_row(ui, ("vf-param", i, param.id), &param.name, &mut value, param.min as f32, param.max as f32, |v| format!("{v:.2}")) {
+                    param.value = f64::from(value);
+                    changed = true;
+                }
+            }
+        }
+    }
+    if let Some(i) = gone {
+        filters.remove(i);
+        changed = true;
+    }
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+    let add = button(ui, row, "vf-add", ico::PLUS, "Add a plugin effect", true, Kind::Ghost);
+    let names: Vec<String> = installed
+        .iter()
+        .map(|p| format!("{}  ·  {}", p.file_stem().map_or_else(String::new, |n| n.to_string_lossy().into_owned()), FilterFormat::of(p).map_or("", FilterFormat::name)))
+        .collect();
+    let options: Vec<&str> = if names.is_empty() { vec!["No effect plugins found"] } else { names.iter().map(String::as_str).collect() };
+    let picked = popup(ui, &add, row, &options, usize::MAX).and_then(|pick| installed.get(pick).cloned());
+    (changed, picked)
+}
+
 /// The effects at one place in the mix: each switched on or off, taken out, its
 /// settings shown by a click on its name; and the PC's CLAP plugins to add one from.
 /// Whether any changed, and the plugin file picked to add.
@@ -2040,6 +2113,8 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     let mut grade_node = s.suite.grade_node;
     let mut matte_shown = s.suite.matte_shown;
     let mut want_track = None;
+    let installed_filters = s.suite.installed_filters.get_or_insert_with(|| installed_filters(&filter_folders())).clone();
+    let mut want_filter = None;
 
     let tab = s.suite.project().inspector_tab;
     let playhead = s.suite.project().playhead;
@@ -2159,6 +2234,9 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
                     dirty = true;
                 }
             }
+            let (edited, add) = filter_rows(ui, &mut clip.filters, &installed_filters);
+            dirty |= edited;
+            want_filter = add;
         } else {
             let spaces = SourceColour::ALL.map(SourceColour::name);
             let at = SourceColour::ALL.iter().position(|c| *c == clip.source_colour).unwrap_or(0);
@@ -2236,6 +2314,9 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     }
     if let Some(node) = want_track {
         s.actions.push(Action::TrackWindow(id, node));
+    }
+    if let Some(path) = want_filter {
+        s.actions.push(Action::AddFilter(path, id));
     }
     if let Some(pace) = paced {
         s.suite.set_pace(Selection::Video(id), pace);

@@ -3,6 +3,7 @@
 //! and the project files they are kept in.
 use kaleido_engine::{Codec, RateControl};
 use kaleido_suite_media::{
+    filters::FilterSlot,
     retime::Retime,
     export::{AudioClipSpec, ExportConfig, ExportFormat, Speed, TextClipSpec, TimelineSpec, VideoClipSpec},
     fx::{ColorGrade, Effects, SourceColour, TextOverlay, Tone, Transform},
@@ -313,7 +314,7 @@ pub struct History {
 
 const UNDO_STEPS: usize = 200;
 const PROJECT_FORMAT: &str = "kaleido-suite-project";
-const PROJECT_VERSION: u64 = 22;
+const PROJECT_VERSION: u64 = 23;
 
 /// One project: its media bin, timeline, playhead and export settings, in a tab of its
 /// own and kept in a file of its own.
@@ -983,6 +984,7 @@ impl SuiteProject {
             keyer: None,
             matte: None,
             retime: Retime::Nearest,
+            filters: Vec::new(),
         };
         match lowest {
             Some(0) => self.doc.place_video(0, nested, start, true),
@@ -1068,6 +1070,7 @@ impl SuiteProject {
             keyer: None,
             matte: None,
             retime: Retime::Nearest,
+            filters: Vec::new(),
         };
         self.doc.place_video(at.index, multicam, first.timeline_start, at.index == 0);
         self.select(Selection::Video(id));
@@ -1141,6 +1144,7 @@ impl SuiteProject {
                 matte: c.matte,
                 show_matte: false,
                 retime: c.retime,
+                filters: c.filters.clone(),
                 route: route(TrackKind::Video, track),
                 fps: doc.media.iter().find(|m| m.id == c.asset_id).map_or(0.0, |m| m.fps),
                 effects: c.effects,
@@ -1226,6 +1230,7 @@ fn picture_of(asset: &MediaAsset, id: u64, source: Ticks, len: Ticks) -> VideoCl
         keyer: None,
         matte: None,
         retime: Retime::Nearest,
+        filters: Vec::new(),
     }
 }
 
@@ -1355,6 +1360,8 @@ pub struct SuiteState {
     pub mask_shown: Option<(u64, usize)>,
     /// The CLAP plugin files found on the PC, looked for when first needed.
     pub installed_plugins: Option<Vec<PathBuf>>,
+    /// The video effect plugin files found on the PC, looked for when first needed.
+    pub installed_filters: Option<Vec<PathBuf>>,
     /// The clip whose key and matte the preview shows in grey.
     pub matte_shown: Option<u64>,
     /// The colour node the inspector shows: 0 for the clip's own grade, then its nodes.
@@ -1411,6 +1418,7 @@ impl SuiteState {
             grade_node: 0,
             matte_shown: None,
             installed_plugins: None,
+            installed_filters: None,
             renaming: None,
             projects_list: None,
             export_open: false,
@@ -1663,6 +1671,7 @@ impl SuiteState {
                 matte: None,
                 show_matte: false,
                 retime: Retime::Nearest,
+                filters: Vec::new(),
                 fps: 0.0,
             route: None,
                 audio_streams: 0,
@@ -1786,6 +1795,7 @@ impl SuiteState {
             matte: None,
             show_matte: false,
             retime: Retime::Nearest,
+            filters: Vec::new(),
             fps: 0.0,
             route: None,
             audio_streams: 1,
@@ -1888,6 +1898,21 @@ impl SuiteState {
         for proj in &mut self.projects {
             if let Some(n) = proj.doc.video_clip_mut(id).and_then(|c| c.nodes.get_mut(node)) {
                 n.tracked = path.clone();
+                found = true;
+            }
+        }
+        if found {
+            self.mark_dirty();
+        }
+        found
+    }
+
+    /// Puts a loaded video effect on clip `id`, wherever that clip is.
+    pub fn add_filter(&mut self, id: u64, slot: FilterSlot) -> bool {
+        let mut found = false;
+        for proj in &mut self.projects {
+            if let Some(clip) = proj.doc.video_clip_mut(id) {
+                clip.filters.push(slot.clone());
                 found = true;
             }
         }
@@ -2240,6 +2265,17 @@ mod tests {
     }
 
     #[test]
+    fn a_loaded_video_effect_lands_on_its_clip_and_reaches_the_renderer() {
+        let mut st = state();
+        let a = st.add_media(PathBuf::from("a.mp4"), Some(4.0), (1920, 1080), 25.0, true);
+        st.add_asset_to_timeline(a, None);
+        let id = st.project().doc.video[0].clips[0].id;
+        assert!(st.add_filter(id, FilterSlot { name: "Glow".to_owned(), ..FilterSlot::default() }));
+        assert!(!st.add_filter(9999, FilterSlot::default()), "a clip that is gone takes nothing");
+        assert_eq!(st.to_timeline_spec().video_clips[0].filters.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Glow"]);
+    }
+
+    #[test]
     fn clips_go_through_their_track_s_plugins_then_their_bus_s() {
         let mut st = state();
         let song = st.add_media(PathBuf::from("song.wav"), Some(4.0), (0, 0), 0.0, true);
@@ -2530,7 +2566,7 @@ mod tests {
         assert_eq!(project.doc.video[0].clips[0].id, 2);
         assert_eq!(project.doc.audio.iter().map(|t| t.clips.len()).collect::<Vec<_>>(), [1, 1], "overlapping sounds get a track each");
         assert!(project.save(&folder).unwrap(), "it is written again in the new form");
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 22"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 23"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

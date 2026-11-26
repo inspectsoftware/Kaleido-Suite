@@ -39,6 +39,7 @@ Library, which gains an "Open in Kaleido Suite" button in its next release.
   clip's own.
 - **Audio plugins.** Run your CLAP and VST3 effects on a track, a bus or the whole mix,
   live and in exports.
+- **Video plugins.** frei0r effects on any clip.
 - **Compositing.** Green and blue screen keys with spill removal, luma keys, and
   shape masks on any layer, over the tracks under it.
 - **Effects.** Grayscale, sepia, vignette, blur, sharpen, noise reduction in space

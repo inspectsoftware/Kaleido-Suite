@@ -198,6 +198,10 @@ impl App {
                 Action::FindBeats(path) => {
                     let _ = self.worker.audio_tx.send(suite::AudioAsk::FindBeats(path));
                 }
+                Action::AddFilter(path, clip) => {
+                    let _ = self.worker.tx.send(suite::SuiteAsk::LoadFilter(path, clip));
+                    self.state.say("Loading the effect…", false);
+                }
                 Action::AddPlugin(path, place) => {
                     let _ = self.worker.tx.send(suite::SuiteAsk::LoadPlugin(path, place));
                     self.state.say("Loading the plugin…", false);

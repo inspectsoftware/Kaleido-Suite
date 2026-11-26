@@ -1,5 +1,7 @@
 pub mod beats;
 pub mod export;
+pub mod filters;
+pub mod frei0r;
 pub mod fx;
 pub mod gpu;
 pub mod loudness;

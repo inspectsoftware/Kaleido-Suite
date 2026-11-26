@@ -3,6 +3,7 @@
 //! overlap, and the main track (V1) is magnetic: its clips follow one another from
 //! the start with no gaps.
 use kaleido_suite_media::{
+    filters::FilterSlot,
     mix::ChainSpec,
     plugins::PluginSlot,
     retime::Retime,
@@ -208,6 +209,9 @@ pub struct VideoClip {
     /// How it shows the moments between its file's frames when slowed down.
     #[serde(default)]
     pub retime: Retime,
+    /// Video effects from plugins, run on its pictures before the grade.
+    #[serde(default)]
+    pub filters: Vec<FilterSlot>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -1625,6 +1629,7 @@ mod tests {
             keyer: None,
             matte: None,
             retime: Retime::Nearest,
+            filters: Vec::new(),
         }
     }
 
