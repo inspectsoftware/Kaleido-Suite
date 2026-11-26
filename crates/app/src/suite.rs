@@ -12,6 +12,7 @@ use crate::{
 use eframe::egui::*;
 use kaleido_engine::{Codec, RateControl};
 use kaleido_suite_media::{
+    composite::{Graph, GraphNode, NodeKind},
     filters::{FilterFormat, FilterSlot, folders as filter_folders, installed as installed_filters, slot_for},
     plugins::{PluginFormat, PluginSlot, describe, folders as plugin_folders, installed, open as open_plugin},
     retime::Retime,
@@ -1660,6 +1661,226 @@ fn effects_button(ui: &Ui, r: Rect, place: PluginTarget, count: usize) -> bool {
     open
 }
 
+const NODE_SIZE: Vec2 = vec2(96.0, 30.0);
+
+fn node_ports(node: &GraphNode, origin: Pos2) -> (Vec<Pos2>, Pos2) {
+    let top = origin + vec2(node.pos[0], node.pos[1]);
+    let n = node.kind.inputs();
+    let inputs = (0..n).map(|i| top + vec2(0.0, NODE_SIZE.y * (i as f32 + 1.0) / (n as f32 + 1.0))).collect();
+    (inputs, top + vec2(NODE_SIZE.x, NODE_SIZE.y / 2.0))
+}
+
+/// A clip's compositing graph: the nodes on a board, dragged by their bodies, wired by
+/// dragging from an output (on the right) to an input (on the left), an input let go by
+/// a click on it; the picked node's settings below, a node to add, and which node is
+/// the output. Whether the graph changed, and whether a media file is wanted.
+fn graph_rows(ui: &mut Ui, clip: u64, graph: &mut Option<Graph>) -> (bool, bool) {
+    let Some(g) = graph else {
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+        if button(ui, row, "gr-make", ico::PLUS, "Composite this clip with nodes", false, Kind::Plain).on_hover_text("A graph of nodes whose output becomes the clip's picture").clicked() {
+            *graph = Some(Graph::default());
+            return (true, false);
+        }
+        return (false, false);
+    };
+    let mut changed = false;
+    let mut want_media = false;
+    let picked_id = ui.scope_id().with(("gr-picked", clip));
+    let wire_id = ui.scope_id().with(("gr-wire", clip));
+    let mut picked = ui.data(|d| d.get_temp::<u32>(picked_id)).unwrap_or(g.output);
+    let (board, _) = ui.allocate_exact_size(vec2(ui.available_width(), 260.0), Sense::hover());
+    card(ui, board, SUNK);
+    let origin = board.min;
+    let pointer = ui.input(|i| i.pointer.interact_pos());
+    for node in &g.nodes {
+        let (inputs, _) = node_ports(node, origin);
+        for (port, from) in inputs.iter().zip(&node.inputs) {
+            if let Some(source) = from.and_then(|f| g.node(f)) {
+                let (_, out) = node_ports(source, origin);
+                let bend = vec2(((port.x - out.x).abs() * 0.5).max(20.0), 0.0);
+                let curve = eframe::egui::epaint::CubicBezierShape::from_points_stroke([out, out + bend, *port - bend, *port], false, Color32::TRANSPARENT, Stroke::new(1.5, DIM));
+                ui.painter().add(curve);
+            }
+        }
+    }
+    let mut moved: Option<(u32, Vec2)> = None;
+    let mut wire_from: Option<u32> = ui.data(|d| d.get_temp::<u32>(wire_id));
+    let mut connect: Option<(u32, u32, usize)> = None;
+    let mut cut: Option<(u32, usize)> = None;
+    for node in &g.nodes {
+        let rect = Rect::from_min_size(origin + vec2(node.pos[0], node.pos[1]), NODE_SIZE);
+        let body = ui.interact(rect, ui.scope_id().with(("gr-node", clip, node.id)), Sense::click_and_drag());
+        if body.clicked() || body.drag_started() {
+            picked = node.id;
+        }
+        if body.dragged() {
+            moved = Some((node.id, body.drag_delta()));
+        }
+        let fill = if node.id == picked { LIFTED } else { RAISED };
+        card(ui, rect, fill);
+        if node.id == g.output {
+            outline(ui.painter(), rect, R, 1.5, ACCENT);
+        }
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, node.kind.name(), sb(11.5), TEXT);
+        let (inputs, out) = node_ports(node, origin);
+        for (i, port) in inputs.iter().enumerate() {
+            ui.painter().circle_filled(*port, 4.5, if node.inputs.get(i).copied().flatten().is_some() { TEXT } else { FAINT });
+            let hit = ui.interact(Rect::from_center_size(*port, vec2(12.0, 12.0)), ui.scope_id().with(("gr-in", clip, node.id, i)), Sense::click());
+            if hit.clicked() {
+                cut = Some((node.id, i));
+            }
+        }
+        ui.painter().circle_filled(out, 4.5, ACCENT);
+        let drag = ui.interact(Rect::from_center_size(out, vec2(14.0, 14.0)), ui.scope_id().with(("gr-out", clip, node.id)), Sense::drag());
+        if drag.drag_started() {
+            wire_from = Some(node.id);
+        }
+    }
+    if let (Some(from), Some(at)) = (wire_from, pointer) {
+        if let Some(source) = g.node(from) {
+            ui.painter().line_segment([node_ports(source, origin).1, at], Stroke::new(1.5, ACCENT));
+        }
+        if ui.input(|i| i.pointer.any_released()) {
+            for node in &g.nodes {
+                let (inputs, _) = node_ports(node, origin);
+                if let Some(i) = inputs.iter().position(|p| p.distance(at) < 10.0) {
+                    connect = Some((from, node.id, i));
+                }
+            }
+            wire_from = None;
+        }
+    }
+    ui.data_mut(|d| match wire_from {
+        Some(from) => {
+            d.insert_temp(wire_id, from);
+        }
+        None => d.remove::<u32>(wire_id),
+    });
+    if let Some((id, delta)) = moved
+        && let Some(node) = g.nodes.iter_mut().find(|n| n.id == id)
+    {
+        node.pos = [(node.pos[0] + delta.x).clamp(0.0, board.width() - NODE_SIZE.x), (node.pos[1] + delta.y).clamp(0.0, board.height() - NODE_SIZE.y)];
+        changed = true;
+    }
+    if let Some((from, to, i)) = connect
+        && from != to
+        && !g.would_loop(from, to)
+        && let Some(node) = g.nodes.iter_mut().find(|n| n.id == to)
+    {
+        node.inputs.resize(node.kind.inputs(), None);
+        node.inputs[i] = Some(from);
+        changed = true;
+    }
+    if let Some((id, i)) = cut
+        && let Some(slot) = g.nodes.iter_mut().find(|n| n.id == id).and_then(|n| n.inputs.get_mut(i))
+    {
+        *slot = None;
+        changed = true;
+    }
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+    let mut buttons = Row(row);
+    let add_r = buttons.left(button_w(ui, ico::PLUS, "Node", true));
+    let add = button(ui, add_r, ("gr-add", clip), ico::PLUS, "Node", true, Kind::Plain);
+    let mut names: Vec<&str> = NodeKind::palette().iter().map(|k| k.name()).collect();
+    names.push("Media…");
+    if let Some(pick) = popup(ui, &add, add_r, &names, usize::MAX) {
+        match NodeKind::palette().into_iter().nth(pick) {
+            Some(kind) => {
+                let id = g.next_id();
+                let n = kind.inputs();
+                g.nodes.push(GraphNode { id, kind, inputs: vec![None; n], pos: [140.0, 20.0 + (id % 6) as f32 * 36.0] });
+                picked = id;
+                changed = true;
+            }
+            None => want_media = true,
+        }
+    }
+    if picked != g.output && button(ui, buttons.left(button_w(ui, "", "Make it the output", false)), ("gr-output", clip), "", "Make it the output", false, Kind::Ghost).clicked() {
+        g.output = picked;
+        changed = true;
+    }
+    if picked != 0 && icon_button(ui, buttons.right(28.0), ("gr-remove", clip), ico::CLOSE).on_hover_text("Take this node away").clicked() {
+        g.nodes.retain(|n| n.id != picked);
+        g.nodes.iter_mut().flat_map(|n| n.inputs.iter_mut()).filter(|i| **i == Some(picked)).for_each(|i| *i = None);
+        if g.output == picked {
+            g.output = 0;
+        }
+        picked = g.output;
+        changed = true;
+    }
+    if let Some(node) = g.nodes.iter_mut().find(|n| n.id == picked) {
+        changed |= node_settings(ui, clip, &mut node.kind);
+    }
+    let (drop_r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+    if button(ui, drop_r, ("gr-drop", clip), "", "Stop compositing with nodes", false, Kind::Ghost).clicked() {
+        *graph = None;
+        return (true, false);
+    }
+    ui.data_mut(|d| d.insert_temp(picked_id, picked));
+    (changed, want_media)
+}
+
+fn node_settings(ui: &mut Ui, clip: u64, kind: &mut NodeKind) -> bool {
+    let mut changed = false;
+    let pct = |v: f32| format!("{:.0}%", v * 100.0);
+    match kind {
+        NodeKind::Clip => {
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+            ui.painter().text(row.left_center(), Align2::LEFT_CENTER, "The clip's own picture", f(12.0), DIM);
+        }
+        NodeKind::Media { path } => {
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+            let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            ui.painter().text(row.left_center(), Align2::LEFT_CENTER, elide(ui, &name, f(12.0), row.width()), f(12.0), DIM);
+        }
+        NodeKind::Solid { colour } => {
+            for (i, name) in ["Red", "Green", "Blue", "Opacity"].into_iter().enumerate() {
+                changed |= slider_row(ui, ("gn-solid", clip, i), name, &mut colour[i], 0.0, 1.0, pct);
+            }
+        }
+        NodeKind::Transform { x, y, scale, rotation } => {
+            changed |= slider_row(ui, ("gn-x", clip), "Across", x, -1.0, 1.0, |v| format!("{:+.0}%", v * 100.0));
+            changed |= slider_row(ui, ("gn-y", clip), "Down", y, -1.0, 1.0, |v| format!("{:+.0}%", v * 100.0));
+            changed |= slider_row(ui, ("gn-scale", clip), "Scale", scale, 0.1, 4.0, pct);
+            changed |= slider_row(ui, ("gn-turn", clip), "Rotation", rotation, -180.0, 180.0, |v| format!("{v:+.0}°"));
+        }
+        NodeKind::Blur { radius } => changed |= slider_row(ui, ("gn-blur", clip), "Radius", radius, 0.0, 50.0, |v| format!("{v:.0} px")),
+        NodeKind::Glow { radius, strength } => {
+            changed |= slider_row(ui, ("gn-glow-r", clip), "Radius", radius, 1.0, 50.0, |v| format!("{v:.0} px"));
+            changed |= slider_row(ui, ("gn-glow-s", clip), "Strength", strength, 0.0, 2.0, pct);
+        }
+        NodeKind::Grade(g) => {
+            changed |= slider_row(ui, ("gn-exp", clip), "Exposure", &mut g.exposure, -2.0, 2.0, |v| format!("{v:+.2} EV"));
+            changed |= slider_row(ui, ("gn-con", clip), "Contrast", &mut g.contrast, -1.0, 1.0, |v| format!("{:+.0}", v * 100.0));
+            changed |= slider_row(ui, ("gn-sat", clip), "Saturation", &mut g.saturation, -1.0, 1.0, |v| format!("{:+.0}", v * 100.0));
+            changed |= slider_row(ui, ("gn-bri", clip), "Brightness", &mut g.brightness, -1.0, 1.0, |v| format!("{:+.0}", v * 100.0));
+            changed |= slider_row(ui, ("gn-tmp", clip), "Temperature", &mut g.temperature, -1.0, 1.0, |v| format!("{:+.0}", v * 100.0));
+        }
+        NodeKind::Key(k) => {
+            let screens = [("Green screen", [0.1, 0.75, 0.2]), ("Blue screen", [0.1, 0.2, 0.8])];
+            let at = screens.iter().position(|(_, c)| *c == k.colour).unwrap_or(0);
+            if let Some(pick) = choice_row(ui, ("gn-screen", clip), "Screen", &["Green screen", "Blue screen"], at) {
+                k.colour = screens[pick].1;
+                changed = true;
+            }
+            changed |= slider_row(ui, ("gn-tol", clip), "Tolerance", &mut k.tolerance, 0.0, 0.5, |v| format!("{:.0}%", v * 200.0));
+            changed |= slider_row(ui, ("gn-soft", clip), "Softness", &mut k.soft, 0.0, 0.3, |v| format!("{:.0}%", v * 100.0 / 0.3));
+        }
+        NodeKind::Mask(w) => changed |= window_rows(ui, "gn-mask", w),
+        NodeKind::Merge { blend, opacity } => {
+            let at = Blend::ALL.iter().position(|b| b == blend).unwrap_or(0);
+            if let Some(pick) = choice_row(ui, ("gn-blend", clip), "Blend", &Blend::ALL.map(Blend::name), at) {
+                *blend = Blend::ALL[pick];
+                changed = true;
+            }
+            changed |= slider_row(ui, ("gn-op", clip), "Opacity", opacity, 0.0, 1.0, pct);
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+            ui.painter().text(row.left_center(), Align2::LEFT_CENTER, "The upper input goes over the lower", f(11.5), FAINT);
+        }
+    }
+    changed
+}
+
 /// A clip's video effects from plugins: each switched on or off, taken out, its
 /// settings shown by a click on its name; and the PC's effect plugins to add one from.
 fn filter_rows(ui: &mut Ui, filters: &mut Vec<FilterSlot>, installed: &[PathBuf], at: f64, near: f64) -> (bool, Option<(PathBuf, String, Option<usize>)>) {
@@ -2192,9 +2413,9 @@ fn tone_rows(ui: &mut Ui, tone: &mut Tone) -> bool {
 
 fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     let tab_r = Rect::from_min_size(inner.min, vec2(inner.width(), 28.0));
-    let tabs = [InspectorTab::Color, InspectorTab::Effects, InspectorTab::Layer, InspectorTab::Speed];
+    let tabs = [InspectorTab::Color, InspectorTab::Effects, InspectorTab::Layer, InspectorTab::Speed, InspectorTab::Graph];
     let tab_idx = tabs.iter().position(|t| *t == s.suite.project().inspector_tab).unwrap_or(0);
-    if let Some(pick) = segmented(ui, tab_r, "suite-insp-tabs", &["Color", "Effects", "Layer", "Speed"], tab_idx) {
+    if let Some(pick) = segmented(ui, tab_r, "suite-insp-tabs", &["Color", "Effects", "Layer", "Speed", "Graph"], tab_idx) {
         s.suite.project_mut().inspector_tab = tabs[pick];
     }
 
@@ -2211,6 +2432,7 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     let mut matte_shown = s.suite.matte_shown;
     let mut want_track = None;
     let mut want_cutout_model = false;
+    let mut want_graph_media = false;
     let mut aces_project = s.suite.project().doc.aces;
     let installed_filters = s.suite.installed_filters.get_or_insert_with(|| installed_filters(&filter_folders())).clone();
     let mut want_filter = None;
@@ -2236,7 +2458,11 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
             }
             ui.add_space(6.0);
         }
-        if tab == InspectorTab::Speed {
+        if tab == InspectorTab::Graph {
+            let (edited, media) = graph_rows(ui, clip.id, &mut clip.graph);
+            dirty |= edited;
+            want_graph_media |= media;
+        } else if tab == InspectorTab::Speed {
             if clip.is_photo {
                 let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
                 ui.painter().text(row.left_center(), Align2::LEFT_CENTER, "A photo has no speed: trim it to change how long it shows", f(12.0), DIM);
@@ -2422,6 +2648,9 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     if aces_project != s.suite.project().doc.aces {
         s.suite.project_mut().doc.aces = aces_project;
         s.suite.mark_dirty();
+    }
+    if want_graph_media {
+        s.actions.push(Action::AddGraphMedia(id));
     }
     if want_cutout_model {
         s.actions.push(Action::GetCutoutModel);

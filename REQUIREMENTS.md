@@ -178,8 +178,10 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       with tolerance, softness and spill removal; what is kept can be shown in grey
 - [x] Masks: a layer shown only inside (or outside) a circle or rectangle, placed,
       sized, turned and soft-edged
-- [ ] Compositing as a graph of nodes (Fusion's way): layers, keys, masks and blends
-      are a fixed stack per clip for now
+- [x] Compositing as a graph of nodes (Fusion's way), in the Graph tab: the clip's
+      picture, solids and other files as sources; transform, blur, glow, grade, key
+      and mask; merges with blend modes; wired by dragging, its output the clip's
+      picture
 - [x] Slow motion between frames: the nearest frame, the two around it blended, or
       optical flow (block motion, both frames moved to the moment and mixed)
 - [x] Effects: grayscale, sepia, vignette, blur, sharpen, fade in, fade out, and reset

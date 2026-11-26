@@ -3,6 +3,7 @@
 //! overlap, and the main track (V1) is magnetic: its clips follow one another from
 //! the start with no gaps.
 use kaleido_suite_media::{
+    composite::Graph,
     filters::FilterSlot,
     mix::ChainSpec,
     plugins::PluginSlot,
@@ -215,6 +216,9 @@ pub struct VideoClip {
     /// Whether only the people in its pictures show, the background taken away.
     #[serde(default)]
     pub cutout: bool,
+    /// Its compositing graph, whose output is its picture.
+    #[serde(default)]
+    pub graph: Option<Graph>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -1638,6 +1642,7 @@ mod tests {
             retime: Retime::Nearest,
             filters: Vec::new(),
             cutout: false,
+            graph: None,
         }
     }
 

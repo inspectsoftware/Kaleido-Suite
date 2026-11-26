@@ -183,6 +183,15 @@ impl App {
                         self.state.say("Getting the background-removal model (25 MB) once…", false);
                     }
                 }
+                Action::AddGraphMedia(clip) => {
+                    if let Some(path) = win::pick_media_files().into_iter().next()
+                        && let Some(graph) = self.state.suite.project_mut().doc.video_clip_mut(clip).and_then(|c| c.graph.as_mut())
+                    {
+                        let id = graph.next_id();
+                        graph.nodes.push(kaleido_suite_media::composite::GraphNode { id, kind: kaleido_suite_media::composite::NodeKind::Media { path }, inputs: Vec::new(), pos: [20.0, 120.0] });
+                        self.state.suite.mark_dirty();
+                    }
+                }
                 Action::MakeCaptions => {
                     let models = win::projects_folder().with_file_name("Models");
                     let first = !models.join(kaleido_suite_media::whisper::MODEL.0).is_file();
@@ -685,5 +694,25 @@ mod shots {
             suite.matte_shown = Some(first);
         }
         shot_at(vec2(1280.0, 1700.0), 1.0, "suite-key.png");
+        {
+            use kaleido_suite_media::composite::{Graph, GraphNode, NodeKind};
+            let suite = &mut state.borrow_mut().suite;
+            let first = suite.project().doc.video[0].clips[0].id;
+            suite.project_mut().inspector_tab = suite_state::InspectorTab::Graph;
+            suite.matte_shown = None;
+            let node = |id: u32, kind: NodeKind, inputs: Vec<Option<u32>>, pos: [f32; 2]| GraphNode { id, kind, inputs, pos };
+            let graph = Graph {
+                nodes: vec![
+                    node(0, NodeKind::Clip, vec![], [10.0, 20.0]),
+                    node(1, NodeKind::Key(Default::default()), vec![Some(0)], [10.0, 90.0]),
+                    node(2, NodeKind::Solid { colour: [0.1, 0.1, 0.3, 1.0] }, vec![], [10.0, 170.0]),
+                    node(3, NodeKind::Glow { radius: 12.0, strength: 0.6 }, vec![Some(1)], [130.0, 60.0]),
+                    node(4, NodeKind::Merge { blend: Default::default(), opacity: 1.0 }, vec![Some(3), Some(2)], [150.0, 160.0]),
+                ],
+                output: 4,
+            };
+            suite.project_mut().doc.video_clip_mut(first).unwrap().graph = Some(graph);
+        }
+        shot_at(vec2(1280.0, 1500.0), 1.0, "suite-graph.png");
     }
 }

@@ -2,6 +2,7 @@
 //! Composites video/photo clips, color grades, effects, text overlays, and mixed
 //! audio tracks into MP4, MOV, PNG, JPG, or WAV.
 use crate::{
+    composite::{Graph, Picture as GraphPicture},
     cutout::Cutout,
     ffmpeg::{Hdr, Intermediate, Writer},
     filters::{Filter, FilterSlot, open as open_filter},
@@ -134,6 +135,8 @@ pub struct VideoClipSpec {
     pub filters: Vec<FilterSlot>,
     /// The matting model that keeps only the people in its pictures, when it should.
     pub cutout: Option<PathBuf>,
+    /// Its compositing graph, whose output is its picture.
+    pub graph: Option<Graph>,
     /// The chain of plugins its sound goes through first, by its place in `chains`.
     pub route: Option<u16>,
     /// Its file's frames a second (0 when not known).
@@ -344,6 +347,26 @@ pub fn mix_with_inserts(timeline: &TimelineSpec, cache: &mut SoundCache) -> (Vec
     (mixed, inserts.problems)
 }
 
+/// A photo's or video's picture at `at` seconds for a graph's Media node, stretched to
+/// `size`.
+fn graph_media(photos: &mut HashMap<PathBuf, Option<(usize, usize, Vec<u8>)>>, viewers: &mut HashMap<PathBuf, Option<Pictures>>, path: &Path, at: f32, size: (usize, usize)) -> Option<GraphPicture> {
+    let is_photo = matches!(path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(), Some("png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp"));
+    let most = (size.0 as u32, size.1 as u32);
+    let (w, h, rgba) = if is_photo {
+        photos.entry(path.to_path_buf()).or_insert_with(|| load_photo(path, Some(most)).ok()).clone()?
+    } else {
+        viewers.entry(path.to_path_buf()).or_insert_with(|| Pictures::open(path, most)).as_mut()?.frame_mode(Duration::from_secs_f32(at.max(0.0)), true)?
+    };
+    let mut out = Vec::with_capacity(size.0 * size.1 * 4);
+    for y in 0..size.1 {
+        for x in 0..size.0 {
+            let (sx, sy) = ((x * w / size.0).min(w - 1), (y * h / size.1).min(h - 1));
+            out.extend_from_slice(&rgba[(sy * w + sx) * 4..][..4]);
+        }
+    }
+    Some(GraphPicture::from_bytes(size.0, size.1, &out))
+}
+
 /// The picture of `viewer`'s file at `at` seconds: its frame there, or for a moment
 /// between two of its `fps` frames, the two made into one as `retime` says.
 /// Where a video clip's pictures come from: Windows' own decoders, or FFmpeg for the
@@ -506,6 +529,12 @@ impl Renderer {
                 for (pixel, kept) in rgba.chunks_exact_mut(4).zip(alpha) {
                     pixel[3] = ((u16::from(pixel[3]) * u16::from(kept)) / 255) as u8;
                 }
+            }
+            if let Some(graph) = &clip.graph {
+                let at = clip.source_start + clip.speed.offset(local_t, clip.duration);
+                let (photos, viewers) = (&mut self.photos, &mut self.viewers);
+                let mut media = |path: &Path| graph_media(photos, viewers, path, at, (w, h));
+                rgba = graph.evaluate(&GraphPicture::from_bytes(w, h, &rgba), &mut media).to_bytes();
             }
             if clip.effects.denoise_time > 0.0 && !clip.is_photo && clip.nested.is_none() {
                 let at = clip.source_start + clip.speed.offset(local_t, clip.duration);
@@ -729,6 +758,7 @@ mod tests {
             retime: Retime::Nearest,
             filters: Vec::new(),
             cutout: None,
+            graph: None,
             fps: 0.0,
             route: None,
             audio_streams: 1,
@@ -780,7 +810,7 @@ mod tests {
         }
         let photo = dir.join("figure.png");
         save_picture(&photo, w as u32, h as u32, &picture, false).unwrap();
-        let clip = VideoClipSpec { path: photo, is_photo: true, timeline_start: 0.0, source_start: 0.0, duration: 1.0, audio_linked: false, volume: 1.0, muted: false, grade: ColorGrade::default(), effects: Effects::default(), transform: Transform::default(), track: 0, keys: Vec::new(), transition: None, lut: None, lut_strength: 1.0, tone: Tone::default(), nodes: Vec::new(), show_mask: None, source_colour: SourceColour::Rec709, keyer: None, matte: None, show_matte: false, retime: Retime::Nearest, filters: Vec::new(), cutout: Some(model), fps: 0.0, route: None, audio_streams: 1, speed: Speed::default(), proxy: None, nested: None };
+        let clip = VideoClipSpec { path: photo, is_photo: true, timeline_start: 0.0, source_start: 0.0, duration: 1.0, audio_linked: false, volume: 1.0, muted: false, grade: ColorGrade::default(), effects: Effects::default(), transform: Transform::default(), track: 0, keys: Vec::new(), transition: None, lut: None, lut_strength: 1.0, tone: Tone::default(), nodes: Vec::new(), show_mask: None, source_colour: SourceColour::Rec709, keyer: None, matte: None, show_matte: false, retime: Retime::Nearest, filters: Vec::new(), cutout: Some(model), graph: None, fps: 0.0, route: None, audio_streams: 1, speed: Speed::default(), proxy: None, nested: None };
         let timeline = TimelineSpec { video_clips: vec![clip], background: Background::Black, ..TimelineSpec::default() };
         let (rgba, _) = Renderer::default().render(&timeline, 0.5, w, h, true).unwrap();
         let at = |x: usize, y: usize| rgba[(y * w + x) * 4..][..3].iter().map(|v| u32::from(*v)).sum::<u32>();
@@ -799,7 +829,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let photo = dir.join("green.png");
         save_picture(&photo, 64, 36, &[0, 200, 0, 255].repeat(64 * 36), false).unwrap();
-        let still = VideoClipSpec { path: photo, is_photo: true, timeline_start: 0.0, source_start: 0.0, duration: 0.5, audio_linked: false, volume: 1.0, muted: false, grade: ColorGrade::default(), effects: Effects::default(), transform: Transform::default(), track: 0, keys: Vec::new(), transition: None, lut: None, lut_strength: 1.0, tone: Tone::default(), nodes: Vec::new(), show_mask: None, source_colour: SourceColour::Rec709, keyer: None, matte: None, show_matte: false, retime: Retime::Nearest, filters: Vec::new(), cutout: None, fps: 0.0, route: None, audio_streams: 1, speed: Speed::default(), proxy: None, nested: None };
+        let still = VideoClipSpec { path: photo, is_photo: true, timeline_start: 0.0, source_start: 0.0, duration: 0.5, audio_linked: false, volume: 1.0, muted: false, grade: ColorGrade::default(), effects: Effects::default(), transform: Transform::default(), track: 0, keys: Vec::new(), transition: None, lut: None, lut_strength: 1.0, tone: Tone::default(), nodes: Vec::new(), show_mask: None, source_colour: SourceColour::Rec709, keyer: None, matte: None, show_matte: false, retime: Retime::Nearest, filters: Vec::new(), cutout: None, graph: None, fps: 0.0, route: None, audio_streams: 1, speed: Speed::default(), proxy: None, nested: None };
         let timeline = TimelineSpec { video_clips: vec![still.clone()], background: Background::Black, ..TimelineSpec::default() };
         let out = dir.join("master.mov");
         let config = ExportConfig { output_path: out.clone(), include_video: true, width: 128, height: 72, bitrate_kbps: 0, rate_control: RateControl::Vbr, codec: Codec::H264, format: ExportFormat::ProRes, fps: 25, loudness_target: None };
@@ -849,6 +879,7 @@ mod tests {
             retime: Retime::Nearest,
             filters: Vec::new(),
             cutout: None,
+            graph: None,
             fps: 0.0,
             route: None,
             audio_streams: 1,
@@ -898,6 +929,18 @@ mod tests {
         let keyed = TimelineSpec { video_clips: vec![VideoClipSpec { filters: vec![FilterSlot { path: invert.to_path_buf(), params: vec![amount], keys, ..FilterSlot::default() }], ..clip(Transform::default()) }], background: Background::Black, ..TimelineSpec::default() };
         let (rgba, _) = renderer.render(&keyed, 1.0, 16, 9, true).unwrap();
         assert_eq!(&rgba[..3], [64, 128, 128], "halfway between its keys, it is half on");
+        use crate::composite::{Graph, GraphNode, NodeKind};
+        let half = Graph {
+            nodes: vec![
+                GraphNode { id: 0, kind: NodeKind::Clip, inputs: vec![], pos: [0.0; 2] },
+                GraphNode { id: 1, kind: NodeKind::Solid { colour: [0.0, 0.0, 1.0, 1.0] }, inputs: vec![], pos: [0.0; 2] },
+                GraphNode { id: 2, kind: NodeKind::Merge { blend: crate::fx::Blend::Normal, opacity: 0.5 }, inputs: vec![Some(0), Some(1)], pos: [0.0; 2] },
+            ],
+            output: 2,
+        };
+        let graphed = TimelineSpec { video_clips: vec![VideoClipSpec { graph: Some(half), ..clip(Transform::default()) }], background: Background::Black, ..TimelineSpec::default() };
+        let (rgba, _) = renderer.render(&graphed, 1.0, 16, 9, true).unwrap();
+        assert!((i32::from(rgba[0]) - 128).abs() <= 2 && (i32::from(rgba[2]) - 128).abs() <= 2, "the clip half over blue, by its graph: {:?}", &rgba[..3]);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(at(120, 45), [255, 0, 0], "the nested timeline, drawn as one layer, half size, three quarters across");
         assert_eq!(at(40, 45), [255, 255, 255]);

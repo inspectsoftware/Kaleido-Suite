@@ -46,6 +46,8 @@ Library, which gains an "Open in Kaleido Suite" button in its next release.
 - **Captions from speech.** On this PC, in any language, with whisper.cpp.
 - **Any file, and masters.** Files Windows cannot open are read through FFmpeg, and
   ProRes and DNxHR masters are written with it.
+- **Node compositing.** A graph of nodes for any clip: keys, masks, glows, grades and
+  merges of other files, wired by dragging.
 - **Compositing.** Green and blue screen keys with spill removal, luma keys, and
   shape masks on any layer, over the tracks under it.
 - **Effects.** Grayscale, sepia, vignette, blur, sharpen, noise reduction in space

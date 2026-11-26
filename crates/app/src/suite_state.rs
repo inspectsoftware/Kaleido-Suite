@@ -26,6 +26,7 @@ pub enum InspectorTab {
     Layer,
     Speed,
     Text,
+    Graph,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -323,7 +324,7 @@ pub struct History {
 
 const UNDO_STEPS: usize = 200;
 const PROJECT_FORMAT: &str = "kaleido-suite-project";
-const PROJECT_VERSION: u64 = 28;
+const PROJECT_VERSION: u64 = 29;
 
 /// One project: its media bin, timeline, playhead and export settings, in a tab of its
 /// own and kept in a file of its own.
@@ -995,6 +996,7 @@ impl SuiteProject {
             retime: Retime::Nearest,
             filters: Vec::new(),
             cutout: false,
+            graph: None,
         };
         match lowest {
             Some(0) => self.doc.place_video(0, nested, start, true),
@@ -1082,6 +1084,7 @@ impl SuiteProject {
             retime: Retime::Nearest,
             filters: Vec::new(),
             cutout: false,
+            graph: None,
         };
         self.doc.place_video(at.index, multicam, first.timeline_start, at.index == 0);
         self.select(Selection::Video(id));
@@ -1157,6 +1160,7 @@ impl SuiteProject {
                 retime: c.retime,
                 filters: c.filters.clone(),
                 cutout: c.cutout.then(|| cutout_model_path()),
+                graph: c.graph.clone(),
                 route: route(TrackKind::Video, track),
                 fps: doc.media.iter().find(|m| m.id == c.asset_id).map_or(0.0, |m| m.fps),
                 effects: c.effects,
@@ -1244,6 +1248,7 @@ fn picture_of(asset: &MediaAsset, id: u64, source: Ticks, len: Ticks) -> VideoCl
         retime: Retime::Nearest,
         filters: Vec::new(),
         cutout: false,
+        graph: None,
     }
 }
 
@@ -1717,6 +1722,7 @@ impl SuiteState {
                 retime: Retime::Nearest,
                 filters: Vec::new(),
                 cutout: None,
+                graph: None,
                 fps: 0.0,
             route: None,
                 audio_streams: 0,
@@ -1842,6 +1848,7 @@ impl SuiteState {
             retime: Retime::Nearest,
             filters: Vec::new(),
             cutout: None,
+            graph: None,
             fps: 0.0,
             route: None,
             audio_streams: 1,
@@ -2752,7 +2759,7 @@ mod tests {
         assert_eq!(project.doc.video[0].clips[0].id, 2);
         assert_eq!(project.doc.audio.iter().map(|t| t.clips.len()).collect::<Vec<_>>(), [1, 1], "overlapping sounds get a track each");
         assert!(project.save(&folder).unwrap(), "it is written again in the new form");
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 28"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 29"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

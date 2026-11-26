@@ -74,6 +74,7 @@ beside it.
 | FFmpeg | `ffmpeg.rs` | FFmpeg's own `ffmpeg.exe` and `ffprobe.exe` (an LGPL build) run as hidden child processes: a file's shape from `ffprobe`'s JSON, its sound as 48 kHz stereo, its pictures as RGBA from one process kept running while frames follow one another, and ProRes or DNxHR masters written from piped pictures and staged sound. Tested by writing and reading back a ProRes file. |
 | Captions | `whisper.rs` | whisper.cpp's `whisper-cli.exe` run hidden on the timeline's sound (as 16 kHz mono WAV) with a speech model fetched once by Windows' `curl`, and its JSON read back as lines with times. Tested on a sentence Windows' speech synthesiser says into a file. |
 | Cut-out | `cutout.rs`, `downloads.rs` | Background removal: MODNet run through ONNX Runtime's C API (its function table read at the places the 1.32 header gives), the picture handed over at a short side of 512 in steps of 32, normalised to −1…1, and the matte scaled back up into the picture's alpha. Models are fetched once with Windows' `curl`. Tested on a drawn figure against a wall. |
+| Graph | `composite.rs` | A clip's compositing graph: sources, one-input operations and two-input merges, worked out on the processor in straight-alpha float RGBA at the clip's picture size, each node once a frame, loops refused when wiring. Tested on a keyed clip over a solid and on each operation. |
 | Sync | `sync.rs` | How much later the same sound comes in one recording than another: the lag at which their loudness envelopes, each less its mean, agree the most. Tested on claps. |
 | Loudness | `loudness.rs` | ITU-R BS.1770 / EBU R128: K-weighting (two biquads at 48 kHz), 400 ms blocks a quarter apart, the absolute gate at -70 LUFS and the relative gate 10 LU down; the peak; and the gain that brings a mix to a target without passing -1 dBFS. Tested on a 1 kHz tone. |
 | Scopes | `scopes.rs` | A luma waveform (256 × 128), a vectorscope (Rec. 709 Cb and Cr, 128 × 128) and an RGB histogram, drawn from the preview picture on the worker when the scopes are open. |
@@ -442,7 +443,14 @@ every codec.
    That transform is the fitted RRT and ODT many renderers use, close to the
    Academy's but not identical; OpenColorIO, which would give the exact one and any
    config, has no C interface to host it through.
-42. **The installer has no `AppMutex`.** The updater runs the setup with
+42. **A node graph makes a clip's picture.** The graph is worked out after the clip's
+   plugin effects and background removal and before its grade, so the result is an
+   ordinary layer that the grade, keys, nodes and compositor treat as the clip's
+   picture. It runs on the processor in float, which keeps it simple and exact and
+   is fast enough at preview size; the tracks under a clip are not one of its
+   inputs, since they are composited after it, so a graph brings in other files as
+   Media nodes instead.
+43. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 
