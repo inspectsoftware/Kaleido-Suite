@@ -7,6 +7,7 @@ pub mod gpu;
 pub mod loudness;
 pub mod mix;
 pub mod motion;
+pub mod ofx;
 pub mod play;
 pub mod plugins;
 pub mod retime;

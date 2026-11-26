@@ -218,7 +218,12 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [x] frei0r video effects on clips: found in `FREI0R_PATH` and the folders frei0r,
       Shotcut and Kdenlive install them in; numbers, switches, colours and positions
       as sliders; run on the clip's pictures before its grade, in order
-- [ ] OpenFX video effects
+- [x] OpenFX video effects on clips, in the filter context: bundles found in the OFX
+      folder, the effect picked when a bundle holds several, numbers, switches,
+      choices, colours and points as sliders, 8-bit or float pictures as the effect
+      asks
+- [ ] OpenFX overlays and custom interfaces, the general context's extra clips, and
+      animated parameters
 
 ## Export
 

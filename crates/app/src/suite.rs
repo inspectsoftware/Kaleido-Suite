@@ -6,7 +6,7 @@ use crate::{
     doc::{Aspect, Clip, Doc, PluginTarget, Edge, MediaKind, Pace, SECOND, Transition, paced_drag, timecode, Selection, Span, Ticks, TrackKind, TrackRef, secs, snap_near, ticks},
     kit::*,
     state::{Action, State},
-    suite_state::{BitratePreset, Drag, SourceView, Tool, TrackRequest, FORMATS, FRAME_RATES, InspectorTab, JobState, PRESETS, RESOLUTIONS, SuiteState, free_path, saved_projects},
+    suite_state::{BitratePreset, Drag, FilterAsk, SourceView, Tool, TrackRequest, FORMATS, FRAME_RATES, InspectorTab, JobState, PRESETS, RESOLUTIONS, SuiteState, free_path, saved_projects},
     win,
 };
 use eframe::egui::*;
@@ -45,7 +45,7 @@ pub enum SuiteAsk {
     ExportFrame { timeline: TimelineSpec, at_secs: f32, width: u32, height: u32, output: PathBuf, jpeg: bool },
     TrackWindow(TrackRequest),
     LoadPlugin(PathBuf, PluginTarget),
-    LoadFilter(PathBuf, u64),
+    LoadFilter(FilterAsk),
 }
 
 pub enum AudioAsk {
@@ -70,7 +70,7 @@ pub enum SuiteFound {
     FrameDone(Result<PathBuf, String>),
     Tracked { clip: u64, node: usize, path: Result<Vec<[f32; 3]>, String> },
     PluginLoaded(PluginTarget, Result<PluginSlot, String>),
-    FilterLoaded(u64, Result<FilterSlot, String>),
+    FilterLoaded(FilterAsk, Result<FilterSlot, String>),
     Codecs(Vec<Codec>),
 }
 
@@ -287,11 +287,12 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                             wake_exp();
                         });
                     }
-                    SuiteAsk::LoadFilter(path, clip) => {
+                    SuiteAsk::LoadFilter(ask) => {
                         let tx_filter = tx_out.clone();
                         let wake_filter = wake.clone();
                         let _ = std::thread::Builder::new().name("suite-filter".into()).spawn(move || {
-                            let _ = tx_filter.send(SuiteFound::FilterLoaded(clip, slot_for(&path)));
+                            let loaded = slot_for(&ask.path, &ask.id);
+                            let _ = tx_filter.send(SuiteFound::FilterLoaded(ask, loaded));
                             wake_filter();
                         });
                     }
@@ -405,10 +406,10 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
                     _ => {}
                 }
             }
-            SuiteFound::FilterLoaded(clip, loaded) => match loaded {
+            SuiteFound::FilterLoaded(ask, loaded) => match loaded {
                 Ok(slot) => {
                     let name = slot.name.clone();
-                    if s.suite.add_filter(clip, slot) {
+                    if s.suite.add_filter(ask.clip, slot, ask.replace) {
                         s.say(format!("{name} added to the clip"), false);
                     }
                 }
@@ -1615,7 +1616,8 @@ fn effects_button(ui: &Ui, r: Rect, place: PluginTarget, count: usize) -> bool {
 
 /// A clip's video effects from plugins: each switched on or off, taken out, its
 /// settings shown by a click on its name; and the PC's effect plugins to add one from.
-fn filter_rows(ui: &mut Ui, filters: &mut Vec<FilterSlot>, installed: &[PathBuf]) -> (bool, Option<PathBuf>) {
+fn filter_rows(ui: &mut Ui, filters: &mut Vec<FilterSlot>, installed: &[PathBuf]) -> (bool, Option<(PathBuf, String, Option<usize>)>) {
+    let mut wanted = None;
     let mut changed = false;
     ui.add_space(6.0);
     let (label, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
@@ -1641,6 +1643,13 @@ fn filter_rows(ui: &mut Ui, filters: &mut Vec<FilterSlot>, installed: &[PathBuf]
             ui.data_mut(|d| d.insert_temp(open_id, !open));
         }
         ui.painter().text(name_r.left_center(), Align2::LEFT_CENTER, elide(ui, &label, sb(11.5), name_r.width()), sb(11.5), TEXT);
+        if slot.variants.len() > 1 {
+            let short: Vec<&str> = slot.variants.iter().map(|v| v.rsplit('.').next().unwrap_or(v)).collect();
+            let at = slot.variants.iter().position(|v| *v == slot.id).unwrap_or(0);
+            if let Some(pick) = choice_row(ui, ("vf-variant", i), "Effect", &short, at) {
+                wanted = Some((slot.path.clone(), slot.variants[pick].clone(), Some(i)));
+            }
+        }
         if open {
             for param in &mut slot.params {
                 let mut value = param.value as f32;
@@ -1662,8 +1671,8 @@ fn filter_rows(ui: &mut Ui, filters: &mut Vec<FilterSlot>, installed: &[PathBuf]
         .map(|p| format!("{}  ·  {}", p.file_stem().map_or_else(String::new, |n| n.to_string_lossy().into_owned()), FilterFormat::of(p).map_or("", FilterFormat::name)))
         .collect();
     let options: Vec<&str> = if names.is_empty() { vec!["No effect plugins found"] } else { names.iter().map(String::as_str).collect() };
-    let picked = popup(ui, &add, row, &options, usize::MAX).and_then(|pick| installed.get(pick).cloned());
-    (changed, picked)
+    let picked = popup(ui, &add, row, &options, usize::MAX).and_then(|pick| installed.get(pick).cloned()).map(|path| (path, String::new(), None));
+    (changed, picked.or(wanted))
 }
 
 /// The effects at one place in the mix: each switched on or off, taken out, its
@@ -2315,8 +2324,8 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     if let Some(node) = want_track {
         s.actions.push(Action::TrackWindow(id, node));
     }
-    if let Some(path) = want_filter {
-        s.actions.push(Action::AddFilter(path, id));
+    if let Some((path, effect, replace)) = want_filter {
+        s.actions.push(Action::AddFilter(FilterAsk { clip: id, path, id: effect, replace }));
     }
     if let Some(pace) = paced {
         s.suite.set_pace(Selection::Video(id), pace);

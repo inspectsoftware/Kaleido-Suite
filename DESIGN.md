@@ -69,6 +69,7 @@ beside it.
 | Retiming | `retime.rs` | The picture between two frames: blended, or by optical flow — block motion on a quarter-size grey picture (8 × 8 blocks, six steps each way, a nudge toward no motion, a 3 × 3 median after), interpolated per pixel, both frames sampled along it to the moment and mixed. Tested on a moving square. |
 | Plugins | `plugins.rs` | A CLAP host written against the C ABI: finding `.clap` files, loading each once (its entry kept until its last plugin goes), listing its plugins, making one at 48 kHz, reading and setting its parameters (as events with the next block), and running it over stereo sound in blocks of 512. A chain is the slots of a timeline made into plugins. Tested with a gain plugin built into the tests. |
 | VST3 | `vst3.rs` | A VST3 host written against the SDK's COM-style interfaces: the module loaded once (`InitDll`, `GetPluginFactory`, `ExitDll`), its audio effect classes listed, a component made with its processor and its controller (the same object, or a separate one connected to it), stereo buses set up, parameter changes handed over in each block as queues the host owns. Tested with a gain plugin built into the tests whose controller is separate. |
+| OpenFX | `ofx.rs` | An OpenFX host written against the 1.4 C API: the property, image effect, parameter, memory, multithread and message suites; bundles loaded once, an effect described and described again as a filter, an instance made for each picture size with its clips and parameters, and each frame handed over bottom row first, as 8-bit or float RGBA, around begin and end sequence render. Tested with an inverting effect built into the tests, written the way plugins are. |
 | Video plugins | `filters.rs`, `frei0r.rs` | A clip's plugin effects (`FilterSlot`) and the `Filter` every format provides: a frei0r host that loads a filter once, makes an instance for each picture size, sets bools, numbers, colours and positions, and runs it in the colour order the filter asks for. Tested with an inverting filter built into the tests. |
 | Sync | `sync.rs` | How much later the same sound comes in one recording than another: the lag at which their loudness envelopes, each less its mean, agree the most. Tested on claps. |
 | Loudness | `loudness.rs` | ITU-R BS.1770 / EBU R128: K-weighting (two biquads at 48 kHz), 400 ms blocks a quarter apart, the absolute gate at -70 LUFS and the relative gate 10 LU down; the peak; and the gain that brings a mix to a target without passing -1 dBFS. Tested on a 1 kHz tone. |
@@ -388,7 +389,14 @@ every codec.
    and nodes see their result and the compositor needs to know nothing about them.
    An instance is kept for each effect and place in a chain and set from the slot
    every frame; one that cannot be loaded is passed by.
-35. **The installer has no `AppMutex`.** The updater runs the setup with
+35. **The OpenFX host is a filter host.** It offers the filter context (and the
+   general context when an effect allows it, with only its Source and Output), one
+   picture at a time at full scale, no tiles, no overlays and no animation; its
+   multithread suite runs work in turn on one thread, which every effect accepts.
+   The API's variadic parameter functions are written with fixed arguments, which
+   64-bit Windows passes the same way. Effects that need more than this say so and
+   are passed by.
+36. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

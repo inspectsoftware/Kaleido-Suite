@@ -314,7 +314,7 @@ pub struct History {
 
 const UNDO_STEPS: usize = 200;
 const PROJECT_FORMAT: &str = "kaleido-suite-project";
-const PROJECT_VERSION: u64 = 23;
+const PROJECT_VERSION: u64 = 24;
 
 /// One project: its media bin, timeline, playhead and export settings, in a tab of its
 /// own and kept in a file of its own.
@@ -1318,6 +1318,16 @@ pub enum Tool {
     Slide { before: Option<(Selection, Span)>, after: Option<(Selection, Span)> },
 }
 
+/// A video effect to load for clip `clip`: effect `id` (empty for the first) of the
+/// plugin file at `path`, in place of the clip's effect `replace` or after the others.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FilterAsk {
+    pub clip: u64,
+    pub path: PathBuf,
+    pub id: String,
+    pub replace: Option<usize>,
+}
+
 /// A window to track, as `SuiteState::track_request` gathers it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrackRequest {
@@ -1907,12 +1917,16 @@ impl SuiteState {
         found
     }
 
-    /// Puts a loaded video effect on clip `id`, wherever that clip is.
-    pub fn add_filter(&mut self, id: u64, slot: FilterSlot) -> bool {
+    /// Puts a loaded video effect on clip `id`, wherever that clip is: in place of
+    /// its effect `replace`, or after the others.
+    pub fn add_filter(&mut self, id: u64, slot: FilterSlot, replace: Option<usize>) -> bool {
         let mut found = false;
         for proj in &mut self.projects {
             if let Some(clip) = proj.doc.video_clip_mut(id) {
-                clip.filters.push(slot.clone());
+                match replace.and_then(|i| clip.filters.get_mut(i)) {
+                    Some(old) => *old = FilterSlot { enabled: old.enabled, ..slot.clone() },
+                    None => clip.filters.push(slot.clone()),
+                }
                 found = true;
             }
         }
@@ -2270,9 +2284,13 @@ mod tests {
         let a = st.add_media(PathBuf::from("a.mp4"), Some(4.0), (1920, 1080), 25.0, true);
         st.add_asset_to_timeline(a, None);
         let id = st.project().doc.video[0].clips[0].id;
-        assert!(st.add_filter(id, FilterSlot { name: "Glow".to_owned(), ..FilterSlot::default() }));
-        assert!(!st.add_filter(9999, FilterSlot::default()), "a clip that is gone takes nothing");
-        assert_eq!(st.to_timeline_spec().video_clips[0].filters.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Glow"]);
+        assert!(st.add_filter(id, FilterSlot { name: "Glow".to_owned(), ..FilterSlot::default() }, None));
+        assert!(!st.add_filter(9999, FilterSlot::default(), None), "a clip that is gone takes nothing");
+        st.project_mut().doc.video_clip_mut(id).unwrap().filters[0].enabled = false;
+        assert!(st.add_filter(id, FilterSlot { name: "Blur".to_owned(), ..FilterSlot::default() }, Some(0)));
+        let clip = st.project().doc.video_clips().next().unwrap().clone();
+        assert_eq!((clip.filters.len(), clip.filters[0].name.as_str(), clip.filters[0].enabled), (1, "Blur", false), "another effect of the same file takes its place, still off");
+        assert_eq!(st.to_timeline_spec().video_clips[0].filters.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Blur"]);
     }
 
     #[test]
@@ -2566,7 +2584,7 @@ mod tests {
         assert_eq!(project.doc.video[0].clips[0].id, 2);
         assert_eq!(project.doc.audio.iter().map(|t| t.clips.len()).collect::<Vec<_>>(), [1, 1], "overlapping sounds get a track each");
         assert!(project.save(&folder).unwrap(), "it is written again in the new form");
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 23"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 24"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
