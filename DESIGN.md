@@ -346,7 +346,14 @@ every codec.
    the layer is drawn over the tracks below with that alpha, so compositing is
    still one draw a layer and the blend modes keep working. A graph of compositing
    nodes is left for later.
-29. **The installer has no `AppMutex`.** The updater runs the setup with
+29. **Noise reduction is split by where it looks.** Within a frame it is a 5 × 5
+   bilateral filter in the layer shader, weighted by how close each neighbour's
+   colour is, so grain goes and edges stay. Over time it is done on the decoded
+   pixels before they reach the graphics card: each frame is pulled toward the one
+   before it as already smoothed, by less the more they differ, so still parts
+   settle and moving ones are left alone, without motion estimation. It only runs
+   when frames come in order (an export, or playing), and starts over after a jump.
+30. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

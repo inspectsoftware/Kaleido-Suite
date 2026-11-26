@@ -1982,6 +1982,10 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
             dirty |= slider_row(ui, "fx-vig", "Vignette", &mut clip.effects.vignette, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
             dirty |= slider_row(ui, "fx-blur", "Blur", &mut clip.effects.blur, 0.0, 10.0, |v| format!("{:.1} px", v));
             dirty |= slider_row(ui, "fx-sharp", "Sharpen", &mut clip.effects.sharpen, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
+            dirty |= slider_row(ui, "fx-denoise", "Noise reduction", &mut clip.effects.denoise, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
+            if !clip.is_photo {
+                dirty |= slider_row(ui, "fx-denoise-time", "Noise reduction over time", &mut clip.effects.denoise_time, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
+            }
             dirty |= slider_row(ui, "fx-fi", "Fade In", &mut clip.effects.fade_in, 0.0, 3.0, |v| format!("{:.1} s", v));
             dirty |= slider_row(ui, "fx-fo", "Fade Out", &mut clip.effects.fade_out, 0.0, 3.0, |v| format!("{:.1} s", v));
             let (br, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());

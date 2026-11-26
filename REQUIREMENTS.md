@@ -173,6 +173,8 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [ ] Compositing as a graph of nodes (Fusion's way): layers, keys, masks and blends
       are a fixed stack per clip for now
 - [x] Effects: grayscale, sepia, vignette, blur, sharpen, fade in, fade out, and reset
+- [x] Noise reduction: within a frame (edges kept) and from frame to frame where the
+      picture holds still
 - [x] Text: the words, font, size, colour, bold, left, centre or right, position,
       opacity, a box behind it, an outline of any width and colour, and a shadow
 - [x] Text motions: each text clip comes on and goes off with a fade, a rise, a pop or

@@ -84,6 +84,21 @@ void run_node(int k, Texture3D table, float2 uv, inout float3 c, inout float3 gi
 }
 float4 sharpened(float2 uv) {
     float4 c = picture.Sample(linear_clamp, uv);
+    if (o.w > 0.0) {
+        float4 sum = 0;
+        float weights = 0.0;
+        float spread = 0.015 + o.w * 0.12;
+        [unroll] for (int dy = -2; dy <= 2; dy++) {
+            [unroll] for (int dx = -2; dx <= 2; dx++) {
+                float4 s = picture.Sample(linear_clamp, uv + float2(dx, dy) * g3.xy);
+                float d = distance(s.rgb, c.rgb);
+                float w = exp(-d * d / (2.0 * spread * spread) - (dx * dx + dy * dy) / 8.0);
+                sum += s * w;
+                weights += w;
+            }
+        }
+        c = sum / weights;
+    }
     if (g2.y >= 0.5) {
         float4 sum = 0;
         float2 step = g3.xy * g2.y / 2.0;
@@ -255,7 +270,7 @@ fn constants(matrix: [f32; 4], offset: [f32; 2], opacity: f32, step: [f32; 2], l
     #[rustfmt::skip]
     let all = [
         matrix[0], matrix[1], matrix[2], matrix[3],
-        offset[0], offset[1], opacity, 0.0,
+        offset[0], offset[1], opacity, fx.denoise.clamp(0.0, 1.0),
         step[0], step[1], input[0], input[1],
         2f32.powf(g.exposure), 1.0 + g.contrast, g.brightness * 0.5, (1.0 + g.saturation).max(0.0),
         1.0 + g.temperature * 0.18, 1.0 - g.temperature * 0.18, fx.grayscale as u8 as f32, fx.sepia as u8 as f32,
@@ -648,6 +663,30 @@ mod tests {
         assert!(near(inverted, [55, 155, 205]), "{inverted:?}");
         let half = with(Look { lut: Some((Path::new("invert.cube"), &invert)), lut_strength: 0.5, ..Look::default() });
         assert!(near(half, [128, 128, 128]), "{half:?}");
+    }
+
+    #[test]
+    fn denoising_smooths_grain_and_keeps_edges() {
+        let mut grainy = Vec::new();
+        for y in 0..18 {
+            for x in 0..32 {
+                let base: i32 = if x < 16 { 60 } else { 200 };
+                let grain: i32 = if (x * 7 + y * 3) % 2 == 0 { 10 } else { -10 };
+                let v = (base + grain) as u8;
+                grainy.extend([v, v, v, 255]);
+            }
+        }
+        let mut gpu = Compositor::software().unwrap();
+        let mut look_at = |denoise: f32| {
+            let layer = Layer { rgba: &grainy, width: 32, height: 18, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look: Look { effects: Effects { denoise, ..Effects::default() }, ..Look::default() } };
+            let pixels = gpu.compose(std::slice::from_ref(&layer), (32, 18), Background::Black).unwrap();
+            let spread = (2..14).map(|x| at(&pixels, 32, x, 9)[0] as i32).fold((255, 0), |(lo, hi), v| (lo.min(v), hi.max(v)));
+            (spread.1 - spread.0, at(&pixels, 32, 14, 9)[0], at(&pixels, 32, 17, 9)[0])
+        };
+        let (grain, _, _) = look_at(0.0);
+        let (smoothed, dark, light) = look_at(1.0);
+        assert!(grain >= 18 && smoothed <= 8, "grain {grain} becomes {smoothed}");
+        assert!(dark < 80 && light > 180, "the edge stays sharp: {dark} {light}");
     }
 
     #[test]

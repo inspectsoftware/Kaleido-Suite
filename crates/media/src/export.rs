@@ -2,7 +2,7 @@
 //! Composites video/photo clips, color grades, effects, text overlays, and mixed
 //! audio tracks into MP4, MOV, PNG, JPG, or WAV.
 use crate::{
-    fx::{Background, ColorGrade, Effects, Keyer, Lut, MAX_NODES, Node, SourceColour, TextOverlay, Tone, Transform, Window, composite_text, load_photo},
+    fx::{Background, ColorGrade, Effects, Keyer, Lut, MAX_NODES, Node, SourceColour, TextOverlay, Tone, Transform, Window, composite_text, load_photo, steady},
     gpu::{Compositor, Layer, Look, NodeLook},
     loudness::{gain_to, measure},
     mix::{SoundCache, mix, voices},
@@ -280,6 +280,7 @@ pub struct Renderer {
     luts: HashMap<PathBuf, Option<Lut>>,
     toned: HashMap<u64, (PathBuf, Lut)>,
     inputs: HashMap<SourceColour, (PathBuf, Lut)>,
+    settled: HashMap<PathBuf, (f32, Vec<u8>)>,
     gpu: Option<Compositor>,
 }
 
@@ -339,10 +340,24 @@ impl Renderer {
                     .as_mut()
                     .and_then(|v| v.frame_mode(Duration::from_secs_f32((clip.source_start + clip.speed.offset(local_t, clip.duration)).max(0.0)), exact))
             };
-            let Some((w, h, rgba)) = raw else {
+            let Some((w, h, mut rgba)) = raw else {
                 undecodable = Some(clip.path.clone());
                 continue;
             };
+            if clip.effects.denoise_time > 0.0 && !clip.is_photo && clip.nested.is_none() {
+                let at = clip.source_start + clip.speed.offset(local_t, clip.duration);
+                if let Some((before, previous)) = self.settled.get(&clip.path)
+                    && previous.len() == rgba.len()
+                    && (at - before).abs() > 1e-4
+                    && (at - before).abs() < 0.1
+                {
+                    steady(previous, &mut rgba, clip.effects.denoise_time);
+                }
+                if self.settled.len() >= 8 && !self.settled.contains_key(&clip.path) {
+                    self.settled.clear();
+                }
+                self.settled.insert(clip.path.clone(), (at, rgba.clone()));
+            }
             if let Some(file) = &clip.lut {
                 self.luts.entry(file.clone()).or_insert_with(|| Lut::read_cube(file).ok());
             }

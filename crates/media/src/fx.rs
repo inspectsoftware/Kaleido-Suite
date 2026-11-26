@@ -465,6 +465,22 @@ impl Keyer {
     }
 }
 
+/// Smooths `current` toward `previous`, the frame before it as already smoothed,
+/// channel by channel, where the two differ by little: the less they differ and the
+/// higher `strength` (0 to 1), the more of the previous frame is kept, so still parts
+/// settle and moving ones are left alone.
+pub fn steady(previous: &[u8], current: &mut [u8], strength: f32) {
+    let reach = 6.0 + 30.0 * strength.clamp(0.0, 1.0);
+    let most = 0.75 * strength.clamp(0.0, 1.0);
+    for (now, before) in current.iter_mut().zip(previous) {
+        let gap = (f32::from(*before) - f32::from(*now)).abs();
+        if gap < reach {
+            let keep = most * (1.0 - gap / reach);
+            *now = (f32::from(*now) + (f32::from(*before) - f32::from(*now)) * keep).round() as u8;
+        }
+    }
+}
+
 /// How many nodes a clip can have after its own grade.
 pub const MAX_NODES: usize = 3;
 
@@ -557,6 +573,10 @@ pub struct Effects {
     pub fade_in: f32,
     /// Fade-out duration in seconds, from the whole picture to nothing.
     pub fade_out: f32,
+    /// 0.0 to 1.0: noise smoothed within a frame, edges kept.
+    pub denoise: f32,
+    /// 0.0 to 1.0: noise smoothed from frame to frame where the picture holds still.
+    pub denoise_time: f32,
 }
 
 impl Effects {
@@ -565,7 +585,7 @@ impl Effects {
     }
 
     fn changes_pixels(&self) -> bool {
-        self.grayscale || self.sepia || self.vignette >= 1e-4 || self.blur >= 0.25 || self.sharpen >= 1e-4
+        self.grayscale || self.sepia || self.vignette >= 1e-4 || self.blur >= 0.25 || self.sharpen >= 1e-4 || self.denoise >= 1e-4
     }
 
     /// How much of the clip shows `clip_time` seconds into its `clip_len`: less during
@@ -988,6 +1008,19 @@ mod tests {
         assert_eq!(SourceColour::Rec709.to_display([0.2, 0.5, 0.9]), [0.2, 0.5, 0.9]);
         let hlg = SourceColour::Hlg.to_display([0.75; 3]);
         assert!(hlg.iter().all(|v| (v - 0.936).abs() < 0.03), "75% HLG is diffuse white: {hlg:?}");
+    }
+
+    #[test]
+    fn steady_parts_settle_and_moving_ones_do_not() {
+        let previous = [100u8, 100, 100, 100];
+        let mut current = [104u8, 96, 200, 100];
+        steady(&previous, &mut current, 1.0);
+        assert!(current[0] < 103 && current[1] > 97, "small flicker is pulled back: {current:?}");
+        assert_eq!(current[2], 200, "a real change is kept");
+        assert_eq!(current[3], 100);
+        let mut untouched = [104u8, 96, 200, 100];
+        steady(&previous, &mut untouched, 0.0);
+        assert_eq!(untouched, [104, 96, 200, 100]);
     }
 
     #[test]
