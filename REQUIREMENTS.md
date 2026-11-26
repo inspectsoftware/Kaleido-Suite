@@ -148,6 +148,13 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [x] Filters: Vivid, Warm, Cool, Faded, Mono, Noir and Vintage
 - [x] Look-up tables: a 3D `.cube` file on any video or photo clip, at a strength of
       its own
+- [x] Colour wheels: lift, gamma and gain, each a wheel to push the colour (a
+      double-click centres it) and a slider for all three channels
+- [x] Curves: master, red, green and blue, each shaped by points (a click adds one,
+      a drag moves it, a double-click takes it away), smooth without overshooting
+- [ ] Qualifiers, power windows and tracking
+- [ ] Colour nodes in series and in parallel
+- [ ] HDR and colour management (ACES or OCIO)
 - [x] Effects: grayscale, sepia, vignette, blur, sharpen, fade in, fade out, and reset
 - [x] Text: the words, font, size, colour, bold, left, centre or right, position,
       opacity, a box behind it, an outline of any width and colour, and a shadow

@@ -344,6 +344,9 @@ impl Compositor {
             if let Some((path, lut)) = layer.look.lut
                 && !self.luts.contains_key(path)
             {
+                if self.luts.len() >= 32 {
+                    self.luts.clear();
+                }
                 self.luts.insert(path.to_path_buf(), (lut.size, lut_view(&self.device, lut)?));
             }
             if layer.rgba.len() >= wanted.0 * wanted.1 * 4 {

@@ -15,7 +15,7 @@ use kaleido_suite_media::{
     export::{
         ExportConfig, TimelineSpec, Renderer, export_still_frame, export_timeline, mix_timeline_audio_cached,
     },
-    fx::{Background, Blend, ColorGrade, Effects, FILTERS, FONTS, TextAlign, TextMotion, Transform, load_photo},
+    fx::{Background, Blend, ColorGrade, Curve, Effects, FILTERS, FONTS, TextAlign, TextMotion, Tone, Transform, load_photo},
     motion::{Ease, SpeedCurve, TransitionKind},
     beats::beats,
     loudness::{Loudness, measure},
@@ -1559,6 +1559,151 @@ fn toggle_row(ui: &mut Ui, salt: impl Salt, label: &str, on: &mut bool) -> bool 
     false
 }
 
+const WHEEL_HUES: [f32; 3] = [-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_6, 5.0 * std::f32::consts::FRAC_PI_6];
+
+fn within_disc(v: Vec2) -> Vec2 {
+    if v.length() > 1.0 { v.normalized() } else { v }
+}
+
+fn hue_direction(channel: usize) -> Vec2 {
+    Vec2::angled(WHEEL_HUES[channel])
+}
+
+/// A colour wheel for one of lift, gamma and gain: the puck pushes the channels toward
+/// the colour under it (a drag moves it, a double-click centres it) and the slider
+/// below moves all three together.
+fn color_wheel(ui: &Ui, r: Rect, salt: &str, push: &mut [f32; 3], reach: f32) -> bool {
+    let size = r.width().min(r.height() - 22.0);
+    let center = pos2(r.center().x, r.top() + size / 2.0);
+    let radius = size / 2.0 - 3.0;
+    let p = ui.painter();
+    let steps = 60;
+    for i in 0..steps {
+        let (a, b) = ((i as f32 / steps as f32) * std::f32::consts::TAU, ((i + 1) as f32 / steps as f32) * std::f32::consts::TAU);
+        let mid = Vec2::angled((a + b) / 2.0);
+        let [red, green, blue] = [0, 1, 2].map(|k| (110.0 + 120.0 * mid.dot(hue_direction(k))).clamp(0.0, 255.0) as u8);
+        p.line_segment([center + Vec2::angled(a) * radius, center + Vec2::angled(b) * radius], Stroke::new(3.0, Color32::from_rgb(red, green, blue)));
+    }
+    p.circle_filled(center, radius - 3.0, SUNK);
+    p.hline((center.x - 4.0)..=(center.x + 4.0), center.y, Stroke::new(1.0, FAINT));
+    p.vline(center.x, (center.y - 4.0)..=(center.y + 4.0), Stroke::new(1.0, FAINT));
+    let master = push.iter().sum::<f32>() / 3.0;
+    let spread: Vec2 = (0..3).map(|k| hue_direction(k) * (push[k] - master)).fold(Vec2::ZERO, |a, b| a + b) * (2.0 / 3.0) / reach;
+    let puck = center + within_disc(spread) * (radius - 6.0);
+    let disc = Rect::from_center_size(center, Vec2::splat(radius * 2.0));
+    let resp = ui.interact(disc, ui.scope_id().with((salt, "wheel")), Sense::click_and_drag());
+    p.circle_stroke(puck, if resp.hovered() || resp.dragged() { 6.0 } else { 5.0 }, Stroke::new(1.5, TEXT));
+    let mut changed = false;
+    let mut place = |at: Vec2, push: &mut [f32; 3]| {
+        let at = within_disc(at);
+        for k in 0..3 {
+            push[k] = master + reach * at.dot(hue_direction(k));
+        }
+        changed = true;
+    };
+    if resp.double_clicked() {
+        place(Vec2::ZERO, push);
+    } else if resp.dragged() && resp.drag_delta() != Vec2::ZERO {
+        place(spread + resp.drag_delta() / (radius - 6.0) * 0.5, push);
+    }
+    let bar = Rect::from_min_max(pos2(r.left() + 6.0, r.bottom() - 16.0), pos2(r.right() - 6.0, r.bottom() - 4.0));
+    if let Some(level) = slider(ui, bar, (salt, "master"), master, -reach, reach) {
+        push.iter_mut().for_each(|v| *v += level - master);
+        changed = true;
+    }
+    changed
+}
+
+/// A tone curve to shape by hand: a click adds a point, a drag moves one, a
+/// double-click on one takes it away.
+fn curve_editor(ui: &Ui, r: Rect, salt: &str, curve: &mut Curve, color: Color32) -> bool {
+    card(ui, r, SUNK);
+    let inner = r.shrink(8.0);
+    let p = ui.painter();
+    let to_screen = |[x, y]: [f32; 2]| pos2(inner.left() + x * inner.width(), inner.bottom() - y * inner.height());
+    let to_unit = |at: Pos2| [((at.x - inner.left()) / inner.width()).clamp(0.0, 1.0), ((inner.bottom() - at.y) / inner.height()).clamp(0.0, 1.0)];
+    for q in 1..4 {
+        let t = q as f32 / 4.0;
+        p.vline(inner.left() + t * inner.width(), inner.y_range(), Stroke::new(1.0, LINE));
+        p.hline(inner.x_range(), inner.bottom() - t * inner.height(), Stroke::new(1.0, LINE));
+    }
+    p.line_segment([to_screen([0.0, 0.0]), to_screen([1.0, 1.0])], Stroke::new(1.0, FAINT));
+    let line: Vec<Pos2> = (0..=64).map(|i| i as f32 / 64.0).map(|x| to_screen([x, curve.at(x)])).collect();
+    p.add(eframe::egui::Shape::line(line, Stroke::new(1.5, color)));
+    let id = ui.scope_id().with((salt, "curve"));
+    let resp = ui.interact(inner.expand(6.0), id, Sense::click_and_drag());
+    let near = |at: Pos2, points: &[[f32; 2]]| points.iter().position(|pt| to_screen(*pt).distance(at) < 9.0);
+    let mut changed = false;
+    if resp.double_clicked()
+        && let Some(at) = resp.interact_pointer_pos()
+        && let Some(i) = near(at, &curve.0)
+    {
+        curve.0.remove(i);
+        changed = true;
+    } else if resp.drag_started() || resp.clicked() {
+        if let Some(at) = resp.interact_pointer_pos() {
+            let i = near(at, &curve.0).unwrap_or_else(|| {
+                let x = to_unit(at)[0];
+                curve.0.push([x, curve.at(x)]);
+                curve.0.len() - 1
+            });
+            ui.data_mut(|d| d.insert_temp(id, i));
+            changed = true;
+        }
+    } else if resp.dragged()
+        && let Some(at) = resp.interact_pointer_pos()
+        && let Some(i) = ui.data(|d| d.get_temp::<usize>(id))
+        && let Some(point) = curve.0.get_mut(i)
+    {
+        *point = to_unit(at);
+        changed = true;
+    }
+    for point in &curve.0 {
+        p.circle_filled(to_screen(*point), 4.0, color);
+    }
+    changed
+}
+
+/// The wheels and the curves of a clip's grade, with a reset for both.
+fn tone_rows(ui: &mut Ui, tone: &mut Tone) -> bool {
+    let mut dirty = false;
+    ui.add_space(6.0);
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    ui.painter().text(row.left_center(), Align2::LEFT_CENTER, "Wheels", f(12.0), DIM);
+    let width = ui.available_width();
+    let wheel_w = ((width - 12.0) / 3.0).min(120.0);
+    let (row, _) = ui.allocate_exact_size(vec2(width, wheel_w + 40.0), Sense::hover());
+    let wheels = &mut tone.wheels;
+    for (i, (name, push, reach)) in [("Lift", &mut wheels.lift, 0.5), ("Gamma", &mut wheels.gamma, 1.0), ("Gain", &mut wheels.gain, 1.0)].into_iter().enumerate() {
+        let cell = Rect::from_min_size(pos2(row.left() + i as f32 * (width / 3.0) + (width / 3.0 - wheel_w) / 2.0, row.top()), vec2(wheel_w, wheel_w + 40.0));
+        ui.painter().text(pos2(cell.center().x, cell.top() + 6.0), Align2::CENTER_CENTER, name, f(11.5), DIM);
+        dirty |= color_wheel(ui, Rect::from_min_max(pos2(cell.left(), cell.top() + 16.0), cell.max), name, push, reach);
+    }
+    let (row, _) = ui.allocate_exact_size(vec2(width, 24.0), Sense::hover());
+    ui.painter().text(row.left_center(), Align2::LEFT_CENTER, "Curves", f(12.0), DIM);
+    let pick_id = ui.scope_id().with("cc-curve-channel");
+    let channel = ui.data(|d| d.get_temp::<usize>(pick_id)).unwrap_or(0);
+    let (row, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+    if let Some(pick) = segmented(ui, row, "cc-curve-channel", &["Master", "Red", "Green", "Blue"], channel) {
+        ui.data_mut(|d| d.insert_temp(pick_id, pick));
+    }
+    let (row, _) = ui.allocate_exact_size(vec2(width, (width * 0.8).min(240.0)), Sense::hover());
+    let curves = &mut tone.curves;
+    let (curve, color) = match channel {
+        1 => (&mut curves.red, Color32::from_rgb(235, 90, 90)),
+        2 => (&mut curves.green, Color32::from_rgb(110, 210, 120)),
+        3 => (&mut curves.blue, Color32::from_rgb(100, 150, 245)),
+        _ => (&mut curves.master, TEXT),
+    };
+    dirty |= curve_editor(ui, row, ["master", "red", "green", "blue"][channel.min(3)], curve, color);
+    let (br, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
+    if button(ui, br, "cc-tone-reset", "", "Reset wheels and curves", false, Kind::Ghost).clicked() {
+        *tone = Tone::default();
+        dirty = true;
+    }
+    dirty
+}
+
 fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     let tab_r = Rect::from_min_size(inner.min, vec2(inner.width(), 28.0));
     let tabs = [InspectorTab::Color, InspectorTab::Effects, InspectorTab::Layer, InspectorTab::Speed];
@@ -1720,6 +1865,7 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
                 }
                 dirty |= slider_row(ui, "cc-lut-strength", "Table strength", &mut clip.lut_strength, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
             }
+            dirty |= tone_rows(ui, &mut clip.tone);
         }
 
         if !clip.is_photo {

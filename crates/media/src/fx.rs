@@ -52,6 +52,153 @@ impl ColorGrade {
     }
 }
 
+/// Lift, gamma and gain as the colour wheels set them: each pushes red, green and blue
+/// (0 leaves a channel be), lift most in the shadows, gamma in the middle tones and
+/// gain in the highlights.
+#[derive(Clone, Copy, PartialEq, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Wheels {
+    pub lift: [f32; 3],
+    pub gamma: [f32; 3],
+    pub gain: [f32; 3],
+}
+
+impl Wheels {
+    pub fn is_neutral(&self) -> bool {
+        [self.lift, self.gamma, self.gain].iter().flatten().all(|v| v.abs() < 1e-4)
+    }
+
+    pub fn apply(&self, c: [f32; 3]) -> [f32; 3] {
+        std::array::from_fn(|i| {
+            let lifted = c[i] + self.lift[i] * (1.0 - c[i]);
+            (lifted * (1.0 + self.gain[i])).clamp(0.0, 1.0).powf(2f32.powf(-self.gamma[i]))
+        })
+    }
+}
+
+/// A tone curve through points from 0 to 1, smooth and never overshooting them; it
+/// starts at black and ends at white unless a point is put there. No points is the
+/// straight line.
+#[derive(Clone, PartialEq, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct Curve(pub Vec<[f32; 2]>);
+
+impl Curve {
+    pub fn is_straight(&self) -> bool {
+        self.0.iter().all(|[x, y]| (x - y).abs() < 1e-4)
+    }
+
+    /// The points the curve runs through, ends included, in order and one to an input.
+    pub fn knots(&self) -> Vec<[f32; 2]> {
+        let mut knots: Vec<[f32; 2]> = self.0.iter().map(|[x, y]| [x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)]).collect();
+        knots.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        knots.dedup_by(|later, earlier| (later[0] - earlier[0]).abs() < 1e-4);
+        if knots.first().is_none_or(|k| k[0] > 1e-4) {
+            knots.insert(0, [0.0, 0.0]);
+        }
+        if knots.last().is_none_or(|k| k[0] < 1.0 - 1e-4) {
+            knots.push([1.0, 1.0]);
+        }
+        knots
+    }
+
+    pub fn at(&self, x: f32) -> f32 {
+        Self::through(&self.knots(), x)
+    }
+
+    fn through(knots: &[[f32; 2]], x: f32) -> f32 {
+        let x = x.clamp(0.0, 1.0);
+        let k = knots.windows(2).position(|w| x <= w[1][0]).unwrap_or(knots.len() - 2);
+        let width = |i: usize| (knots[i + 1][0] - knots[i][0]).max(1e-6);
+        let secant = |i: usize| (knots[i + 1][1] - knots[i][1]) / width(i);
+        let tangent = |i: usize| {
+            if i == 0 {
+                return secant(0);
+            }
+            if i == knots.len() - 1 {
+                return secant(i - 1);
+            }
+            let (a, b) = (secant(i - 1), secant(i));
+            if a * b <= 0.0 {
+                return 0.0;
+            }
+            let (before, after) = (width(i - 1), width(i));
+            let (wa, wb) = (2.0 * after + before, after + 2.0 * before);
+            (wa + wb) / (wa / a + wb / b)
+        };
+        let h = width(k);
+        let t = (x - knots[k][0]) / h;
+        let (t2, t3) = (t * t, t * t * t);
+        let y = (2.0 * t3 - 3.0 * t2 + 1.0) * knots[k][1] + (t3 - 2.0 * t2 + t) * h * tangent(k) + (-2.0 * t3 + 3.0 * t2) * knots[k + 1][1] + (t3 - t2) * h * tangent(k + 1);
+        y.clamp(0.0, 1.0)
+    }
+
+    /// The curve read at `steps` evenly spaced inputs from 0 to 1.
+    fn table(&self, steps: usize) -> Vec<f32> {
+        let knots = self.knots();
+        (0..steps).map(|i| Self::through(&knots, i as f32 / (steps - 1) as f32)).collect()
+    }
+}
+
+/// The curves of a grade: `master` on all three channels, then each channel's own.
+#[derive(Clone, PartialEq, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Curves {
+    pub master: Curve,
+    pub red: Curve,
+    pub green: Curve,
+    pub blue: Curve,
+}
+
+impl Curves {
+    pub fn is_straight(&self) -> bool {
+        [&self.master, &self.red, &self.green, &self.blue].iter().all(|c| c.is_straight())
+    }
+}
+
+/// The wheels and curves of a clip's grade, after its look-up table.
+#[derive(Clone, PartialEq, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Tone {
+    pub wheels: Wheels,
+    pub curves: Curves,
+}
+
+impl Tone {
+    pub fn is_neutral(&self) -> bool {
+        self.wheels.is_neutral() && self.curves.is_straight()
+    }
+
+    /// One 33-point table doing what `base` mixed in at `strength` (none: nothing) and
+    /// then this tone do, for the compositor to apply as one.
+    pub fn baked(&self, base: Option<&Lut>, strength: f32) -> Lut {
+        const STEPS: usize = 1024;
+        let master = self.curves.master.table(STEPS);
+        let channels = [&self.curves.red, &self.curves.green, &self.curves.blue].map(|c| {
+            let own = c.table(STEPS);
+            master.iter().map(|m| read(&own, *m)).collect::<Vec<f32>>()
+        });
+        fn read(table: &[f32], x: f32) -> f32 {
+            let at = x.clamp(0.0, 1.0) * (table.len() - 1) as f32;
+            let i = (at as usize).min(table.len() - 2);
+            table[i] + (table[i + 1] - table[i]) * (at - i as f32)
+        }
+        let size = 33;
+        let rgb = (0..size * size * size)
+            .map(|i| {
+                let c = [i % size, i / size % size, i / (size * size)].map(|v| v as f32 / (size - 1) as f32);
+                let c = base.map_or(c, |lut| {
+                    let looked = lut.sample(c);
+                    std::array::from_fn(|k| c[k] + (looked[k] - c[k]) * strength)
+                });
+                let c = self.wheels.apply(c);
+                std::array::from_fn(|k| read(&channels[k], c[k]))
+            })
+            .collect();
+        Lut { size, rgb }
+    }
+}
+
 /// A 3D colour look-up table: `size`³ colours, red changing fastest, then green, then
 /// blue, each from 0 to 1.
 #[derive(Clone, Debug, PartialEq)]
@@ -64,6 +211,22 @@ impl Lut {
     /// The table that changes nothing.
     pub fn identity() -> Lut {
         Lut { size: 2, rgb: (0..8).map(|i| [(i & 1) as f32, (i >> 1 & 1) as f32, (i >> 2 & 1) as f32]).collect() }
+    }
+
+    /// The colour the table gives `c`, between its points as the GPU reads it.
+    pub fn sample(&self, c: [f32; 3]) -> [f32; 3] {
+        let n = self.size;
+        let at = c.map(|v| v.clamp(0.0, 1.0) * (n - 1) as f32);
+        let low = at.map(|v| (v as usize).min(n - 2));
+        let part: [f32; 3] = std::array::from_fn(|k| at[k] - low[k] as f32);
+        let mut out = [0.0; 3];
+        for corner in 0..8 {
+            let pick = |k: usize| corner >> k & 1;
+            let weight: f32 = (0..3).map(|k| if pick(k) == 1 { part[k] } else { 1.0 - part[k] }).product();
+            let point = self.rgb[(low[0] + pick(0)) + (low[1] + pick(1)) * n + (low[2] + pick(2)) * n * n];
+            (0..3).for_each(|k| out[k] += point[k] * weight);
+        }
+        out
     }
 
     pub fn read_cube(file: &Path) -> std::result::Result<Lut, String> {
@@ -332,28 +495,24 @@ pub fn load_photo(file: &Path, max_size: Option<(u32, u32)>) -> Result<(usize, u
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let decoder = factory.CreateDecoderFromFilename(&HSTRING::from(file.as_os_str()), None, GENERIC_READ, WICDecodeMetadataCacheOnLoad)?;
         let frame = decoder.GetFrame(0)?;
-        let converter = factory.CreateFormatConverter()?;
-        converter.Initialize(&frame, &GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
         let (mut width, mut height) = (0, 0);
-        converter.GetSize(&mut width, &mut height)?;
-        let source: IWICBitmapSource = if let Some((max_w, max_h)) = max_size {
-            let scale = (max_w as f64 / width.max(1) as f64).min(max_h as f64 / height.max(1) as f64).min(1.0);
-            if scale < 1.0 {
-                let tw = ((width as f64 * scale).round() as u32).max(1);
-                let th = ((height as f64 * scale).round() as u32).max(1);
-                let scaler = factory.CreateBitmapScaler()?;
-                scaler.Initialize(&converter, tw, th, WICBitmapInterpolationModeFant)?;
-                width = tw;
-                height = th;
-                scaler.cast()?
-            } else {
-                converter.cast()?
-            }
+        frame.GetSize(&mut width, &mut height)?;
+        let scale = max_size.map_or(1.0, |(max_w, max_h)| (max_w as f64 / width.max(1) as f64).min(max_h as f64 / height.max(1) as f64).min(1.0));
+        let source: IWICBitmapSource = if scale < 1.0 {
+            let tw = ((width as f64 * scale).round() as u32).max(1);
+            let th = ((height as f64 * scale).round() as u32).max(1);
+            let scaler = factory.CreateBitmapScaler()?;
+            scaler.Initialize(&frame, tw, th, WICBitmapInterpolationModeFant)?;
+            width = tw;
+            height = th;
+            scaler.cast()?
         } else {
-            converter.cast()?
+            frame.cast()?
         };
+        let converter = factory.CreateFormatConverter()?;
+        converter.Initialize(&source, &GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
         let mut rgba = vec![0u8; (width * height * 4) as usize];
-        source.CopyPixels(std::ptr::null(), width * 4, &mut rgba)?;
+        converter.CopyPixels(std::ptr::null(), width * 4, &mut rgba)?;
         Ok((width as usize, height as usize, rgba))
     }
 }
@@ -532,6 +691,46 @@ fn soften(mask: &[f32], w: usize, h: usize, reach: usize) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_curve_runs_through_its_points_without_overshooting() {
+        let straight = Curve::default();
+        assert!((straight.at(0.3) - 0.3).abs() < 1e-5);
+        let lifted = Curve(vec![[0.25, 0.4], [0.75, 0.8]]);
+        assert!((lifted.at(0.25) - 0.4).abs() < 1e-5 && (lifted.at(0.75) - 0.8).abs() < 1e-5);
+        let samples: Vec<f32> = (0..=100).map(|i| lifted.at(i as f32 / 100.0)).collect();
+        assert!(samples.windows(2).all(|w| w[1] >= w[0] - 1e-6), "rising points give a rising curve");
+        let flat_top = Curve(vec![[0.5, 1.0]]);
+        assert!((0..=100).all(|i| flat_top.at(i as f32 / 100.0) <= 1.0));
+        assert!((flat_top.at(0.8) - 1.0).abs() < 1e-5, "it stays at the top rather than bulging past it");
+    }
+
+    #[test]
+    fn wheels_push_their_tones() {
+        let neutral = Wheels::default();
+        assert_eq!(neutral.apply([0.2, 0.5, 0.9]), [0.2, 0.5, 0.9]);
+        let warm = Wheels { gain: [0.2, 0.0, -0.2], ..Wheels::default() };
+        let c = warm.apply([0.5, 0.5, 0.5]);
+        assert!(c[0] > 0.55 && (c[1] - 0.5).abs() < 1e-6 && c[2] < 0.45);
+        let lifted = Wheels { lift: [0.2; 3], ..Wheels::default() };
+        assert!(lifted.apply([0.0; 3])[0] > 0.15 && lifted.apply([1.0; 3])[0] > 0.999, "lift raises black, not white");
+        let brighter = Wheels { gamma: [0.5; 3], ..Wheels::default() };
+        assert!(brighter.apply([0.5; 3])[0] > 0.55 && brighter.apply([1.0; 3])[0] > 0.999);
+    }
+
+    #[test]
+    fn a_baked_tone_is_its_table_then_its_wheels_then_its_curves() {
+        let invert = Lut { size: 2, rgb: (0..8).map(|i| [1.0 - (i & 1) as f32, 1.0 - (i >> 1 & 1) as f32, 1.0 - (i >> 2 & 1) as f32]).collect() };
+        let tone = Tone { wheels: Wheels { gain: [-0.5, 0.0, 0.0], ..Wheels::default() }, curves: Curves { blue: Curve(vec![[0.5, 0.25]]), ..Curves::default() } };
+        let baked = tone.baked(Some(&invert), 1.0);
+        let c = baked.sample([0.0, 0.0, 0.5]);
+        assert!((c[0] - 0.5).abs() < 0.01, "inverted to 1, then halved: {c:?}");
+        assert!((c[1] - 1.0).abs() < 0.01);
+        assert!((c[2] - 0.25).abs() < 0.01, "inverted to 0.5, then the blue curve: {c:?}");
+        let untouched = Tone::default().baked(None, 1.0);
+        let c = untouched.sample([0.3, 0.6, 0.9]);
+        assert!(c.iter().zip([0.3, 0.6, 0.9]).all(|(a, b)| (a - b).abs() < 1e-3));
+    }
 
     #[test]
     fn text_comes_on_and_goes_off_with_its_motions() {

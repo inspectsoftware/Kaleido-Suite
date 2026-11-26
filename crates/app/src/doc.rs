@@ -3,7 +3,7 @@
 //! overlap, and the main track (V1) is magnetic: its clips follow one another from
 //! the start with no gaps.
 use kaleido_suite_media::{
-    fx::{Background, ColorGrade, Effects, TextOverlay, Transform},
+    fx::{Background, ColorGrade, Effects, TextOverlay, Tone, Transform},
     motion::{Ease, Key, SpeedCurve, TransitionKind, source_offset, transform_at},
 };
 use serde::{Deserialize, Serialize};
@@ -158,6 +158,9 @@ pub struct VideoClip {
     /// For a multicam clip, the one video track of its sequence it shows (its angle).
     #[serde(default)]
     pub angle: Option<usize>,
+    /// The colour wheels and curves, after the look-up table.
+    #[serde(default)]
+    pub tone: Tone,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -1514,6 +1517,7 @@ mod tests {
             lut_strength: 1.0,
             sequence: None,
             angle: None,
+            tone: Tone::default(),
         }
     }
 

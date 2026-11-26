@@ -2,7 +2,7 @@
 //! Composites video/photo clips, color grades, effects, text overlays, and mixed
 //! audio tracks into MP4, MOV, PNG, JPG, or WAV.
 use crate::{
-    fx::{Background, ColorGrade, Effects, Lut, TextOverlay, Transform, composite_text, load_photo},
+    fx::{Background, ColorGrade, Effects, Lut, TextOverlay, Tone, Transform, composite_text, load_photo},
     gpu::{Compositor, Layer, Look},
     loudness::{gain_to, measure},
     mix::{SoundCache, mix, voices},
@@ -95,6 +95,8 @@ pub struct VideoClipSpec {
     /// A `.cube` look-up table, mixed in at `lut_strength`.
     pub lut: Option<PathBuf>,
     pub lut_strength: f32,
+    /// The wheels and curves, after the table.
+    pub tone: Tone,
     /// How many sound tracks its file has; its sound plays them all.
     pub audio_streams: usize,
     pub speed: Speed,
@@ -265,7 +267,22 @@ pub struct Renderer {
     viewers: HashMap<PathBuf, Option<Viewer>>,
     photos: HashMap<PathBuf, Option<(usize, usize, Vec<u8>)>>,
     luts: HashMap<PathBuf, Option<Lut>>,
+    toned: HashMap<u64, (PathBuf, Lut)>,
     gpu: Option<Compositor>,
+}
+
+fn tone_key(clip: &VideoClipSpec) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    clip.lut.hash(&mut hasher);
+    clip.lut_strength.to_bits().hash(&mut hasher);
+    let wheels = clip.tone.wheels;
+    let curves = &clip.tone.curves;
+    let points = [&curves.master, &curves.red, &curves.green, &curves.blue].into_iter().flat_map(|c| c.0.iter().copied().chain([[f32::NAN; 2]]));
+    for value in [wheels.lift, wheels.gamma, wheels.gain].into_iter().flatten().chain(points.flatten()) {
+        value.to_bits().hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 impl Renderer {
@@ -302,6 +319,16 @@ impl Renderer {
             if let Some(file) = &clip.lut {
                 self.luts.entry(file.clone()).or_insert_with(|| Lut::read_cube(file).ok());
             }
+            if !clip.tone.is_neutral() {
+                let key = tone_key(clip);
+                if !self.toned.contains_key(&key) {
+                    if self.toned.len() >= 16 {
+                        self.toned.clear();
+                    }
+                    let base = clip.lut.as_ref().and_then(|file| self.luts.get(file)).and_then(Option::as_ref);
+                    self.toned.insert(key, (PathBuf::from(format!("tone:{key:016x}")), clip.tone.baked(base, clip.lut_strength)));
+                }
+            }
             let mut transform = transform_at(clip.transform, &clip.keys, clip.source_start + clip.speed.offset(local_t, clip.duration));
             transform.x += shape.shift;
             let opacity = transform.opacity * clip.effects.fade_at(local_t, clip.duration) * shape.opacity;
@@ -311,12 +338,14 @@ impl Renderer {
             Some(gpu) => gpu,
             None => self.gpu.insert(Compositor::new().map_err(|e| format!("Direct3D could not start: {}", e.message()))?),
         };
-        let luts = &self.luts;
+        let (luts, toned) = (&self.luts, &self.toned);
         let layers: Vec<Layer> = pictures
             .iter()
             .map(|(w, h, rgba, transform, opacity, crop, clip)| {
-                let lut = clip.lut.as_deref().and_then(|file| Some((file, luts.get(file)?.as_ref()?)));
-                let look = Look { grade: clip.grade, effects: clip.effects, lut, lut_strength: clip.lut_strength };
+                let baked = toned.get(&tone_key(clip)).filter(|_| !clip.tone.is_neutral()).map(|(key, lut)| (key.as_path(), lut));
+                let lut = baked.or_else(|| clip.lut.as_deref().and_then(|file| Some((file, luts.get(file)?.as_ref()?))));
+                let strength = if baked.is_some() { 1.0 } else { clip.lut_strength };
+                let look = Look { grade: clip.grade, effects: clip.effects, lut, lut_strength: strength };
                 Layer { rgba, width: *w, height: *h, transform: *transform, opacity: *opacity, crop: *crop, look }
             })
             .collect();
@@ -442,7 +471,7 @@ fn write_wav_data(mut f: BufWriter<File>, samples: &[[f32; 2]]) -> std::io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fx::TextOverlay;
+    use crate::fx::{Curve, Curves, TextOverlay};
 
     #[test]
     fn both_clips_are_drawn_across_a_transition() {
@@ -463,6 +492,7 @@ mod tests {
             transition,
             lut: None,
             lut_strength: 1.0,
+            tone: Tone::default(),
             audio_streams: 1,
             speed: Speed::default(),
             proxy: None,
@@ -501,6 +531,7 @@ mod tests {
             transition: None,
             lut: None,
             lut_strength: 1.0,
+            tone: Tone::default(),
             audio_streams: 1,
             speed: Speed::default(),
             proxy: None,
@@ -526,6 +557,13 @@ mod tests {
         export_still_frame(&outer, 1.0, 160, 90, &nested_out, false).unwrap();
         let (w, _, pixels) = load_photo(&nested_out, None).unwrap();
         let at = |x: usize, y: usize| pixels[(y * w + x) * 4..][..3].to_vec();
+        let mut renderer = Renderer::default();
+        let toned = |tone: Tone| TimelineSpec { video_clips: vec![VideoClipSpec { tone, ..clip(Transform::default()) }], background: Background::Black, ..TimelineSpec::default() };
+        let half_red = Tone { curves: Curves { red: Curve(vec![[1.0, 0.5]]), ..Curves::default() }, ..Tone::default() };
+        let (rgba, _) = renderer.render(&toned(half_red), 1.0, 16, 9, true).unwrap();
+        assert!((i32::from(rgba[0]) - 128).abs() <= 3 && rgba[1] < 3 && rgba[2] < 3, "the red curve halves the red: {:?}", &rgba[..3]);
+        let (rgba, _) = renderer.render(&toned(Tone::default()), 1.0, 16, 9, true).unwrap();
+        assert_eq!(&rgba[..3], [255, 0, 0], "and a straight one leaves it");
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(at(120, 45), [255, 0, 0], "the nested timeline, drawn as one layer, half size, three quarters across");
         assert_eq!(at(40, 45), [255, 255, 255]);

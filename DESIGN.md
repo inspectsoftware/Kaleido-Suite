@@ -61,7 +61,7 @@ beside it.
 
 | Part | File | Notes |
 |---|---|---|
-| Pictures and effects | `fx.rs` | Loads photos through Windows' imaging component (PNG, JPEG, BMP, the first frame of a GIF). The settings of colour (brightness, contrast, saturation, temperature, exposure), effects (grayscale, sepia, vignette, blur, sharpen) and filters, `.cube` look-up tables (`Lut`), how much of a clip its fades show, a layer's `Transform` and `Blend`, the canvas `Background`, and text drawn with GDI in Segoe UI. |
+| Pictures and effects | `fx.rs` | Loads photos through Windows' imaging component (PNG, JPEG, BMP, the first frame of a GIF), scaling before converting to RGBA because the scaler hands back its own pixel order. The settings of colour (brightness, contrast, saturation, temperature, exposure), effects (grayscale, sepia, vignette, blur, sharpen) and filters, `.cube` look-up tables (`Lut`), the wheels and curves of a `Tone` and the one table they bake into with a clip's own, how much of a clip its fades show, a layer's `Transform` and `Blend`, the canvas `Background`, and text drawn with GDI in Segoe UI. |
 | Motion | `motion.rs` | Speed curves and `source_offset` (how far into its source a clip is at a time of it, at its speed, backwards or along its curve), keyframes (`Key`, `Ease`, `transform_at`, eased with smoothstep) and the transitions between two clips, each giving what it does to the outgoing and the incoming clip at a point of its progress (`Shape`: opacity, a move across, a crop). `TimelineSpec::drawn_at` puts both clips of a transition into the picture, held on their last and first frames past their ends. Text motions are `TextOverlay::at` in `fx.rs`, which also draws the outline (the letters' cover grown by a separable maximum) and the shadow (that blurred and moved). |
 | Compositor | `gpu.rs` | Direct3D 11, on the graphics card or, without one, on Windows' software renderer (WARP). Each layer is uploaded as a texture and drawn as a quad, fitted inside the canvas and then moved, scaled and turned, at its opacity, premultiplied, with one blend state per blend mode, inside its crop (a scissor rectangle, for wipes), its pixels graded, sharpened or blurred and looked up in its table on the way. A blurred background is the bottom picture drawn to cover an eighth-size target and blurred there in two directions, twice. The canvas is read back as RGBA. Shaders are compiled when it starts (`D3DCompile`). Tested on WARP. |
 | Beats | `beats.rs` | A song's beats: how much louder each hundredth of a second gets (low sound counted twice), the tempo as the shortest strong period of that between 60 and 180 beats a minute, and a grid at that tempo placed where the onsets line up best. Tested on a click track. |
@@ -310,7 +310,15 @@ every codec.
    playing it keeps an `angle`: the one track the renderer and the mixer see. Cutting
    to an angle is a split and a new `angle` on the piece after, so every multicam
    edit is an ordinary cut that rolls, ripples and undoes like the rest.
-24. **The installer has no `AppMutex`.** The updater runs the setup with
+24. **Wheels and curves are baked into the look-up table.** A clip's table, its lift,
+   gamma and gain, and its four curves all map one colour to another, so the renderer
+   folds them into a single 33-point 3D table (the clip's table at its strength, then
+   the wheels, then the curves) and the shader samples that one texture as before.
+   The shader stays as it was, a grade costs nothing per pixel more than a table, and
+   a baked table is kept by a hash of what made it until sixteen others replace it.
+   Curves are monotone cubic (Fritsch and Carlson), so a curve never bulges past the
+   points the user set.
+25. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

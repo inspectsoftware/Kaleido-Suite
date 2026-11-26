@@ -4,7 +4,7 @@
 use kaleido_engine::{Codec, RateControl};
 use kaleido_suite_media::{
     export::{AudioClipSpec, ExportConfig, ExportFormat, Speed, TextClipSpec, TimelineSpec, VideoClipSpec},
-    fx::{ColorGrade, Effects, TextOverlay, Transform},
+    fx::{ColorGrade, Effects, TextOverlay, Tone, Transform},
 };
 use crate::doc::*;
 use serde::{Deserialize, Serialize};
@@ -312,7 +312,7 @@ pub struct History {
 
 const UNDO_STEPS: usize = 200;
 const PROJECT_FORMAT: &str = "kaleido-suite-project";
-const PROJECT_VERSION: u64 = 12;
+const PROJECT_VERSION: u64 = 13;
 
 /// One project: its media bin, timeline, playhead and export settings, in a tab of its
 /// own and kept in a file of its own.
@@ -960,6 +960,7 @@ impl SuiteProject {
             lut_strength: 1.0,
             sequence: Some(child_id),
             angle: None,
+            tone: Tone::default(),
         };
         match lowest {
             Some(0) => self.doc.place_video(0, nested, start, true),
@@ -1039,6 +1040,7 @@ impl SuiteProject {
             lut_strength: 1.0,
             sequence: Some(child_id),
             angle: Some(1),
+            tone: Tone::default(),
         };
         self.doc.place_video(at.index, multicam, first.timeline_start, at.index == 0);
         self.select(Selection::Video(id));
@@ -1102,6 +1104,7 @@ impl SuiteProject {
                 volume: c.volume * on.volume * doc.routed_gain(on.bus),
                 muted: c.muted || on.muted,
                 grade: c.grade,
+                tone: c.tone.clone(),
                 effects: c.effects,
                 transform: c.transform,
                 track,
@@ -1176,6 +1179,7 @@ fn picture_of(asset: &MediaAsset, id: u64, source: Ticks, len: Ticks) -> VideoCl
         lut_strength: 1.0,
         sequence: None,
         angle: None,
+        tone: Tone::default(),
     }
 }
 
@@ -1579,6 +1583,7 @@ impl SuiteState {
                 transition: None,
                 lut: None,
                 lut_strength: 1.0,
+                tone: Tone::default(),
                 audio_streams: 0,
                 speed: Speed::default(),
                 proxy: None,
@@ -1692,6 +1697,7 @@ impl SuiteState {
             transition: None,
             lut: None,
             lut_strength: 1.0,
+            tone: Tone::default(),
             audio_streams: 1,
             speed: Speed::default(),
             proxy: None,
@@ -2318,7 +2324,7 @@ mod tests {
         assert_eq!(project.doc.video[0].clips[0].id, 2);
         assert_eq!(project.doc.audio.iter().map(|t| t.clips.len()).collect::<Vec<_>>(), [1, 1], "overlapping sounds get a track each");
         assert!(project.save(&folder).unwrap(), "it is written again in the new form");
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 12"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 13"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

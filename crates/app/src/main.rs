@@ -615,5 +615,17 @@ mod shots {
             suite.source = Some(suite_state::SourceView { asset: first, at: doc::ticks(5.0), mark_in: Some(doc::ticks(2.0)), mark_out: Some(doc::ticks(7.5)) });
         }
         shot_at(vec2(1280.0, 800.0), 1.5, "suite-source.png");
+        {
+            let suite = &mut state.borrow_mut().suite;
+            suite.source = None;
+            suite.project_mut().inspector_tab = suite_state::InspectorTab::Color;
+            let first = suite.project().doc.video[0].clips[0].id;
+            suite.project_mut().select(doc::Selection::Video(first));
+            let clip = suite.project_mut().doc.video_clip_mut(first).unwrap();
+            clip.tone.wheels.gain = [0.25, 0.05, -0.2];
+            clip.tone.wheels.lift = [-0.1, -0.1, -0.1];
+            clip.tone.curves.master = kaleido_suite_media::fx::Curve(vec![[0.25, 0.18], [0.75, 0.84]]);
+        }
+        shot_at(vec2(1280.0, 1600.0), 1.0, "suite-tone.png");
     }
 }
