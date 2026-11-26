@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 pub enum Action {
     ImportMedia,
     OpenPhoto,
+    MeasureFootage(u64),
     AddFiles(Vec<PathBuf>),
     LoadMedia(PathBuf),
     Relink(u64),

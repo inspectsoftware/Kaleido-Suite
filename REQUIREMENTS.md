@@ -43,7 +43,11 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       clarity and dehaze
 - [x] Focus: spots healed or cloned with a click in the viewer, their sources dragged
       into place
-- [ ] Focus: AI upscaling; stabilisation; deflicker
+- [x] Focus: stabilisation and deflicker, from the clip's motion and light measured
+      once: the picture moved back onto its smoothed path and enlarged just enough
+      to hide its edges, and each frame's exposure brought to the light around it
+- [ ] Focus: AI upscaling (Real-ESRGAN through ONNX Runtime; its model is a download
+      not yet agreed)
 - [ ] An audio page
 
 ## Projects

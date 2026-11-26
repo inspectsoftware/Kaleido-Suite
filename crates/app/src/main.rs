@@ -240,6 +240,13 @@ impl App {
                     let _ = self.worker.tx.send(suite::SuiteAsk::LoadPlugin(path, place));
                     self.state.say("Loading the plugin…", false);
                 }
+                Action::MeasureFootage(clip) => match self.state.suite.footage_request(clip) {
+                    Some((file, start, end, fps)) => {
+                        let _ = self.worker.tx.send(suite::SuiteAsk::MeasureFootage { clip, file, start, end, fps });
+                        self.state.say("Measuring the clip's motion and light…", false);
+                    }
+                    None => self.state.say("Only a video clip's motion can be measured", true),
+                },
                 Action::TrackWindow(clip, node) => match self.state.suite.track_request(clip, node) {
                     Some(ask) => {
                         let _ = self.worker.tx.send(suite::SuiteAsk::TrackWindow(ask));

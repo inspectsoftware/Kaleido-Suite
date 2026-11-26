@@ -4,6 +4,7 @@
 use crate::{
     composite::{Graph, Picture as GraphPicture},
     correct::Correction,
+    steady::Footage,
     cutout::Cutout,
     ffmpeg::{Hdr, Intermediate, Writer},
     filters::{Filter, FilterSlot, open as open_filter},
@@ -140,6 +141,9 @@ pub struct VideoClipSpec {
     pub graph: Option<Graph>,
     /// The photographer's corrections, before everything else on its picture.
     pub correction: Correction,
+    /// Its measured motion and light, how strongly to hold it still (0 to 1), and
+    /// whether to even its light.
+    pub footage: Option<(Footage, f32, bool)>,
     /// The chain of plugins its sound goes through first, by its place in `chains`.
     pub route: Option<u16>,
     /// Its file's frames a second (0 when not known).
@@ -644,6 +648,18 @@ impl Renderer {
             let primary = (!clip.tone.is_neutral()).then(|| self.bake(clip.lut.as_ref(), clip.lut_strength, &clip.tone));
             let nodes: Vec<(usize, u64)> = clip.nodes.iter().enumerate().filter(|(_, n)| n.enabled).take(MAX_NODES).map(|(i, n)| (i, self.bake(None, 1.0, &n.tone))).collect();
             let mut transform = transform_at(clip.transform, &clip.keys, clip.source_start + clip.speed.offset(local_t, clip.duration));
+            let mut lift = 0.0;
+            if let Some((footage, hold, even)) = &clip.footage {
+                let at = clip.source_start + clip.speed.offset(local_t, clip.duration);
+                let (shift, zoom) = footage.steadying(at, *hold);
+                let fit = (width as f32 / w.max(1) as f32).min(height as f32 / h.max(1) as f32);
+                transform.scale *= zoom;
+                transform.x += shift[0] * w as f32 * fit * transform.scale / width.max(1) as f32;
+                transform.y += shift[1] * h as f32 * fit * transform.scale / height.max(1) as f32;
+                if *even {
+                    lift = footage.deflicker(at);
+                }
+            }
             transform.x += shape.shift;
             let opacity = transform.opacity * clip.effects.fade_at(local_t, clip.duration) * shape.opacity;
             let source = clip.source_start + clip.speed.offset(local_t, clip.duration);
@@ -662,7 +678,7 @@ impl Renderer {
                     (PathBuf::from(format!("input:{colour:?}:{aces}:{open}")), table)
                 });
             }
-            pictures.push((w, h, frame, transform, opacity, shape.crop, clip, primary, nodes, source));
+            pictures.push((w, h, frame, transform, opacity, shape.crop, clip, primary, nodes, source, lift));
         }
         let gpu = match &mut self.gpu {
             Some(gpu) => gpu,
@@ -672,7 +688,7 @@ impl Renderer {
         let open = self.hdr && !timeline.aces;
         let layers: Vec<Layer> = pictures
             .iter()
-            .map(|(w, h, frame, transform, opacity, crop, clip, primary, nodes, source)| {
+            .map(|(w, h, frame, transform, opacity, crop, clip, primary, nodes, source, lift)| {
                 let baked = primary.and_then(|key| toned.get(&key)).map(|(key, lut)| (key.as_path(), lut));
                 let lut = baked.or_else(|| clip.lut.as_deref().and_then(|file| Some((file, luts.get(file)?.as_ref()?))));
                 let strength = if baked.is_some() { 1.0 } else { clip.lut_strength };
@@ -682,7 +698,8 @@ impl Renderer {
                     node_looks[slot] = toned.get(key).map(|(key, lut)| NodeLook { lut: (key.as_path(), lut), qualifier: node.qualifier, window: node.window_at(*source), parallel: node.parallel, show_mask: clip.show_mask == Some(*index) });
                 }
                 let input = if timeline.aces && clip.nested.is_some() { None } else { inputs.get(&(clip.source_colour, timeline.aces, open)).map(|(key, table)| (key.as_path(), table)) };
-                let look = Look { grade: clip.grade, effects: clip.effects, lut, lut_strength: strength, nodes: node_looks, input, keyer: clip.keyer, matte: clip.matte, show_matte: clip.show_matte };
+                let grade = ColorGrade { exposure: clip.grade.exposure + lift, ..clip.grade };
+                let look = Look { grade, effects: clip.effects, lut, lut_strength: strength, nodes: node_looks, input, keyer: clip.keyer, matte: clip.matte, show_matte: clip.show_matte };
                 let pixels = match frame {
                     Frame::Narrow(bytes) => Pixels::Narrow(bytes),
                     Frame::Wide(words) => Pixels::Wide(words),
@@ -875,6 +892,7 @@ mod tests {
             cutout: None,
             graph: None,
             correction: Correction::default(),
+            footage: None,
             fps: 0.0,
             route: None,
             audio_streams: 1,
@@ -926,7 +944,7 @@ mod tests {
         }
         let photo = dir.join("figure.png");
         save_picture(&photo, w as u32, h as u32, &picture, false).unwrap();
-        let clip = VideoClipSpec { path: photo, is_photo: true, timeline_start: 0.0, source_start: 0.0, duration: 1.0, audio_linked: false, volume: 1.0, muted: false, grade: ColorGrade::default(), effects: Effects::default(), transform: Transform::default(), track: 0, keys: Vec::new(), transition: None, lut: None, lut_strength: 1.0, tone: Tone::default(), nodes: Vec::new(), show_mask: None, source_colour: SourceColour::Rec709, keyer: None, matte: None, show_matte: false, retime: Retime::Nearest, filters: Vec::new(), cutout: Some(model), graph: None, correction: Correction::default(), fps: 0.0, route: None, audio_streams: 1, speed: Speed::default(), proxy: None, nested: None };
+        let clip = VideoClipSpec { path: photo, is_photo: true, timeline_start: 0.0, source_start: 0.0, duration: 1.0, audio_linked: false, volume: 1.0, muted: false, grade: ColorGrade::default(), effects: Effects::default(), transform: Transform::default(), track: 0, keys: Vec::new(), transition: None, lut: None, lut_strength: 1.0, tone: Tone::default(), nodes: Vec::new(), show_mask: None, source_colour: SourceColour::Rec709, keyer: None, matte: None, show_matte: false, retime: Retime::Nearest, filters: Vec::new(), cutout: Some(model), graph: None, correction: Correction::default(), footage: None, fps: 0.0, route: None, audio_streams: 1, speed: Speed::default(), proxy: None, nested: None };
         let timeline = TimelineSpec { video_clips: vec![clip], background: Background::Black, ..TimelineSpec::default() };
         let (rgba, _) = Renderer::default().render(&timeline, 0.5, w, h, true).unwrap();
         let at = |x: usize, y: usize| rgba[(y * w + x) * 4..][..3].iter().map(|v| u32::from(*v)).sum::<u32>();
@@ -945,7 +963,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let photo = dir.join("green.png");
         save_picture(&photo, 64, 36, &[0, 200, 0, 255].repeat(64 * 36), false).unwrap();
-        let still = VideoClipSpec { path: photo, is_photo: true, timeline_start: 0.0, source_start: 0.0, duration: 0.5, audio_linked: false, volume: 1.0, muted: false, grade: ColorGrade::default(), effects: Effects::default(), transform: Transform::default(), track: 0, keys: Vec::new(), transition: None, lut: None, lut_strength: 1.0, tone: Tone::default(), nodes: Vec::new(), show_mask: None, source_colour: SourceColour::Rec709, keyer: None, matte: None, show_matte: false, retime: Retime::Nearest, filters: Vec::new(), cutout: None, graph: None, correction: Correction::default(), fps: 0.0, route: None, audio_streams: 1, speed: Speed::default(), proxy: None, nested: None };
+        let still = VideoClipSpec { path: photo, is_photo: true, timeline_start: 0.0, source_start: 0.0, duration: 0.5, audio_linked: false, volume: 1.0, muted: false, grade: ColorGrade::default(), effects: Effects::default(), transform: Transform::default(), track: 0, keys: Vec::new(), transition: None, lut: None, lut_strength: 1.0, tone: Tone::default(), nodes: Vec::new(), show_mask: None, source_colour: SourceColour::Rec709, keyer: None, matte: None, show_matte: false, retime: Retime::Nearest, filters: Vec::new(), cutout: None, graph: None, correction: Correction::default(), footage: None, fps: 0.0, route: None, audio_streams: 1, speed: Speed::default(), proxy: None, nested: None };
         let timeline = TimelineSpec { video_clips: vec![still.clone()], background: Background::Black, ..TimelineSpec::default() };
         let out = dir.join("master.mov");
         let config = ExportConfig { output_path: out.clone(), include_video: true, width: 128, height: 72, bitrate_kbps: 0, rate_control: RateControl::Vbr, codec: Codec::H264, format: ExportFormat::ProRes, fps: 25, loudness_target: None };
@@ -1006,6 +1024,7 @@ mod tests {
             cutout: None,
             graph: None,
             correction: Correction::default(),
+            footage: None,
             fps: 0.0,
             route: None,
             audio_streams: 1,
@@ -1077,6 +1096,16 @@ mod tests {
         let graphed = TimelineSpec { video_clips: vec![VideoClipSpec { graph: Some(half), ..clip(Transform::default()) }], background: Background::Black, ..TimelineSpec::default() };
         let (rgba, _) = renderer.render(&graphed, 1.0, 16, 9, true).unwrap();
         assert!((i32::from(rgba[0]) - 128).abs() <= 2 && (i32::from(rgba[2]) - 128).abs() <= 2, "the clip half over blue, by its graph: {:?}", &rgba[..3]);
+
+        let halves = dir.join("halves.png");
+        save_picture(&halves, 64, 36, &(0..64 * 36).flat_map(|i| if i % 64 < 32 { [120, 0, 0, 255] } else { [0, 0, 120, 255] }).collect::<Vec<u8>>(), false).unwrap();
+        let shaken = Footage { start: 0.0, step: 0.5, drift: vec![[0.0, 0.0], [0.0, 0.0], [0.2, 0.0], [0.0, 0.0], [0.0, 0.0]], light: vec![0.5, 0.5, 0.25, 0.5, 0.5] };
+        let steady = |footage: Option<(Footage, f32, bool)>| TimelineSpec { video_clips: vec![VideoClipSpec { path: halves.clone(), footage, ..clip(Transform::default()) }], background: Background::Black, ..TimelineSpec::default() };
+        let edge = |rgba: &[u8]| (0..160).find(|x| rgba[(45 * 160 + x) * 4 + 2] > rgba[(45 * 160 + x) * 4]).unwrap_or(160);
+        let (plain, _) = renderer.render(&steady(None), 1.0, 160, 90, true).unwrap();
+        let (held, _) = renderer.render(&steady(Some((shaken, 1.0, true))), 1.0, 160, 90, true).unwrap();
+        assert!(edge(&plain).abs_diff(80) <= 1 && edge(&held) < 65, "the drifted frame is moved back, enlarged: {} then {}", edge(&plain), edge(&held));
+        assert!(held[(45 * 160 + 10) * 4] > 160, "the dark frame is brought up to the light around it: {}", held[(45 * 160 + 10) * 4]);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(at(120, 45), [255, 0, 0], "the nested timeline, drawn as one layer, half size, three quarters across");
         assert_eq!(at(40, 45), [255, 255, 255]);

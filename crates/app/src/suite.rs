@@ -46,6 +46,7 @@ pub enum SuiteAsk {
     Export { job: u64, timeline: TimelineSpec, config: ExportConfig, at_secs: f32, cancel: Arc<AtomicBool> },
     ExportFrame { timeline: TimelineSpec, at_secs: f32, width: u32, height: u32, output: PathBuf, jpeg: bool },
     TrackWindow(TrackRequest),
+    MeasureFootage { clip: u64, file: PathBuf, start: f32, end: f32, fps: f32 },
     LoadPlugin(PathBuf, PluginTarget),
     LoadFilter(FilterAsk),
     Captions(TimelineSpec, PathBuf),
@@ -73,6 +74,7 @@ pub enum SuiteFound {
     JobDone(u64, Result<PathBuf, String>),
     FrameDone(Result<PathBuf, String>),
     Tracked { clip: u64, node: usize, path: Result<Vec<[f32; 3]>, String> },
+    FootageMeasured { clip: u64, footage: Result<kaleido_suite_media::steady::Footage, String> },
     PluginLoaded(PluginTarget, Result<PluginSlot, String>),
     FilterLoaded(FilterAsk, Result<FilterSlot, String>),
     Captions(Result<Vec<kaleido_suite_media::whisper::Caption>, String>),
@@ -333,6 +335,15 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                             wake_plugin();
                         });
                     }
+                    SuiteAsk::MeasureFootage { clip, file, start, end, fps } => {
+                        let tx_measure = tx_out.clone();
+                        let wake_measure = wake.clone();
+                        let _ = std::thread::Builder::new().name("suite-measure".into()).spawn(move || {
+                            let footage = kaleido_suite_media::steady::measure_file(&file, start, end, fps);
+                            let _ = tx_measure.send(SuiteFound::FootageMeasured { clip, footage });
+                            wake_measure();
+                        });
+                    }
                     SuiteAsk::TrackWindow(ask) => {
                         let tx_track = tx_out.clone();
                         let wake_track = wake.clone();
@@ -468,6 +479,20 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
                         s.say(format!("{name} added"), false);
                         s.suite.mark_dirty();
                     }
+                }
+                Err(why) => s.say(why, true),
+            },
+            SuiteFound::FootageMeasured { clip, footage } => match footage {
+                Ok(footage) => {
+                    let seconds = footage.drift.len() as f32 * footage.step;
+                    if let Some(video) = s.suite.project_mut().doc.video_clip_mut(clip) {
+                        video.footage = Some(footage);
+                        if video.stabilise <= 0.0 && !video.deflicker {
+                            video.stabilise = 0.5;
+                        }
+                    }
+                    s.suite.mark_dirty();
+                    s.say(format!("Motion and light measured over {seconds:.1} s"), false);
                 }
                 Err(why) => s.say(why, true),
             },
@@ -2940,6 +2965,7 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64, tabs: &[Ins
     let mut want_cutout_model = false;
     let mut want_graph_media = false;
     let mut want_auto = false;
+    let mut want_measure = false;
     let (mut mending, mut spot_heal, mut spot_radius) = (s.suite.mending, s.suite.spot_heal, s.suite.spot_radius);
     let board_elsewhere = s.page == Page::Fx && s.suite.board_open;
     let mut aces_project = s.suite.project().doc.aces;
@@ -3011,6 +3037,18 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64, tabs: &[Ins
             if !fixed.is_neutral() && button(ui, row, "fo-reset", "", "Reset corrections", false, Kind::Ghost).clicked() {
                 *fixed = Default::default();
                 dirty = true;
+            }
+            if !clip.is_photo && clip.sequence.is_none() {
+                section_label(ui, "Steady and even");
+                if clip.footage.is_some() {
+                    dirty |= slider_row(ui, "fo-stabilise", "Stabilise", &mut clip.stabilise, 0.0, 1.0, pct);
+                    dirty |= toggle_row(ui, "fo-deflicker", "Deflicker", &mut clip.deflicker);
+                }
+                let label = if clip.footage.is_some() { "Measure again" } else { "Measure the clip's motion and light" };
+                let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+                if button(ui, row, "fo-measure", "", label, false, if clip.footage.is_some() { Kind::Ghost } else { Kind::Plain }).on_hover_text("Reads the clip once to find how its picture shakes and its light flickers").clicked() {
+                    want_measure = true;
+                }
             }
             section_label(ui, "Clean-up");
             dirty |= slider_row(ui, "fo-sharp", "Sharpen", &mut clip.effects.sharpen, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
@@ -3235,6 +3273,9 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64, tabs: &[Ins
     }
     if want_cutout_model {
         s.actions.push(Action::GetCutoutModel);
+    }
+    if want_measure {
+        s.actions.push(Action::MeasureFootage(id));
     }
     if let Some(node) = want_track {
         s.actions.push(Action::TrackWindow(id, node));

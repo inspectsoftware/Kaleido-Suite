@@ -23,7 +23,7 @@ Library, which gains an "Open in Kaleido Suite" button in its next release.
   onto clips, effect presets, and the node board as wide as the timeline. Focus
   opens a photo as a project of its own, and crops, straightens, sets upright,
   fixes lens distortion, enhances, adds clarity, takes away haze and mends spots,
-  on photos and videos.
+  on photos and videos, and steadies shaky clips and evens their flicker.
 - **Media bin.** Videos, photos and audio picked from the PC, with a thumbnail for
   each. Files given on the command line or by a second start of Kaleido Suite go into
   the open project's bin, and so will those from Kaleido's "Open in Kaleido Suite"

@@ -487,7 +487,16 @@ every codec.
 47. **A photo project is a project with one photo clip.** It keeps the timeline
    model, so every page works on it, but it opens on Focus, its canvas is the photo
    as cropped, and its export is a full-size JPEG of the frame.
-48. **The installer has no `AppMutex`.** The updater runs the setup with
+48. **Stabilisation and deflicker come from one measurement.** A clip's file is
+   read once, small, at its frame rate (at most 30 a second): each frame's shift
+   from the one before is the least difference of the whole picture, found at a
+   quarter size and refined to a fraction of a pixel, and its mean light is kept.
+   Holding still is then the layer's transform moved onto the path smoothed over
+   up to a second and a half either side, and enlarged by the largest move
+   needed, so it costs nothing on the processor at play time; evening the light is
+   a change of exposure in the grade. Both follow the source's time, so trims and
+   speed keep them. Only shifts are held, not turns.
+49. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

@@ -9,6 +9,7 @@ use kaleido_suite_media::{
     plugins::PluginSlot,
     retime::Retime,
     correct::Correction,
+    steady::Footage,
     fx::{Background, ColorGrade, Effects, Keyer, Node, SourceColour, TextOverlay, Tone, Transform, Window},
     motion::{Ease, Key, SpeedCurve, TransitionKind, source_offset, transform_at},
 };
@@ -223,6 +224,14 @@ pub struct VideoClip {
     /// The photographer's corrections of its picture.
     #[serde(default)]
     pub correction: Correction,
+    /// Its motion and light, once measured; how strongly to hold it still, from 0 to
+    /// 1; and whether to even its light.
+    #[serde(default)]
+    pub footage: Option<Footage>,
+    #[serde(default)]
+    pub stabilise: f32,
+    #[serde(default)]
+    pub deflicker: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -1648,6 +1657,9 @@ mod tests {
             cutout: false,
             graph: None,
             correction: Default::default(),
+            footage: None,
+            stabilise: 0.0,
+            deflicker: false,
         }
     }
 

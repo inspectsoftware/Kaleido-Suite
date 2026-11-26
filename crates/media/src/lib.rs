@@ -18,6 +18,7 @@ pub mod play;
 pub mod plugins;
 pub mod retime;
 pub mod scopes;
+pub mod steady;
 pub mod sync;
 pub mod track;
 pub mod vst3;

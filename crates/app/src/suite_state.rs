@@ -1227,6 +1227,9 @@ impl SuiteProject {
             cutout: false,
             graph: None,
             correction: Default::default(),
+            footage: None,
+            stabilise: 0.0,
+            deflicker: false,
         };
         match lowest {
             Some(0) => self.doc.place_video(0, nested, start, true),
@@ -1316,6 +1319,9 @@ impl SuiteProject {
             cutout: false,
             graph: None,
             correction: Default::default(),
+            footage: None,
+            stabilise: 0.0,
+            deflicker: false,
         };
         self.doc.place_video(at.index, multicam, first.timeline_start, at.index == 0);
         self.select(Selection::Video(id));
@@ -1393,6 +1399,7 @@ impl SuiteProject {
                 cutout: c.cutout.then(|| cutout_model_path()),
                 graph: c.graph.clone(),
                 correction: c.correction.clone(),
+                footage: c.footage.clone().filter(|_| c.stabilise > 0.0 || c.deflicker).map(|f| (f, c.stabilise, c.deflicker)),
                 route: route(TrackKind::Video, track),
                 fps: doc.media.iter().find(|m| m.id == c.asset_id).map_or(0.0, |m| m.fps),
                 effects: c.effects,
@@ -1482,6 +1489,9 @@ fn picture_of(asset: &MediaAsset, id: u64, source: Ticks, len: Ticks) -> VideoCl
         cutout: false,
         graph: None,
         correction: Default::default(),
+        footage: None,
+        stabilise: 0.0,
+        deflicker: false,
     }
 }
 
@@ -2127,6 +2137,7 @@ impl SuiteState {
                 cutout: None,
                 graph: None,
                 correction: Default::default(),
+                footage: None,
                 fps: 0.0,
             route: None,
                 audio_streams: 0,
@@ -2254,6 +2265,7 @@ impl SuiteState {
             cutout: None,
             graph: None,
             correction: Default::default(),
+            footage: None,
             fps: 0.0,
             route: None,
             audio_streams: 1,
@@ -2329,6 +2341,16 @@ impl SuiteState {
     /// the file to read (its proxy when it has one), and in seconds of it the clip's
     /// first and last moment and the playhead's, with the file's frame rate and the
     /// window's centre and size.
+    /// What to measure for a video clip's motion and light: its file, and the part of
+    /// it the clip plays, with a second either side, at its frame rate.
+    pub fn footage_request(&self, id: u64) -> Option<(PathBuf, f32, f32, f32)> {
+        let proj = self.project();
+        let clip = proj.doc.video_clips().find(|c| c.id == id && !c.is_photo && c.sequence.is_none())?;
+        let fps = proj.doc.media.iter().find(|m| m.id == clip.asset_id).map_or(30.0, |m| m.fps).max(1.0);
+        let ends = [clip.source_at(clip.timeline_start), clip.source_at(clip.timeline_start + clip.duration - 1)];
+        Some((clip.path.clone(), (secs(ends[0].min(ends[1])) - 1.0).max(0.0), secs(ends[0].max(ends[1])) + 1.0, fps))
+    }
+
     pub fn track_request(&self, id: u64, node: usize) -> Option<TrackRequest> {
         let proj = self.project();
         let clip = proj.doc.video_clips().find(|c| c.id == id && !c.is_photo && c.sequence.is_none())?;
