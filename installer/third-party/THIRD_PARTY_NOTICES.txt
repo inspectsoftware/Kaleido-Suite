@@ -4217,6 +4217,14 @@ LICENSE-APACHE: the same text as LICENSE-APACHE of ahash 0.8.14.
 LICENSE-MIT: the same text as LICENSE-MIT of either 1.19.0.
 
 ------------------------------------------------------------------------------
+itoa 1.0.19  (MIT OR Apache-2.0)
+https://github.com/dtolnay/itoa
+
+LICENSE-APACHE: the same text as LICENSE-APACHE of glifo 0.3.0.
+
+LICENSE-MIT: the same text as LICENSE-MIT of adler2 2.0.1.
+
+------------------------------------------------------------------------------
 khronos-egl 6.0.0  (MIT/Apache-2.0)
 https://github.com/timothee-haudebourg/khronos-egl
 
@@ -4601,6 +4609,19 @@ https://github.com/rust-lang/log
 LICENSE-APACHE: the same text as LICENSE-APACHE of ahash 0.8.14.
 
 LICENSE-MIT: the same text as LICENSE-MIT of bitflags 2.13.2.
+
+------------------------------------------------------------------------------
+memchr 2.8.3  (Unlicense OR MIT)
+https://github.com/BurntSushi/memchr
+
+COPYING:
+This project is dual-licensed under the Unlicense and MIT licenses.
+
+You may use this code under the terms of either license.
+
+LICENSE-MIT: the same text as LICENSE-MIT of byteorder-lite 0.1.0.
+
+UNLICENSE: the same text as UNLICENSE of byteorder-lite 0.1.0.
 
 ------------------------------------------------------------------------------
 memmap2 0.9.12  (MIT OR Apache-2.0)
@@ -5984,6 +6005,30 @@ proprietary programs.  If your program is a subroutine library, you may
 consider it more useful to permit linking proprietary applications with the
 library.  If this is what you want to do, use the GNU Lesser General
 Public License instead of this License.
+
+------------------------------------------------------------------------------
+serde 1.0.229  (MIT OR Apache-2.0)
+https://github.com/serde-rs/serde
+
+LICENSE-APACHE: the same text as LICENSE-APACHE of glifo 0.3.0.
+
+LICENSE-MIT: the same text as LICENSE-MIT of adler2 2.0.1.
+
+------------------------------------------------------------------------------
+serde_core 1.0.229  (MIT OR Apache-2.0)
+https://github.com/serde-rs/serde
+
+LICENSE-APACHE: the same text as LICENSE-APACHE of glifo 0.3.0.
+
+LICENSE-MIT: the same text as LICENSE-MIT of adler2 2.0.1.
+
+------------------------------------------------------------------------------
+serde_json 1.0.154  (MIT OR Apache-2.0)
+https://github.com/serde-rs/json
+
+LICENSE-APACHE: the same text as LICENSE-APACHE of glifo 0.3.0.
+
+LICENSE-MIT: the same text as LICENSE-MIT of adler2 2.0.1.
 
 ------------------------------------------------------------------------------
 simd-adler32 0.3.10  (MIT)
@@ -8330,4 +8375,10 @@ zerovec 0.11.9  (Unicode-3.0)
 https://github.com/unicode-org/icu4x
 
 LICENSE: the same text as LICENSE of icu_collections 2.4.0.
+
+------------------------------------------------------------------------------
+zmij 1.0.23  (MIT)
+https://github.com/dtolnay/zmij
+
+LICENSE-MIT: the same text as LICENSE-MIT of adler2 2.0.1.
 
