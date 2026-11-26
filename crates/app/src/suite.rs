@@ -6,7 +6,7 @@ use crate::{
     doc::{Aspect, Clip, Doc, PluginTarget, Edge, MediaKind, Pace, SECOND, Transition, paced_drag, timecode, Selection, Span, Ticks, TrackKind, TrackRef, secs, snap_near, ticks},
     kit::*,
     state::{Action, Page, State},
-    suite_state::{BitratePreset, Compare, Drag, FilterAsk, GradeCopy, SourceView, Treated, Treatment, ungraded, Tool, TrackRequest, FORMATS, FRAME_RATES, InspectorTab, JobState, PRESETS, RESOLUTIONS, SuiteState, free_path, saved_projects},
+    suite_state::{BitratePreset, Compare, Drag, EditTool, FilterAsk, GradeCopy, SourceView, Treated, Treatment, ungraded, Tool, TrackRequest, FORMATS, FRAME_RATES, InspectorTab, JobState, PRESETS, RESOLUTIONS, SuiteState, free_path, saved_projects},
     win,
 };
 use eframe::egui::*;
@@ -718,6 +718,11 @@ pub fn show(ui: &mut Ui, area: Rect, s: &mut State) {
         if let Some(Command::Angle(n)) = hits.iter().copied().find(|c| matches!(c, Command::Angle(_))) {
             s.suite.switch_angle(usize::from(n));
         }
+        if let Some(Command::Tool(n)) = hits.iter().copied().find(|c| matches!(c, Command::Tool(_)))
+            && let Some(tool) = EditTool::ALL.get(usize::from(n).wrapping_sub(1))
+        {
+            s.suite.tool = *tool;
+        }
         if let Some(Command::Page(n)) = hits.iter().copied().find(|c| matches!(c, Command::Page(_)))
             && let Some(page) = Page::ALL.get(usize::from(n).wrapping_sub(1))
         {
@@ -732,7 +737,24 @@ pub fn show(ui: &mut Ui, area: Rect, s: &mut State) {
         Page::Home => crate::shell::home_page(ui, work, s),
         Page::Media => crate::media::media_page(ui, work, s),
         Page::Studio => {
-            let panes = panes(ui, work, s, Some((work.width() * 0.22).clamp(230.0, 290.0)), (work.width() * 0.25).clamp(280.0, 340.0), (work.height() * 0.34).clamp(200.0, 265.0));
+            let left_open = s.suite.media_drawer || s.suite.mixer_open;
+            let right_open = s.suite.inspector_drawer || s.suite.scopes_open;
+            let panes = panes(ui, work, s, left_open.then_some((work.width() * 0.2).clamp(240.0, 300.0)), right_open.then_some((work.width() * 0.23).clamp(300.0, 350.0)), (work.height() * 0.42).clamp(240.0, 380.0));
+            let mut centre = panes.centre;
+            if !left_open {
+                let tab = Rect::from_min_size(centre.min, vec2(28.0, centre.height()));
+                if drawer_tab(ui, tab, "Media", true) {
+                    s.suite.media_drawer = true;
+                }
+                centre.min.x = tab.right() + GAP;
+            }
+            if !right_open {
+                let tab = Rect::from_min_max(pos2(centre.right() - 28.0, centre.top()), centre.max);
+                if drawer_tab(ui, tab, "Inspector", false) {
+                    s.suite.inspector_drawer = true;
+                }
+                centre.max.x = tab.left() - GAP;
+            }
             if let Some(left) = panes.left {
                 if s.suite.mixer_open {
                     mixer_panel(ui, left, s);
@@ -740,19 +762,14 @@ pub fn show(ui: &mut Ui, area: Rect, s: &mut State) {
                     media_bin(ui, left, s);
                 }
             }
-            match s.suite.source {
-                Some(view) => {
-                    let middle = panes.centre.center().x;
-                    source_panel(ui, Rect::from_min_max(panes.centre.min, pos2(middle - GAP / 2.0, panes.centre.bottom())), s, view);
-                    preview_panel(ui, Rect::from_min_max(pos2(middle + GAP / 2.0, panes.centre.top()), panes.centre.max), s);
-                }
-                None => preview_panel(ui, panes.centre, s),
+            viewer_panel(ui, centre, s);
+            if right_open {
+                inspector_panel(ui, panes.right, s, &[InspectorTab::Layer, InspectorTab::Speed, InspectorTab::Sound, InspectorTab::Color, InspectorTab::Effects, InspectorTab::Graph], true);
             }
-            inspector_panel(ui, panes.right, s, &[InspectorTab::Layer, InspectorTab::Speed, InspectorTab::Sound, InspectorTab::Color, InspectorTab::Effects, InspectorTab::Graph], true);
             timeline_panel(ui, panes.bottom, s);
         }
         Page::Spectrum => {
-            let panes = panes(ui, work, s, Some((work.width() * 0.24).clamp(260.0, 360.0)), (work.width() * 0.28).clamp(300.0, 400.0), 132.0);
+            let panes = panes(ui, work, s, Some((work.width() * 0.24).clamp(260.0, 360.0)), Some((work.width() * 0.28).clamp(300.0, 400.0)), 132.0);
             if let Some(left) = panes.left {
                 scopes_panel(ui, left, s, false);
             }
@@ -761,7 +778,7 @@ pub fn show(ui: &mut Ui, area: Rect, s: &mut State) {
             clip_strip(ui, panes.bottom, s);
         }
         Page::Fx => {
-            let panes = panes(ui, work, s, Some((work.width() * 0.17).clamp(210.0, 280.0)), (work.width() * 0.25).clamp(300.0, 380.0), (work.height() * 0.34).clamp(200.0, 265.0));
+            let panes = panes(ui, work, s, Some((work.width() * 0.17).clamp(210.0, 280.0)), Some((work.width() * 0.25).clamp(300.0, 380.0)), (work.height() * 0.34).clamp(200.0, 265.0));
             if let Some(left) = panes.left {
                 effects_library(ui, left, s);
             }
@@ -774,7 +791,7 @@ pub fn show(ui: &mut Ui, area: Rect, s: &mut State) {
             }
         }
         Page::Focus => {
-            let panes = panes(ui, work, s, None, (work.width() * 0.26).clamp(300.0, 380.0), 132.0);
+            let panes = panes(ui, work, s, None, Some((work.width() * 0.26).clamp(300.0, 380.0)), 132.0);
             preview_panel(ui, panes.centre, s);
             inspector_panel(ui, panes.right, s, &[InspectorTab::Focus], false);
             clip_strip(ui, panes.bottom, s);
@@ -835,18 +852,21 @@ struct Panes {
 
 /// Splits `work` into the open page's panels, at the sizes its user dragged them to or
 /// these, with the gaps between them to drag (a double-click puts one back).
-fn panes(ui: &mut Ui, work: Rect, s: &mut State, left: Option<f32>, right: f32, bottom: f32) -> Panes {
+fn panes(ui: &mut Ui, work: Rect, s: &mut State, left: Option<f32>, right: Option<f32>, bottom: f32) -> Panes {
     let page = s.page.index();
     let [left_set, right_set, bottom_set] = s.layouts[page];
     let bottom_h = bottom_set.unwrap_or(bottom).clamp(100.0, (work.height() - 280.0).max(100.0));
     let top = Rect::from_min_max(work.min, pos2(work.right(), work.bottom() - bottom_h - GAP));
     let bottom_rect = Rect::from_min_max(pos2(work.left(), top.bottom() + GAP), work.max);
     let left_w = left.map(|l| left_set.unwrap_or(l).clamp(200.0, (work.width() * 0.35).max(200.0)));
-    let right_w = right_set.unwrap_or(right).clamp(260.0, (work.width() * 0.45).max(260.0));
+    let right_w = right.map_or(0.0, |r| right_set.unwrap_or(r).clamp(260.0, (work.width() * 0.45).max(260.0)));
     let left_rect = left_w.map(|w| Rect::from_min_size(top.min, vec2(w, top.height())));
     let right_rect = Rect::from_min_max(pos2(top.right() - right_w, top.top()), top.max);
-    let centre = Rect::from_min_max(pos2(left_rect.map_or(top.left(), |l| l.right() + GAP), top.top()), pos2(right_rect.left() - GAP, top.bottom()));
-    let mut dividers = vec![(Rect::from_min_max(pos2(centre.right(), top.top()), pos2(right_rect.left(), top.bottom())), 1, right_w, -1.0), (Rect::from_min_max(pos2(work.left(), top.bottom()), pos2(work.right(), bottom_rect.top())), 2, bottom_h, -1.0)];
+    let centre = Rect::from_min_max(pos2(left_rect.map_or(top.left(), |l| l.right() + GAP), top.top()), pos2(if right.is_some() { right_rect.left() - GAP } else { top.right() }, top.bottom()));
+    let mut dividers = vec![(Rect::from_min_max(pos2(work.left(), top.bottom()), pos2(work.right(), bottom_rect.top())), 2, bottom_h, -1.0)];
+    if right.is_some() {
+        dividers.push((Rect::from_min_max(pos2(centre.right(), top.top()), pos2(right_rect.left(), top.bottom())), 1, right_w, -1.0));
+    }
     if let (Some(l), Some(w)) = (left_rect, left_w) {
         dividers.push((Rect::from_min_max(pos2(l.right(), top.top()), pos2(centre.left(), top.bottom())), 0, w, 1.0));
     }
@@ -867,7 +887,55 @@ fn panes(ui: &mut Ui, work: Rect, s: &mut State, left: Option<f32>, right: f32, 
     Panes { left: left_rect, centre, right: right_rect, bottom: bottom_rect }
 }
 
-/// The bar of pages at the foot of the window.
+/// A closed drawer's tab along the side of the viewer: its name, turned, and a click
+/// that opens it.
+fn drawer_tab(ui: &Ui, r: Rect, name: &str, left: bool) -> bool {
+    let resp = ui.interact(r, ui.scope_id().with(("drawer-tab", name)), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Open the {name} drawer")));
+    card(ui, r, if resp.hovered() { RAISED } else { PANEL });
+    let p = ui.painter();
+    p.text(pos2(r.center().x, r.top() + 18.0), Align2::CENTER_CENTER, if left { ico::RIGHT } else { ico::LEFT }, icon(10.0), DIM);
+    let galley = p.layout_no_wrap(name.to_owned(), sb(12.0), DIM);
+    let at = pos2(r.center().x - galley.size().y / 2.0, r.top() + 36.0 + galley.size().x);
+    p.add(epaint::TextShape::new(at, galley, DIM).with_angle(-std::f32::consts::FRAC_PI_2));
+    resp.on_hover_text(format!("Open the {name} drawer")).clicked()
+}
+
+/// Studio's one viewer: Source or Program, switched in its header, over the picture
+/// and its controls.
+fn viewer_panel(ui: &mut Ui, r: Rect, s: &mut State) {
+    card(ui, r, PANEL);
+    let head = Rect::from_min_size(r.min + vec2(10.0, 8.0), vec2(r.width() - 20.0, 30.0));
+    let showing_source = s.suite.source.is_some();
+    let seg = Rect::from_min_size(head.min, vec2(text_w(ui, "Source", f(13.0)) + text_w(ui, "Program", f(13.0)) + 50.0, 30.0));
+    if let Some(pick) = segmented(ui, seg, "viewer-mode", &["Source", "Program"], if showing_source { 0 } else { 1 }) {
+        match (pick, showing_source) {
+            (0, false) => match s.suite.parked_source.take() {
+                Some(view) => {
+                    s.suite.source = Some(view);
+                    s.suite.mark_dirty();
+                }
+                None => s.say("Double-click a file in Media to see it here and mark the part you want", false),
+            },
+            (1, true) => {
+                s.suite.parked_source = s.suite.source.take();
+                s.suite.mark_dirty();
+            }
+            _ => {}
+        }
+    }
+    let title = match s.suite.source.and_then(|view| s.suite.project().doc.media.iter().find(|m| m.id == view.asset)) {
+        Some(asset) => asset.name.clone(),
+        None => format!("{}, {}", s.suite.project().name, s.suite.project().sequence_name),
+    };
+    ui.painter().text(pos2(seg.right() + 14.0, head.center().y - 1.0), Align2::LEFT_CENTER, elide(ui, &title, sb(13.5), head.right() - seg.right() - 30.0), sb(13.5), TEXT);
+    let body = Rect::from_min_max(pos2(r.left(), head.bottom()), r.max);
+    match s.suite.source {
+        Some(view) => source_panel(ui, body, s, view),
+        None => preview_panel(ui, body, s),
+    }
+}
+
 /// The timeline's video and photo clips in order, as thumbnails: a click picks one and
 /// takes the playhead to its start.
 fn clip_strip(ui: &mut Ui, r: Rect, s: &mut State) {
@@ -1408,7 +1476,11 @@ fn clock(t: Ticks) -> String {
 /// Top-left tile: Media bin with Import from PC and draggable items.
 fn media_bin(ui: &mut Ui, r: Rect, s: &mut State) {
     let note = format!("{} items", s.suite.project().doc.media.len());
-    let inner = tile(ui, r, "Media", &note, false);
+    let in_drawer = s.page == Page::Studio;
+    let inner = tile(ui, r, "Media", if in_drawer { "" } else { &note }, false);
+    if in_drawer && icon_button(ui, Rect::from_min_size(pos2(inner.right() - 28.0, r.top() + 6.0), vec2(28.0, 28.0)), "media-drawer-close", ico::LEFT).on_hover_text("Close the drawer").clicked() {
+        s.suite.media_drawer = false;
+    }
     let bar = Rect::from_min_size(inner.min, vec2(inner.width(), 30.0));
     if button(ui, bar, "suite-import-pc", ico::PLUS, "Import from PC", false, Kind::Plain)
         .on_hover_text("Browse videos, photos, or audio from your PC")
@@ -1535,7 +1607,6 @@ fn source_panel(ui: &mut Ui, r: Rect, s: &mut State, view: SourceView) {
     } else if let Some(texture) = &s.suite.source_preview {
         picture(ui, picture_r.shrink(2.0), texture, 0.0);
     }
-    p.text(picture_r.left_top() + vec2(12.0, 14.0), Align2::LEFT_CENTER, format!("SOURCE · {}", asset.name), sb(11.5), TEXT);
 
     let length = asset.duration.max(1);
     let x_of = |t: Ticks| strip.left() + strip.width() * (t as f32 / length as f32);
@@ -2397,6 +2468,9 @@ fn inspector_panel(ui: &mut Ui, r: Rect, s: &mut State, tabs: &[InspectorTab], s
         None => "Inspector",
     };
     let inner = tile(ui, r, title, "", false);
+    if studio && s.page == Page::Studio && icon_button(ui, Rect::from_min_size(pos2(inner.right() - 28.0, r.top() + 6.0), vec2(28.0, 28.0)), "inspector-drawer-close", ico::RIGHT).on_hover_text("Close the drawer").clicked() {
+        s.suite.inspector_drawer = false;
+    }
 
     let Some(sel) = sel else {
         let p = ui.painter();
@@ -3435,70 +3509,12 @@ fn clip_views(doc: &Doc, lane: TrackRef, missing: &HashSet<PathBuf>, waveforms: 
 
 fn timeline_bar(ui: &mut Ui, bar: Rect, s: &mut State) {
     let mut row = Row(bar);
-    if button(ui, row.left(button_w(ui, ico::CUT, "Split", false)), "tl-split", ico::CUT, "Split", false, Kind::Plain)
-        .on_hover_text("Split the selected clips, or the picture under the playhead, at the playhead (S)")
-        .clicked()
-    {
-        if s.suite.split_at_playhead() {
-            s.say("Split at the playhead", false);
-        } else {
-            s.say("Move the playhead inside a clip to split it", true);
-        }
-    }
-    if button(ui, row.left(button_w(ui, ico::MUSIC, "Detach audio", false)), "tl-detach", ico::MUSIC, "Detach audio", false, Kind::Plain)
-        .on_hover_text("Move the selected video clip's sound onto an audio track")
-        .clicked()
-    {
-        if s.suite.detach_audio() {
-            s.say("Sound detached onto an audio track", false);
-        } else {
-            s.say("Select a video clip with sound first", true);
-        }
-    }
-    if button(ui, row.left(button_w(ui, ico::TEXT, "Add text", false)), "tl-text", ico::TEXT, "Add text", false, Kind::Plain)
-        .on_hover_text("Add a text clip at the playhead")
-        .clicked()
-    {
-        s.suite.add_text_clip();
-    }
-    if button(ui, row.left(button_w(ui, "", "Captions", false)), "tl-captions", "", "Captions", false, Kind::Plain)
-        .on_hover_text("Captions from what is said in the timeline, on this PC, on a text track of their own")
-        .clicked()
-    {
-        s.actions.push(Action::MakeCaptions);
-    }
-    if button(ui, row.left(button_w(ui, ico::DELETE, "Delete", false)), "tl-del", ico::DELETE, "Delete", false, Kind::Ghost)
-        .on_hover_text("Delete the selected clips (Del)")
-        .clicked()
-    {
-        s.suite.delete_selected(false);
-    }
-    if button(ui, row.left(button_w(ui, ico::DELETE, "Ripple delete", false)), "tl-ripple", ico::DELETE, "Ripple delete", false, Kind::Ghost)
-        .on_hover_text("Delete the selected clips and close the gaps they leave (Shift+Del)")
-        .clicked()
-    {
-        s.suite.delete_selected(true);
-    }
-
-    let zoom_r = row.right(120.0);
-    ui.painter().text(row.right(38.0).right_center(), Align2::RIGHT_CENTER, "Zoom", f(12.0), DIM);
-    if let Some(z) = slider(ui, zoom_r, "tl-zoom", s.suite.project().zoom, 20.0, 240.0) {
-        s.suite.project_mut().zoom = z;
-    }
-    row.right(10.0);
-    let snap_r = row.right(40.0);
-    let snap_r = Rect::from_center_size(snap_r.center(), vec2(40.0, 20.0));
-    if toggle(ui, snap_r, "tl-snap", s.suite.snapping) {
-        s.suite.snapping = !s.suite.snapping;
-    }
-    ui.painter().text(row.right(40.0).right_center(), Align2::RIGHT_CENTER, "Snap", f(12.0), DIM);
-    row.right(6.0);
     let sequences = s.suite.project().sequence_names();
     let open = s.suite.project().sequence;
     let mut names: Vec<String> = sequences.iter().map(|(_, n)| n.clone()).collect();
     names.extend(["New sequence".to_owned(), "Nest selected clips".to_owned(), "Make multicam of selected".to_owned()]);
     let current = sequences.iter().position(|(id, _)| *id == open).unwrap_or(0);
-    let seq_r = row.right(170.0);
+    let seq_r = row.left(170.0);
     let options: Vec<&str> = names.iter().map(String::as_str).collect();
     if let Some(pick) = dropdown(ui, seq_r.shrink2(vec2(0.0, 1.0)), "tl-sequence", &options, current) {
         match pick.checked_sub(sequences.len()) {
@@ -3520,11 +3536,59 @@ fn timeline_bar(ui: &mut Ui, bar: Rect, s: &mut State) {
             }
         }
     }
+    row.left(10.0);
+    let glyphs = [ico::SELECT, ico::CUT, ico::ROLL, ico::SLIP, ico::SLIDE, ico::TEXT];
+    let tools = row.left(6.0 + 32.0 * EditTool::ALL.len() as f32);
+    ui.painter().rect_filled(tools, R, INSET);
+    for (i, (tool, glyph)) in EditTool::ALL.into_iter().zip(glyphs).enumerate() {
+        let cell = Rect::from_min_size(pos2(tools.left() + 3.0 + i as f32 * 32.0, tools.top() + 1.0), vec2(32.0, tools.height() - 2.0));
+        let resp = ui.interact(cell, ui.scope_id().with(("tl-tool", tool.name())), Sense::click());
+        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{} tool", tool.name())));
+        let on = s.suite.tool == tool;
+        if on || resp.hovered() {
+            ui.painter().rect_filled(cell, R - 3.0, RAISED);
+        }
+        if on {
+            outline(ui.painter(), cell, R - 3.0, 1.5, LIT);
+        }
+        ui.painter().text(cell.center(), Align2::CENTER_CENTER, glyph, icon(14.0), if on { TEXT } else { DIM });
+        if resp.on_hover_text(format!("{}: {}", tool.name(), tool.hint())).clicked() {
+            s.suite.tool = tool;
+        }
+    }
+    row.left(12.0);
+    let doc = &s.suite.project().doc;
+    let count = doc.video_clips().count() + doc.audio_clips().count() + doc.text_clips().count();
+    let summary = format!("{count} clip{}, {} long", if count == 1 { "" } else { "s" }, mmss(secs(s.suite.duration()).round() as u32));
+
+    let zoom_r = row.right(120.0);
+    ui.painter().text(row.right(38.0).right_center(), Align2::RIGHT_CENTER, "Zoom", f(12.0), DIM);
+    if let Some(z) = slider(ui, zoom_r, "tl-zoom", s.suite.project().zoom, 20.0, 240.0) {
+        s.suite.project_mut().zoom = z;
+    }
+    row.right(10.0);
+    let snap_r = row.right(40.0);
+    let snap_r = Rect::from_center_size(snap_r.center(), vec2(40.0, 20.0));
+    if toggle(ui, snap_r, "tl-snap", s.suite.snapping) {
+        s.suite.snapping = !s.suite.snapping;
+    }
+    ui.painter().text(row.right(40.0).right_center(), Align2::RIGHT_CENTER, "Snap", f(12.0), DIM);
+    row.right(6.0);
+    let captions_w = button_w(ui, "", "Captions", false);
+    if button(ui, row.right(captions_w), "tl-captions", "", "Captions", false, Kind::Plain)
+        .on_hover_text("Captions from what is said in the timeline, on this PC, on a text track of their own")
+        .clicked()
+    {
+        s.actions.push(Action::MakeCaptions);
+    }
     row.right(6.0);
     let track_r = row.right(button_w(ui, ico::PLUS, "Track", true));
     let add = button(ui, track_r, "tl-add-track", ico::PLUS, "Track", true, Kind::Plain).on_hover_text("Add a video, audio or text track");
     if let Some(pick) = popup(ui, &add, track_r, &["Video track", "Audio track", "Text track"], usize::MAX) {
         s.suite.add_track([TrackKind::Video, TrackKind::Audio, TrackKind::Text][pick]);
+    }
+    if row.0.width() > 60.0 {
+        ui.painter().text(row.0.left_center(), Align2::LEFT_CENTER, elide(ui, &summary, f(12.5), row.0.width()), f(12.5), FAINT);
     }
 }
 
@@ -3590,7 +3654,13 @@ fn timeline_panel(ui: &mut Ui, r: Rect, s: &mut State) {
     if head.hovered() || head.dragged() {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
     }
-    if bg.clicked() && !ui.input(|i| i.modifiers.ctrl || i.modifiers.shift) {
+    if bg.clicked() && s.suite.tool == EditTool::Text
+        && let Some(pos) = bg.interact_pointer_pos()
+    {
+        s.suite.project_mut().set_playhead(ticks(((pos.x - canvas.left()) / zoom).max(0.0) as f64));
+        s.suite.add_text_clip();
+        s.suite.tool = EditTool::Select;
+    } else if bg.clicked() && !ui.input(|i| i.modifiers.ctrl || i.modifiers.shift) {
         s.suite.project_mut().selection.clear();
     }
     let scrubbing_now = ruler.dragged() || head.dragged() || bg.dragged();
@@ -3722,6 +3792,9 @@ fn lane_clips(ui: &Ui, canvas: Rect, order: &[TrackRef], zoom: f32, s: &mut Stat
     let mut opened = None;
     let mut began = None;
     let dropping = suite.treating.is_some() && ui.input(|i| i.pointer.primary_released());
+    let tool = suite.tool;
+    let mut cut_at = None;
+    let mut menu = None;
     let pointer = ui.input(|i| i.pointer.hover_pos());
     let mut dropped = None;
     for (i, lane) in order.iter().enumerate() {
@@ -3766,7 +3839,14 @@ fn lane_clips(ui: &Ui, canvas: Rect, order: &[TrackRef], zoom: f32, s: &mut Stat
             }
             if hit.clicked {
                 clicked = Some(view.sel);
+                cut_at = pointer.filter(|_| tool == EditTool::Blade).map(|p| (view.sel, ticks(((p.x - canvas.left()) / zoom).max(0.0) as f64)));
             }
+            hit.body.context_menu(|ui| {
+                if let Some(pick) = clip_menu(ui, view.sel) {
+                    menu = Some((view.sel, pick));
+                    ui.close();
+                }
+            });
             if hit.opened && view.nest.is_some() {
                 opened = view.nest;
             }
@@ -3780,6 +3860,52 @@ fn lane_clips(ui: &Ui, canvas: Rect, order: &[TrackRef], zoom: f32, s: &mut Stat
     {
         let treated = suite.treat(&item, &[sel]);
         follow_treatment(&mut s.actions, treated);
+    }
+    if let Some((sel, at)) = cut_at {
+        let proj = suite.project_mut();
+        proj.select(sel);
+        proj.set_playhead(at);
+        if suite.split_at_playhead() {
+            s.toast = Some(("Cut where you clicked".to_owned(), s.t, false));
+        }
+        return;
+    }
+    if let Some((sel, pick)) = menu {
+        suite.project_mut().select(sel);
+        let said = match pick {
+            ClipMenu::Split => (!suite.split_at_playhead()).then_some("Move the playhead inside the clip to split it"),
+            ClipMenu::Delete => {
+                suite.delete_selected(false);
+                None
+            }
+            ClipMenu::Ripple => {
+                suite.delete_selected(true);
+                None
+            }
+            ClipMenu::Detach => (!suite.detach_audio()).then_some("Only a video clip with its own sound can have it detached"),
+            ClipMenu::Freeze => (!suite.freeze_frame()).then_some("Move the playhead onto the clip to hold a frame of it"),
+            ClipMenu::CopyGrade => (!suite.copy_grade()).then_some("Only a video or photo clip has a grade"),
+            ClipMenu::PasteGrade => (suite.paste_grade(false) == 0).then_some("Copy a grade first"),
+            ClipMenu::Page(page) => {
+                s.page = page;
+                None
+            }
+            ClipMenu::InMedia => {
+                let asset = match sel {
+                    Selection::Video(id) => suite.project().doc.video_clips().find(|c| c.id == id).map(|c| c.asset_id),
+                    Selection::Audio(id) => suite.project().doc.audio_clips().find(|c| c.id == id).and_then(|c| suite.project().doc.media.iter().find(|m| m.path == c.path)).map(|m| m.id),
+                    Selection::Text(_) => None,
+                };
+                suite.media_chosen = asset.into_iter().collect();
+                s.page = Page::Media;
+                None
+            }
+        };
+        if let Some(why) = said {
+            s.toast = Some((why.to_owned(), s.t, true));
+        }
+        suite.mark_dirty();
+        return;
     }
     if let Some(sequence) = opened {
         suite.open_sequence(sequence);
@@ -3806,7 +3932,12 @@ fn lane_clips(ui: &Ui, canvas: Rect, order: &[TrackRef], zoom: f32, s: &mut Stat
         }
         proj.selection.retain(|s| *s != sel);
         proj.selection.push(sel);
-        let (alt, ctrl) = ui.input(|i| (i.modifiers.alt, i.modifiers.ctrl));
+        let (alt, ctrl) = match tool {
+            EditTool::Roll if edge != Edge::Body => (true, false),
+            EditTool::Slip if edge == Edge::Body => (true, false),
+            EditTool::Slide if edge == Edge::Body => (true, true),
+            _ => ui.input(|i| (i.modifiers.alt, i.modifiers.ctrl)),
+        };
         let (before, after) = proj.doc.neighbours(sel);
         let here = proj.doc.span_of(sel);
         let tool = match (edge, alt, ctrl, here) {
@@ -3830,6 +3961,47 @@ fn lane_clips(ui: &Ui, canvas: Rect, order: &[TrackRef], zoom: f32, s: &mut Stat
         suite.drag = None;
         suite.mark_dirty();
     }
+}
+
+#[derive(Clone, Copy)]
+enum ClipMenu {
+    Split,
+    Delete,
+    Ripple,
+    Detach,
+    Freeze,
+    CopyGrade,
+    PasteGrade,
+    Page(Page),
+    InMedia,
+}
+
+fn clip_menu(ui: &mut Ui, sel: Selection) -> Option<ClipMenu> {
+    let mut pick = None;
+    let mut item = |ui: &mut Ui, label: &str, choice: ClipMenu| {
+        if ui.button(label).clicked() {
+            pick = Some(choice);
+        }
+    };
+    item(ui, "Split at the playhead    S", ClipMenu::Split);
+    item(ui, "Delete    Del", ClipMenu::Delete);
+    item(ui, "Ripple delete    Shift+Del", ClipMenu::Ripple);
+    if let Selection::Video(_) = sel {
+        item(ui, "Detach its sound", ClipMenu::Detach);
+        item(ui, "Hold the frame at the playhead", ClipMenu::Freeze);
+        ui.separator();
+        item(ui, "Copy grade", ClipMenu::CopyGrade);
+        item(ui, "Paste grade", ClipMenu::PasteGrade);
+        ui.separator();
+        item(ui, "Open in Spectrum", ClipMenu::Page(Page::Spectrum));
+        item(ui, "Open in FX", ClipMenu::Page(Page::Fx));
+        item(ui, "Open in Focus", ClipMenu::Page(Page::Focus));
+    }
+    if !matches!(sel, Selection::Text(_)) {
+        ui.separator();
+        item(ui, "Show in Media", ClipMenu::InMedia);
+    }
+    pick
 }
 
 fn drag_clips(ui: &Ui, canvas: Rect, order: &[TrackRef], zoom: f32, suite: &mut SuiteState, drag: &Drag) {
@@ -3902,6 +4074,7 @@ struct ClipUi {
     clicked: bool,
     opened: bool,
     began: Option<Edge>,
+    body: Response,
 }
 
 fn clip_ui(ui: &Ui, rect: Rect, salt: (&str, u64), fill: Color32, selected: bool, missing: bool, label: &str) -> ClipUi {
@@ -3927,7 +4100,7 @@ fn clip_ui(ui: &Ui, rect: Rect, salt: (&str, u64), fill: Color32, selected: bool
     }
     let label = if missing { format!("Missing · {label}") } else { label.to_owned() };
     ui.painter().text(rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, elide(ui, &label, sb(11.5), (rect.width() - 14.0).max(10.0)), sb(11.5), TEXT);
-    ClipUi { clicked: all.iter().any(|(r, _)| r.clicked()), opened: body.double_clicked(), began: all.iter().find(|(r, _)| r.drag_started()).map(|(_, edge)| *edge) }
+    ClipUi { clicked: all.iter().any(|(r, _)| r.clicked()), opened: body.double_clicked(), began: all.iter().find(|(r, _)| r.drag_started()).map(|(_, edge)| *edge), body: body.clone() }
 }
 
 fn drag_delta(ui: &Ui, zoom: f32) -> Ticks {

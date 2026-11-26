@@ -64,6 +64,13 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       not yet agreed)
 - [x] Studio: the inspector's tabs led by Layer, Speed and Sound (a video clip's own
       sound, which no other page shows), then Color, Effects and Graph, in two rows
+- [x] Studio: one viewer with Source and Program, the Media and Inspector drawers
+      that close to a tab, and the timeline across the full width
+- [x] Timeline tools in its header: select, blade (click to cut), roll, slip, slide
+      and text (click to put a title), with keys V, C, N, Y, U and T
+- [x] A right-click menu on every clip: split, delete, ripple delete, detach its
+      sound, hold a frame, copy and paste its grade, open it in Spectrum, FX or Focus,
+      and show its file in Media
 - [ ] An audio page
 
 ## Projects
@@ -139,8 +146,9 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       forward play is heard, the rest is silent
 - [x] Markers on the timeline (M), snapped to; Up and Down step through the clip
       edges and markers
-- [x] A Source monitor: a double-clicked file in the media bin shows beside the
-      program in Studio, with its own scrub bar, In (I) and Out (O) marks
+- [x] A Source monitor: a double-clicked file in Media or the bin shows in Studio's
+      one viewer, switched with Program in its header, with its own scrub bar, In (I)
+      and Out (O) marks
 - [x] Three-point editing: the marked part (all of it without marks) inserted at the
       playhead (,), put over what is there (.), or appended, on the track of the
       selected clip or on V1 or A1
@@ -163,7 +171,7 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [x] Loudness: the mix measured as streaming sites and broadcasters do (EBU R128,
       integrated, with its peak), and an export brought to -14, -16 or -23 LUFS without
       passing -1 dBFS
-- [x] A mixer docked in Studio's left pane, in place of the media bin: a strip for each video track's sound and
+- [x] A mixer in Studio's left drawer, in place of the media bin: a strip for each video track's sound and
       each audio track with a level meter, fader and mute, sent to the master or a bus
       (Dialogue, Music, Effects or one of one's own) with a fader and mute of its own,
       and a master fader; the export hears them

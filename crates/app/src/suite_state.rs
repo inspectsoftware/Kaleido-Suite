@@ -37,6 +37,44 @@ pub struct Still {
     pub texture: Option<eframe::egui::TextureHandle>,
 }
 
+/// What a click or a drag on the timeline does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum EditTool {
+    #[default]
+    Select,
+    Blade,
+    Roll,
+    Slip,
+    Slide,
+    Text,
+}
+
+impl EditTool {
+    pub const ALL: [EditTool; 6] = [EditTool::Select, EditTool::Blade, EditTool::Roll, EditTool::Slip, EditTool::Slide, EditTool::Text];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            EditTool::Select => "Select",
+            EditTool::Blade => "Blade",
+            EditTool::Roll => "Roll",
+            EditTool::Slip => "Slip",
+            EditTool::Slide => "Slide",
+            EditTool::Text => "Text",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            EditTool::Select => "Select and move clips, trim their edges (V). Alt and Ctrl+Alt still roll, slip and slide",
+            EditTool::Blade => "Click a clip to cut it there (C)",
+            EditTool::Roll => "Drag a cut to move it, one clip growing as the other shrinks (N)",
+            EditTool::Slip => "Drag a clip to change which part of its file it shows (Y)",
+            EditTool::Slide => "Drag a clip between its neighbours, which give and take the time (U)",
+            EditTool::Text => "Click the timeline to put a title there (T)",
+        }
+    }
+}
+
 /// Which files the Media page shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum MediaFilter {
@@ -1726,6 +1764,13 @@ pub struct SuiteState {
     pub shown: Option<(usize, usize, Vec<u8>)>,
     /// The grade copied to paste onto other clips.
     pub copied_grade: Option<GradeCopy>,
+    /// What a click or a drag on the timeline does.
+    pub tool: EditTool,
+    /// Whether Studio's Media and Inspector drawers are open, and the Source monitor's
+    /// file while Program is shown.
+    pub media_drawer: bool,
+    pub inspector_drawer: bool,
+    pub parked_source: Option<SourceView>,
     /// The files chosen on the Media page, what it shows and in what order.
     pub media_chosen: Vec<u64>,
     pub media_filter: MediaFilter,
@@ -1805,6 +1850,10 @@ impl SuiteState {
             copied_grade: None,
             saved: None,
             covers_asked: HashSet::new(),
+            tool: EditTool::Select,
+            media_drawer: false,
+            inspector_drawer: true,
+            parked_source: None,
             media_chosen: Vec::new(),
             media_filter: MediaFilter::All,
             media_search: String::new(),

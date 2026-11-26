@@ -58,6 +58,12 @@ pub mod ico {
     pub const PAUSE: &str = "\u{E769}";
     pub const DELETE: &str = "\u{E74D}";
     pub const CUT: &str = "\u{E8C6}";
+    pub const SELECT: &str = "\u{E8B0}";
+    pub const LEFT: &str = "\u{E76B}";
+    pub const RIGHT: &str = "\u{E76C}";
+    pub const ROLL: &str = "\u{E8AB}";
+    pub const SLIP: &str = "\u{E8CB}";
+    pub const SLIDE: &str = "\u{E8A0}";
     pub const CHECK: &str = "\u{E73E}";
     pub const PLUS: &str = "\u{E710}";
     pub const CLOSE: &str = "\u{E711}";

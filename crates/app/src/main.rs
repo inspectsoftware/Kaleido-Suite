@@ -662,6 +662,15 @@ mod shots {
         harness.key_press_modifiers(Modifiers::SHIFT, Key::Num3);
         harness.run_steps(2);
         assert_eq!(harness.state().page, state::Page::Studio);
+        let before = harness.state().suite.project().doc.video[0].clips.len();
+        harness.get_by_label("Blade tool").click();
+        harness.run_steps(2);
+        harness.get_by_label("two.mp4").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.project().doc.video[0].clips.len(), before + 1, "the blade cuts the clip where it is clicked");
+        harness.key_press(Key::V);
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.tool, suite_state::EditTool::Select);
 
         let three = harness.state_mut().suite.add_media(PathBuf::from("three.mp4"), Some(2.0), (1920, 1080), 30.0, true);
         harness.key_press_modifiers(Modifiers::SHIFT, Key::Num2);

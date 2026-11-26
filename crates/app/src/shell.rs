@@ -82,8 +82,17 @@ pub fn top_bar(ui: &mut Ui, r: Rect, s: &mut State) {
         s.page = Page::Home;
     }
 
-    let widths: Vec<f32> = Page::ALL.iter().map(|p| 46.0 + text_w(ui, p.name(), sb(13.0))).collect();
-    let group = Rect::from_center_size(pos2(r.center().x, r.center().y), vec2(widths.iter().sum::<f32>() + 8.0, 36.0));
+    let title_end = mark.right() + 10.0 + text_w(ui, s.page.name(), sb(19.0)) + 16.0;
+    let switcher_w = (text_w(ui, &s.suite.project().name, f(13.5)) + 44.0).clamp(110.0, 220.0);
+    let jobs_w = if s.suite.jobs.is_empty() { 0.0 } else { 100.0 };
+    let right_start = r.right() - 4.0 - (92.0 + 6.0 + jobs_w + 60.0 + 6.0 + switcher_w) - 28.0;
+    let full: Vec<f32> = Page::ALL.iter().map(|p| 46.0 + text_w(ui, p.name(), sb(13.0))).collect();
+    let labelled = full.iter().sum::<f32>() + 8.0 <= right_start - title_end;
+    let widths: Vec<f32> = if labelled { full } else { vec![40.0; Page::ALL.len()] };
+    let group_w = widths.iter().sum::<f32>() + 8.0;
+    let centred = r.center().x - group_w / 2.0;
+    let left = centred.min(right_start - group_w).max(title_end);
+    let group = Rect::from_min_size(pos2(left, r.center().y - 18.0), vec2(group_w, 36.0));
     ui.painter().rect_filled(group, R + 2.0, PANEL);
     let mut x = group.left() + 4.0;
     for (page, w) in Page::ALL.into_iter().zip(&widths) {
@@ -98,8 +107,13 @@ pub fn top_bar(ui: &mut Ui, r: Rect, s: &mut State) {
             outline(ui.painter(), cell, R - 1.0, 1.5, LIT);
         }
         let ink = if on || resp.hovered() { TEXT } else { DIM };
-        ui.painter().text(pos2(cell.left() + 14.0, cell.center().y), Align2::LEFT_CENTER, glyph(page), icon(14.0), ink);
-        ui.painter().text(pos2(cell.left() + 36.0, cell.center().y - 1.0), Align2::LEFT_CENTER, page.name(), sb(13.0), ink);
+        if labelled {
+            ui.painter().text(pos2(cell.left() + 14.0, cell.center().y), Align2::LEFT_CENTER, glyph(page), icon(14.0), ink);
+            ui.painter().text(pos2(cell.left() + 36.0, cell.center().y - 1.0), Align2::LEFT_CENTER, page.name(), sb(13.0), ink);
+        } else {
+            ui.painter().text(cell.center(), Align2::CENTER_CENTER, glyph(page), icon(15.0), ink);
+        }
+        let resp = if labelled { resp } else { resp.on_hover_text(format!("{} (Shift+{})", page.name(), page.index() + 1)) };
         if resp.clicked() {
             s.page = page;
             s.suite.mark_dirty();

@@ -496,12 +496,17 @@ every codec.
    needed, so it costs nothing on the processor at play time; evening the light is
    a change of exposure in the grade. Both follow the source's time, so trims and
    speed keep them. Only shifts are held, not turns.
-49. **Studio shows source and program at once.** The worker draws the source
-   monitor's picture as a second picture beside the program's, from its own
-   timeline of the one file, so marking a part never hides the edit it goes into.
-   Bars that cannot fit in half the width drop their least needed controls first,
-   the ones with keys of their own. The mixer docks where the media bin is, so the
-   inspector stays beside it.
+49. **Studio has one viewer, and drawers.** Source and Program share one large
+   viewer, switched in its header; the Source monitor's file waits while Program is
+   shown, and the worker draws its picture from its own timeline of the one file.
+   The media bin (or the mixer) and the inspector (or the scopes) are drawers on
+   either side of the viewer, closed to a named tab, so a newcomer sees a picture
+   and a timeline and opens the rest when it is wanted. The timeline runs the full
+   width under them, with its tools (select, blade, roll, slip, slide, text) in its
+   header; what its buttons used to do is in each clip's right-click menu and keys.
+   Bars that cannot fit drop their least needed controls first, the ones with keys
+   of their own, and the top bar shows the pages as icons when their names do not
+   fit.
 50. **Sending media to a page means choosing its clips there.** A file already on
    the open sequence has its clips chosen and the playhead taken to the first; a
    file that is not yet there is put after the last clip of its track first. Bins
