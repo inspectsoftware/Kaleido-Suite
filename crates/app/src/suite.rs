@@ -3167,7 +3167,7 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64, tabs: &[Ins
             if icon_button(ui, keys_row.right(30.0), "ly-before", ico::PREVIOUS).on_hover_text("Keyframe before").clicked() {
                 jump = before;
             }
-            if let Some(i) = on_key {
+            if let Some(i) = clip.key_at(source) {
                 let mut smooth = clip.keys[i].ease == Ease::Smooth;
                 if toggle_row(ui, "ly-ease", "Ease out of this keyframe", &mut smooth) {
                     clip.keys[i].ease = if smooth { Ease::Smooth } else { Ease::Linear };

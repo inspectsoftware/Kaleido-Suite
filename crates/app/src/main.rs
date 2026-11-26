@@ -693,6 +693,31 @@ mod shots {
     }
 
     #[test]
+    fn a_keyframe_is_added_and_removed_from_the_layer_tab() {
+        let mut state = State::new(PathBuf::new(), PathBuf::new());
+        let one = state.suite.add_media(PathBuf::from("one.mp4"), Some(4.0), (1920, 1080), 30.0, true);
+        state.suite.add_asset_to_timeline(one, None);
+        let clip = state.suite.project().doc.video[0].clips[0].id;
+        state.suite.project_mut().select(doc::Selection::Video(clip));
+        state.suite.project_mut().inspector_tab = suite_state::InspectorTab::Layer;
+        let mut harness = egui_kittest::Harness::builder().with_size(DESIGN).build_ui_state(
+            |ui, state: &mut State| {
+                kit::install(ui.ctx());
+                draw(ui, state);
+                state.actions.clear();
+            },
+            state,
+        );
+        harness.run_steps(2);
+        harness.get_by_label("Add keyframe").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.project().doc.video[0].clips[0].keys.len(), 1);
+        harness.get_by_label("Remove keyframe").click();
+        harness.run_steps(2);
+        assert!(harness.state().suite.project().doc.video[0].clips[0].keys.is_empty(), "removing the only keyframe leaves the clip without one, and the program running");
+    }
+
+    #[test]
     fn render_suite() {
         let _one_at_a_time = GPU.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shots");
