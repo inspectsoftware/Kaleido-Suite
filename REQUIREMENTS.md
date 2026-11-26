@@ -202,7 +202,9 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [x] Captions from speech, on the PC: whisper.cpp's own tool (bundled), its base
       speech model downloaded once, the timeline's sound heard in any language, the
       lines laid on a text track of their own, low in the picture
-- [ ] Background removal: needs a segmentation model and a runtime for it
+- [x] Background removal: only the people in a clip shown, by a portrait-matting
+      model (MODNet, downloaded once) run through ONNX Runtime on the PC, over
+      whatever is under the clip
 - [x] Every sound track of a file: a video's sound plays them all, and detaching it
       puts each on an audio track of its own (a Kaleido recording's microphone and
       desktop sound)

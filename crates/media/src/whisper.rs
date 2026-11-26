@@ -30,33 +30,6 @@ pub struct Caption {
     pub text: String,
 }
 
-/// The speech model `name` in `folder`, downloaded from `url` with Windows' own
-/// `curl` when it is not there yet.
-pub fn model(folder: &Path, name: &str, url: &str) -> Result<PathBuf, String> {
-    let file = folder.join(name);
-    if file.is_file() {
-        return Ok(file);
-    }
-    std::fs::create_dir_all(folder).map_err(|e| format!("Could not make {}: {e}", folder.display()))?;
-    let partial = folder.join(format!("{name}.part"));
-    let done = Command::new("curl.exe")
-        .creation_flags(NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .args(["-sSL", "--fail", "-o"])
-        .arg(&partial)
-        .arg(url)
-        .status()
-        .map_err(|e| format!("Could not start the download: {e}"))?;
-    if !done.success() {
-        let _ = std::fs::remove_file(&partial);
-        return Err("The speech model could not be downloaded".to_owned());
-    }
-    std::fs::rename(&partial, &file).map_err(|e| e.to_string())?;
-    Ok(file)
-}
-
 /// 48 kHz stereo sound as 16 kHz mono 16-bit WAV, as whisper.cpp reads it.
 fn wav_16k(sound: &[[f32; 2]]) -> Vec<u8> {
     let samples: Vec<i16> = sound.chunks(3).map(|c| (c.iter().map(|s| (s[0] + s[1]) * 0.5).sum::<f32>() / c.len() as f32).clamp(-1.0, 1.0)).map(|v| (v * 32767.0) as i16).collect();

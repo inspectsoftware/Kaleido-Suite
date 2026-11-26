@@ -1,4 +1,6 @@
 pub mod beats;
+pub mod cutout;
+pub mod downloads;
 pub mod editor;
 pub mod export;
 pub mod ffmpeg;

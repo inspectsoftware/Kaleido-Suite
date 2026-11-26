@@ -16,6 +16,10 @@ cargo build --release -p kaleido-suite     # target\release\kaleido-suite.exe
 Debug builds compile the dependencies, the engine and `kaleido-suite-media` with
 optimisations (see `Cargo.toml`): unoptimised, the preview cannot keep up.
 
+ONNX Runtime (from Microsoft's NuGet package) and the MODNet model the cut-out test
+uses are fetched into `third_party\onnxruntime` and `third_party\models` by
+`tools\fetch-onnxruntime.ps1`.
+
 whisper.cpp's tools are fetched into `third_party\whisper` by
 `tools\fetch-whisper.ps1` (add `-Model` for the tiny speech model the caption test
 uses).

@@ -320,7 +320,7 @@ pub struct History {
 
 const UNDO_STEPS: usize = 200;
 const PROJECT_FORMAT: &str = "kaleido-suite-project";
-const PROJECT_VERSION: u64 = 25;
+const PROJECT_VERSION: u64 = 26;
 
 /// One project: its media bin, timeline, playhead and export settings, in a tab of its
 /// own and kept in a file of its own.
@@ -991,6 +991,7 @@ impl SuiteProject {
             matte: None,
             retime: Retime::Nearest,
             filters: Vec::new(),
+            cutout: false,
         };
         match lowest {
             Some(0) => self.doc.place_video(0, nested, start, true),
@@ -1077,6 +1078,7 @@ impl SuiteProject {
             matte: None,
             retime: Retime::Nearest,
             filters: Vec::new(),
+            cutout: false,
         };
         self.doc.place_video(at.index, multicam, first.timeline_start, at.index == 0);
         self.select(Selection::Video(id));
@@ -1151,6 +1153,7 @@ impl SuiteProject {
                 show_matte: false,
                 retime: c.retime,
                 filters: c.filters.clone(),
+                cutout: c.cutout.then(|| cutout_model_path()),
                 route: route(TrackKind::Video, track),
                 fps: doc.media.iter().find(|m| m.id == c.asset_id).map_or(0.0, |m| m.fps),
                 effects: c.effects,
@@ -1237,6 +1240,7 @@ fn picture_of(asset: &MediaAsset, id: u64, source: Ticks, len: Ticks) -> VideoCl
         matte: None,
         retime: Retime::Nearest,
         filters: Vec::new(),
+        cutout: false,
     }
 }
 
@@ -1335,6 +1339,11 @@ pub struct PluginEditor {
     pub path: PathBuf,
     pub effect: Box<dyn Effect>,
     pub checked: f64,
+}
+
+/// Where the background-removal model is kept once downloaded.
+pub fn cutout_model_path() -> PathBuf {
+    crate::win::projects_folder().with_file_name("Models").join(kaleido_suite_media::cutout::MODEL.0)
 }
 
 /// A video effect to load for clip `clip`: effect `id` (empty for the first) of the
@@ -1704,6 +1713,7 @@ impl SuiteState {
                 show_matte: false,
                 retime: Retime::Nearest,
                 filters: Vec::new(),
+                cutout: None,
                 fps: 0.0,
             route: None,
                 audio_streams: 0,
@@ -1828,6 +1838,7 @@ impl SuiteState {
             show_matte: false,
             retime: Retime::Nearest,
             filters: Vec::new(),
+            cutout: None,
             fps: 0.0,
             route: None,
             audio_streams: 1,
@@ -2738,7 +2749,7 @@ mod tests {
         assert_eq!(project.doc.video[0].clips[0].id, 2);
         assert_eq!(project.doc.audio.iter().map(|t| t.clips.len()).collect::<Vec<_>>(), [1, 1], "overlapping sounds get a track each");
         assert!(project.save(&folder).unwrap(), "it is written again in the new form");
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 25"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 26"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

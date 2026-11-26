@@ -117,6 +117,12 @@ if (Test-Path (Join-Path $root 'third_party\whisper\Release\whisper-cli.exe')) {
     $text += "whisper.cpp release b5907 (https://github.com/ggml-org/whisper.cpp), with ggml, runs as a separate program. Its speech models are downloaded on first use from https://huggingface.co/ggerganov/whisper.cpp and are OpenAI's Whisper weights, MIT licensed.`n`n"
     $text += "MIT License`n`nCopyright (c) 2023-2024 The ggml authors`n`nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the `"Software`"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:`n`nThe above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.`n`nTHE SOFTWARE IS PROVIDED `"AS IS`", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.`n"
 }
+$ort = Join-Path $root 'third_party\onnxruntime'
+if (Test-Path (Join-Path $ort 'LICENSE')) {
+    $text += "`n== ONNX Runtime (in the onnxruntime folder) ==`n"
+    $text += "Microsoft.ML.OnnxRuntime 1.32.0 (https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime), MIT licensed; the notices of what it contains are in onnxruntime\ThirdPartyNotices.txt. The background-removal model it runs, MODNet (https://github.com/ZHKKKe/MODNet, in the ONNX form at https://huggingface.co/Xenova/modnet), is downloaded on first use and is licensed under the Apache License 2.0.`n`n"
+    $text += [IO.File]::ReadAllText((Join-Path $ort 'LICENSE'))
+}
 $dest = Join-Path $root 'installer\third-party\THIRD_PARTY_NOTICES.txt'
 New-Item -ItemType Directory -Force (Split-Path -Parent $dest) | Out-Null
 [System.IO.File]::WriteAllText($dest, $text.Replace("`r`n", "`n"), (New-Object System.Text.UTF8Encoding $false))

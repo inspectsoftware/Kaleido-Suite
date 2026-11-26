@@ -47,6 +47,7 @@ pub enum SuiteAsk {
     LoadPlugin(PathBuf, PluginTarget),
     LoadFilter(FilterAsk),
     Captions(TimelineSpec, PathBuf),
+    Fetch(PathBuf, String),
 }
 
 pub enum AudioAsk {
@@ -73,6 +74,7 @@ pub enum SuiteFound {
     PluginLoaded(PluginTarget, Result<PluginSlot, String>),
     FilterLoaded(FilterAsk, Result<FilterSlot, String>),
     Captions(Result<Vec<kaleido_suite_media::whisper::Caption>, String>),
+    Fetched(Result<PathBuf, String>),
     Codecs(Vec<Codec>),
 }
 
@@ -281,11 +283,21 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                             wake_exp();
                         });
                     }
+                    SuiteAsk::Fetch(file, url) => {
+                        let tx_fetch = tx_out.clone();
+                        let wake_fetch = wake.clone();
+                        let _ = std::thread::Builder::new().name("suite-fetch".into()).spawn(move || {
+                            let folder = file.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+                            let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            let _ = tx_fetch.send(SuiteFound::Fetched(kaleido_suite_media::downloads::fetch(&folder, &name, &url)));
+                            wake_fetch();
+                        });
+                    }
                     SuiteAsk::Captions(timeline, models) => {
                         let tx_words = tx_out.clone();
                         let wake_words = wake.clone();
                         let _ = std::thread::Builder::new().name("suite-captions".into()).spawn(move || {
-                            use kaleido_suite_media::whisper::{MODEL, model, transcribe};
+                            use kaleido_suite_media::{downloads::fetch as model, whisper::{MODEL, transcribe}};
                             let heard = kaleido_suite_media::export::mix_timeline_audio(&timeline).and_then(|sound| {
                                 if sound.is_empty() {
                                     return Err("There is no sound to listen to".to_owned());
@@ -419,6 +431,13 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
                     _ => {}
                 }
             }
+            SuiteFound::Fetched(got) => match got {
+                Ok(_) => {
+                    s.say("Ready: the background goes from the clips set to lose it", false);
+                    s.suite.mark_dirty();
+                }
+                Err(why) => s.say(why, true),
+            },
             SuiteFound::Captions(heard) => match heard {
                 Ok(lines) if lines.is_empty() => s.say("No speech was heard", true),
                 Ok(lines) => {
@@ -2073,6 +2092,11 @@ fn key_rows(ui: &mut Ui, clip: &mut crate::doc::VideoClip, matte_shown: &mut Opt
             dirty |= toggle_row(ui, "ky-invert", "Drop the bright parts instead", &mut key.invert);
         }
     }
+    let mut cut = clip.cutout;
+    if toggle_row(ui, "ky-cutout", "Remove the background (keep people)", &mut cut) {
+        clip.cutout = cut;
+        dirty = true;
+    }
     let mut masked = clip.matte.is_some();
     if toggle_row(ui, "mt-on", "Mask: show only a shape", &mut masked) {
         clip.matte = masked.then(Window::default);
@@ -2150,6 +2174,7 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     let mut grade_node = s.suite.grade_node;
     let mut matte_shown = s.suite.matte_shown;
     let mut want_track = None;
+    let mut want_cutout_model = false;
     let installed_filters = s.suite.installed_filters.get_or_insert_with(|| installed_filters(&filter_folders())).clone();
     let mut want_filter = None;
 
@@ -2234,7 +2259,9 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
             if *place != shown {
                 clip.set_transform_at(source, *place);
             }
+            let cut_before = clip.cutout;
             dirty |= key_rows(ui, clip, &mut matte_shown);
+            want_cutout_model |= clip.cutout && !cut_before;
             let (br, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
             if button(ui, br, "ly-reset", "", "Reset layer", false, Kind::Ghost).clicked() {
                 clip.transform = Transform::default();
@@ -2348,6 +2375,9 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     }
     if want_lut {
         s.actions.push(Action::PickLut(id));
+    }
+    if want_cutout_model {
+        s.actions.push(Action::GetCutoutModel);
     }
     if let Some(node) = want_track {
         s.actions.push(Action::TrackWindow(id, node));

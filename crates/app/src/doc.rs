@@ -212,6 +212,9 @@ pub struct VideoClip {
     /// Video effects from plugins, run on its pictures before the grade.
     #[serde(default)]
     pub filters: Vec<FilterSlot>,
+    /// Whether only the people in its pictures show, the background taken away.
+    #[serde(default)]
+    pub cutout: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -1630,6 +1633,7 @@ mod tests {
             matte: None,
             retime: Retime::Nearest,
             filters: Vec::new(),
+            cutout: false,
         }
     }
 

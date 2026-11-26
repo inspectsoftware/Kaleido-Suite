@@ -176,6 +176,13 @@ impl App {
                         Err(why) => self.state.say(format!("Could not save {}: {why}", file.display()), true),
                     }
                 }
+                Action::GetCutoutModel => {
+                    let model = suite_state::cutout_model_path();
+                    if !model.is_file() {
+                        let _ = self.worker.tx.send(suite::SuiteAsk::Fetch(model, kaleido_suite_media::cutout::MODEL.1.to_owned()));
+                        self.state.say("Getting the background-removal model (25 MB) once…", false);
+                    }
+                }
                 Action::MakeCaptions => {
                     let models = win::projects_folder().with_file_name("Models");
                     let first = !models.join(kaleido_suite_media::whisper::MODEL.0).is_file();

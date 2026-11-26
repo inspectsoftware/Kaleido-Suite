@@ -2,6 +2,7 @@
 //! Composites video/photo clips, color grades, effects, text overlays, and mixed
 //! audio tracks into MP4, MOV, PNG, JPG, or WAV.
 use crate::{
+    cutout::Cutout,
     ffmpeg::{Intermediate, Writer},
     filters::{Filter, FilterSlot, open as open_filter},
     fx::{Background, ColorGrade, Effects, Keyer, Lut, MAX_NODES, Node, SourceColour, TextOverlay, Tone, Transform, Window, composite_text, load_photo, steady},
@@ -127,6 +128,8 @@ pub struct VideoClipSpec {
     pub retime: Retime,
     /// Video effects from plugins, run on its pictures in order before the grade.
     pub filters: Vec<FilterSlot>,
+    /// The matting model that keeps only the people in its pictures, when it should.
+    pub cutout: Option<PathBuf>,
     /// The chain of plugins its sound goes through first, by its place in `chains`.
     pub route: Option<u16>,
     /// Its file's frames a second (0 when not known).
@@ -384,6 +387,7 @@ pub struct Renderer {
     inputs: HashMap<SourceColour, (PathBuf, Lut)>,
     settled: HashMap<PathBuf, (f32, Vec<u8>)>,
     filters: HashMap<(PathBuf, String, usize), Box<dyn Filter>>,
+    cutouts: HashMap<PathBuf, Option<Cutout>>,
     gpu: Option<Compositor>,
 }
 
@@ -462,6 +466,14 @@ impl Renderer {
                 if let Some(filter) = self.filters.get_mut(&key) {
                     slot.params.iter().for_each(|p| filter.set(p.id, p.value));
                     filter.apply(f64::from(clip.source_start + clip.speed.offset(local_t, clip.duration)), &mut rgba, w, h);
+                }
+            }
+            if let Some(model) = &clip.cutout
+                && let Some(cutout) = self.cutouts.entry(model.clone()).or_insert_with(|| Cutout::open(model).ok())
+                && let Ok(alpha) = cutout.alpha(&rgba, w, h)
+            {
+                for (pixel, kept) in rgba.chunks_exact_mut(4).zip(alpha) {
+                    pixel[3] = ((u16::from(pixel[3]) * u16::from(kept)) / 255) as u8;
                 }
             }
             if clip.effects.denoise_time > 0.0 && !clip.is_photo && clip.nested.is_none() {
@@ -688,6 +700,7 @@ mod tests {
             show_matte: false,
             retime: Retime::Nearest,
             filters: Vec::new(),
+            cutout: None,
             fps: 0.0,
             route: None,
             audio_streams: 1,
@@ -718,6 +731,36 @@ mod tests {
     }
 
     #[test]
+    fn a_clip_with_its_background_removed_shows_what_is_under_it_there() {
+        let model = crate::cutout::test_model();
+        if !model.is_file() || crate::cutout::runtime_dir().is_none() {
+            return;
+        }
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/cutout-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, h) = (256usize, 256usize);
+        let mut picture = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let (dx, dy) = (x as f32 - 128.0, y as f32 - 100.0);
+                let figure = dx * dx + dy * dy < 30.0 * 30.0 || ((y as f32) > 130.0 && dx.abs() < 55.0 + (y as f32 - 130.0) * 0.3);
+                let colour = if figure { [40, 60, 140, 255] } else { [200, 205, 210, 255] };
+                picture[(y * w + x) * 4..][..4].copy_from_slice(&colour);
+            }
+        }
+        let photo = dir.join("figure.png");
+        save_picture(&photo, w as u32, h as u32, &picture, false).unwrap();
+        let clip = VideoClipSpec { path: photo, is_photo: true, timeline_start: 0.0, source_start: 0.0, duration: 1.0, audio_linked: false, volume: 1.0, muted: false, grade: ColorGrade::default(), effects: Effects::default(), transform: Transform::default(), track: 0, keys: Vec::new(), transition: None, lut: None, lut_strength: 1.0, tone: Tone::default(), nodes: Vec::new(), show_mask: None, source_colour: SourceColour::Rec709, keyer: None, matte: None, show_matte: false, retime: Retime::Nearest, filters: Vec::new(), cutout: Some(model), fps: 0.0, route: None, audio_streams: 1, speed: Speed::default(), proxy: None, nested: None };
+        let timeline = TimelineSpec { video_clips: vec![clip], background: Background::Black, ..TimelineSpec::default() };
+        let (rgba, _) = Renderer::default().render(&timeline, 0.5, w, h, true).unwrap();
+        let at = |x: usize, y: usize| rgba[(y * w + x) * 4..][..3].iter().map(|v| u32::from(*v)).sum::<u32>();
+        assert!(at(10, 20) < at(128, 220) || at(10, 20) < 300, "the wall goes dark, the figure stays: {} vs {}", at(10, 20), at(128, 220));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_prores_master_is_written_and_read_back_through_ffmpeg() {
         if !crate::ffmpeg::available() {
             return;
@@ -728,7 +771,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let photo = dir.join("green.png");
         save_picture(&photo, 64, 36, &[0, 200, 0, 255].repeat(64 * 36), false).unwrap();
-        let still = VideoClipSpec { path: photo, is_photo: true, timeline_start: 0.0, source_start: 0.0, duration: 0.5, audio_linked: false, volume: 1.0, muted: false, grade: ColorGrade::default(), effects: Effects::default(), transform: Transform::default(), track: 0, keys: Vec::new(), transition: None, lut: None, lut_strength: 1.0, tone: Tone::default(), nodes: Vec::new(), show_mask: None, source_colour: SourceColour::Rec709, keyer: None, matte: None, show_matte: false, retime: Retime::Nearest, filters: Vec::new(), fps: 0.0, route: None, audio_streams: 1, speed: Speed::default(), proxy: None, nested: None };
+        let still = VideoClipSpec { path: photo, is_photo: true, timeline_start: 0.0, source_start: 0.0, duration: 0.5, audio_linked: false, volume: 1.0, muted: false, grade: ColorGrade::default(), effects: Effects::default(), transform: Transform::default(), track: 0, keys: Vec::new(), transition: None, lut: None, lut_strength: 1.0, tone: Tone::default(), nodes: Vec::new(), show_mask: None, source_colour: SourceColour::Rec709, keyer: None, matte: None, show_matte: false, retime: Retime::Nearest, filters: Vec::new(), cutout: None, fps: 0.0, route: None, audio_streams: 1, speed: Speed::default(), proxy: None, nested: None };
         let timeline = TimelineSpec { video_clips: vec![still.clone()], background: Background::Black, ..TimelineSpec::default() };
         let out = dir.join("master.mov");
         let config = ExportConfig { output_path: out.clone(), include_video: true, width: 128, height: 72, bitrate_kbps: 0, rate_control: RateControl::Vbr, codec: Codec::H264, format: ExportFormat::ProRes, fps: 25, loudness_target: None };
@@ -777,6 +820,7 @@ mod tests {
             show_matte: false,
             retime: Retime::Nearest,
             filters: Vec::new(),
+            cutout: None,
             fps: 0.0,
             route: None,
             audio_streams: 1,

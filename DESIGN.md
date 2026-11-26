@@ -73,6 +73,7 @@ beside it.
 | Video plugins | `filters.rs`, `frei0r.rs` | A clip's plugin effects (`FilterSlot`) and the `Filter` every format provides: a frei0r host that loads a filter once, makes an instance for each picture size, sets bools, numbers, colours and positions, and runs it in the colour order the filter asks for. Tested with an inverting filter built into the tests. |
 | FFmpeg | `ffmpeg.rs` | FFmpeg's own `ffmpeg.exe` and `ffprobe.exe` (an LGPL build) run as hidden child processes: a file's shape from `ffprobe`'s JSON, its sound as 48 kHz stereo, its pictures as RGBA from one process kept running while frames follow one another, and ProRes or DNxHR masters written from piped pictures and staged sound. Tested by writing and reading back a ProRes file. |
 | Captions | `whisper.rs` | whisper.cpp's `whisper-cli.exe` run hidden on the timeline's sound (as 16 kHz mono WAV) with a speech model fetched once by Windows' `curl`, and its JSON read back as lines with times. Tested on a sentence Windows' speech synthesiser says into a file. |
+| Cut-out | `cutout.rs`, `downloads.rs` | Background removal: MODNet run through ONNX Runtime's C API (its function table read at the places the 1.32 header gives), the picture handed over at a short side of 512 in steps of 32, normalised to −1…1, and the matte scaled back up into the picture's alpha. Models are fetched once with Windows' `curl`. Tested on a drawn figure against a wall. |
 | Sync | `sync.rs` | How much later the same sound comes in one recording than another: the lag at which their loudness envelopes, each less its mean, agree the most. Tested on claps. |
 | Loudness | `loudness.rs` | ITU-R BS.1770 / EBU R128: K-weighting (two biquads at 48 kHz), 400 ms blocks a quarter apart, the absolute gate at -70 LUFS and the relative gate 10 LU down; the peak; and the gain that brings a mix to a target without passing -1 dBFS. Tested on a 1 kHz tone. |
 | Scopes | `scopes.rs` | A luma waveform (256 × 128), a vectorscope (Rec. 709 Cb and Cr, 128 × 128) and an RGB histogram, drawn from the preview picture on the worker when the scopes are open. |
@@ -415,7 +416,12 @@ every codec.
    (separate programs, their licence and source alongside), and lets the app run
    without them. Windows' own decoders stay first: FFmpeg reads a file only when they
    cannot open it or give no picture.
-38. **The installer has no `AppMutex`.** The updater runs the setup with
+38. **Models run through ONNX Runtime, not Windows ML.** Windows ML is built into
+   Windows but, on the Windows 10 releases Suite supports, only up to operator set
+   10, which today's models have outgrown. ONNX Runtime's own DLL is bundled instead
+   and reached through its C API, whose table only ever grows, so the places of its
+   functions hold for later versions too.
+39. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 
