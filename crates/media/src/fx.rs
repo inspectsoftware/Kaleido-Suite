@@ -319,6 +319,94 @@ impl Node {
     }
 }
 
+/// How a clip's file holds its colour: as it shows (Rec.709), in a camera's log
+/// encoding and gamut, or as HDR. Anything but Rec.709 is turned into Rec.709 before
+/// the grade, with highlights rolled off rather than clipped.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum SourceColour {
+    #[default]
+    Rec709,
+    SLog3,
+    VLog,
+    LogC3,
+    Pq,
+    Hlg,
+}
+
+impl SourceColour {
+    pub const ALL: [SourceColour; 6] = [SourceColour::Rec709, SourceColour::SLog3, SourceColour::VLog, SourceColour::LogC3, SourceColour::Pq, SourceColour::Hlg];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SourceColour::Rec709 => "Rec.709, as it is",
+            SourceColour::SLog3 => "Sony S-Log3 / S-Gamut3.Cine",
+            SourceColour::VLog => "Panasonic V-Log / V-Gamut",
+            SourceColour::LogC3 => "ARRI LogC3 / Wide Gamut 3",
+            SourceColour::Pq => "HDR PQ (Rec.2100)",
+            SourceColour::Hlg => "HDR HLG (Rec.2100)",
+        }
+    }
+
+    /// Scene light, 1 for diffuse white, from the file's code values.
+    fn linear(self, v: f32) -> f32 {
+        match self {
+            SourceColour::Rec709 => v,
+            SourceColour::SLog3 => {
+                let code = v * 1023.0;
+                if code >= 171.210_3 { 10f32.powf((code - 420.0) / 261.5) * 0.19 - 0.01 } else { (code - 95.0) * 0.011_25 / (171.210_3 - 95.0) }
+            }
+            SourceColour::VLog => {
+                if v < 0.181 { (v - 0.125) / 5.6 } else { 10f32.powf((v - 0.598_206) / 0.241_514) - 0.008_73 }
+            }
+            SourceColour::LogC3 => {
+                if v > 5.367_655 * 0.010_591 + 0.092_809 { (10f32.powf((v - 0.385_537) / 0.247_19) - 0.052_272) / 5.555_556 } else { (v - 0.092_809) / 5.367_655 }
+            }
+            SourceColour::Pq => {
+                let (m1, m2, c1, c2, c3) = (0.159_301_76, 78.843_75, 0.835_937_5, 18.851_563, 18.6875);
+                let p = v.max(0.0).powf(1.0 / m2);
+                let nits = ((p - c1).max(0.0) / (c2 - c3 * p)).powf(1.0 / m1) * 10_000.0;
+                nits / 203.0
+            }
+            SourceColour::Hlg => {
+                let (a, b, c) = (0.178_832_77, 0.284_668_92, 0.559_910_7);
+                let scene = if v <= 0.5 { v * v / 3.0 } else { (((v - c) / a).exp() + b) / 12.0 };
+                1000.0 * scene.max(0.0).powf(1.2) / 203.0
+            }
+        }
+    }
+
+    fn to_rec709(self) -> [[f32; 3]; 3] {
+        match self {
+            SourceColour::Rec709 => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            SourceColour::SLog3 => [[1.626_947_4, -0.540_138_5, -0.086_808_87], [-0.178_515_53, 1.417_940_9, -0.239_425_4], [-0.044_436_115, -0.195_919_97, 1.240_356_1]],
+            SourceColour::VLog => [[1.806_576, -0.695_697, -0.110_879], [-0.170_090, 1.305_955, -0.135_865], [-0.025_206, -0.154_468, 1.179_674]],
+            SourceColour::LogC3 => [[1.617_523, -0.537_287, -0.080_237], [-0.070_573, 1.334_613, -0.264_04], [-0.021_102, -0.226_954, 1.248_056]],
+            SourceColour::Pq | SourceColour::Hlg => [[1.660_491, -0.587_641, -0.072_85], [-0.124_550, 1.132_9, -0.008_349], [-0.018_151, -0.100_579, 1.118_73]],
+        }
+    }
+
+    /// The Rec.709 colour the file's `c` shows as.
+    pub fn to_display(self, c: [f32; 3]) -> [f32; 3] {
+        if self == SourceColour::Rec709 {
+            return c;
+        }
+        let light = c.map(|v| self.linear(v));
+        let m = self.to_rec709();
+        let shoulder = |x: f32| {
+            const KNEE: f32 = 0.6;
+            if x <= KNEE { x.max(0.0) } else { KNEE + (1.0 - KNEE) * (1.0 - (-(x - KNEE) / (1.0 - KNEE)).exp()) }
+        };
+        std::array::from_fn(|i| shoulder(m[i][0] * light[0] + m[i][1] * light[1] + m[i][2] * light[2]).powf(1.0 / 2.4))
+    }
+
+    /// The table that does `to_display`, 65 points a side.
+    pub fn table(self) -> Lut {
+        let size = 65;
+        let rgb = (0..size * size * size).map(|i| self.to_display([i % size, i / size % size, i / (size * size)].map(|v| v as f32 / (size - 1) as f32))).collect();
+        Lut { size, rgb }
+    }
+}
+
 /// How many nodes a clip can have after its own grade.
 pub const MAX_NODES: usize = 3;
 
@@ -826,6 +914,22 @@ mod tests {
         let flat_top = Curve(vec![[0.5, 1.0]]);
         assert!((0..=100).all(|i| flat_top.at(i as f32 / 100.0) <= 1.0));
         assert!((flat_top.at(0.8) - 1.0).abs() < 1e-5, "it stays at the top rather than bulging past it");
+    }
+
+    #[test]
+    fn log_and_hdr_grey_and_white_land_where_rec709_puts_them() {
+        let grey = 0.18f32.powf(1.0 / 2.4);
+        for (space, code) in [(SourceColour::SLog3, 420.0 / 1023.0), (SourceColour::VLog, 0.423), (SourceColour::LogC3, 0.391)] {
+            let shown = space.to_display([code; 3]);
+            assert!(shown.iter().all(|v| (v - grey).abs() < 0.01), "{space:?}: {shown:?}");
+        }
+        let white = SourceColour::Pq.to_display([0.5844; 3]);
+        assert!(white.iter().all(|v| (v - 0.936).abs() < 0.01), "203 nits is diffuse white: {white:?}");
+        let peak = SourceColour::Pq.to_display([1.0; 3]);
+        assert!(peak.iter().all(|v| *v <= 1.0 && *v > 0.99), "highlights roll off below the top: {peak:?}");
+        assert_eq!(SourceColour::Rec709.to_display([0.2, 0.5, 0.9]), [0.2, 0.5, 0.9]);
+        let hlg = SourceColour::Hlg.to_display([0.75; 3]);
+        assert!(hlg.iter().all(|v| (v - 0.936).abs() < 0.03), "75% HLG is diffuse white: {hlg:?}");
     }
 
     #[test]

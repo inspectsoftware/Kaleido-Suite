@@ -4,7 +4,7 @@
 use kaleido_engine::{Codec, RateControl};
 use kaleido_suite_media::{
     export::{AudioClipSpec, ExportConfig, ExportFormat, Speed, TextClipSpec, TimelineSpec, VideoClipSpec},
-    fx::{ColorGrade, Effects, TextOverlay, Tone, Transform},
+    fx::{ColorGrade, Effects, SourceColour, TextOverlay, Tone, Transform},
 };
 use crate::doc::*;
 use serde::{Deserialize, Serialize};
@@ -312,7 +312,7 @@ pub struct History {
 
 const UNDO_STEPS: usize = 200;
 const PROJECT_FORMAT: &str = "kaleido-suite-project";
-const PROJECT_VERSION: u64 = 15;
+const PROJECT_VERSION: u64 = 16;
 
 /// One project: its media bin, timeline, playhead and export settings, in a tab of its
 /// own and kept in a file of its own.
@@ -974,6 +974,7 @@ impl SuiteProject {
             angle: None,
             tone: Tone::default(),
             nodes: Vec::new(),
+            source_colour: SourceColour::Rec709,
         };
         match lowest {
             Some(0) => self.doc.place_video(0, nested, start, true),
@@ -1055,6 +1056,7 @@ impl SuiteProject {
             angle: Some(1),
             tone: Tone::default(),
             nodes: Vec::new(),
+            source_colour: SourceColour::Rec709,
         };
         self.doc.place_video(at.index, multicam, first.timeline_start, at.index == 0);
         self.select(Selection::Video(id));
@@ -1121,6 +1123,7 @@ impl SuiteProject {
                 tone: c.tone.clone(),
                 nodes: c.nodes.clone(),
                 show_mask: None,
+                source_colour: c.source_colour,
                 effects: c.effects,
                 transform: c.transform,
                 track,
@@ -1197,6 +1200,7 @@ fn picture_of(asset: &MediaAsset, id: u64, source: Ticks, len: Ticks) -> VideoCl
         angle: None,
         tone: Tone::default(),
         nodes: Vec::new(),
+        source_colour: SourceColour::Rec709,
     }
 }
 
@@ -1623,6 +1627,7 @@ impl SuiteState {
                 tone: Tone::default(),
                 nodes: Vec::new(),
                 show_mask: None,
+                source_colour: SourceColour::Rec709,
                 audio_streams: 0,
                 speed: Speed::default(),
                 proxy: None,
@@ -1739,6 +1744,7 @@ impl SuiteState {
             tone: Tone::default(),
             nodes: Vec::new(),
             show_mask: None,
+            source_colour: SourceColour::Rec709,
             audio_streams: 1,
             speed: Speed::default(),
             proxy: None,
@@ -2145,7 +2151,9 @@ mod tests {
         st.add_asset_to_timeline(b, None);
         let second = st.project().doc.video[0].clips[1].id;
         st.project_mut().doc.video_clip_mut(second).unwrap().nodes = vec![kaleido_suite_media::fx::Node { window: Some(Default::default()), ..Default::default() }];
+        st.project_mut().doc.video_clip_mut(second).unwrap().source_colour = SourceColour::VLog;
         let spec = st.to_timeline_spec();
+        assert_eq!(spec.video_clips.iter().map(|c| c.source_colour).collect::<Vec<_>>(), [SourceColour::Rec709, SourceColour::VLog]);
         assert_eq!(spec.video_clips[1].nodes.len(), 1);
         assert_eq!(spec.video_clips[1].show_mask, None, "an export never shows a mask");
         let shown = st.project().preview_spec_showing(Some((second, 0)));
@@ -2437,7 +2445,7 @@ mod tests {
         assert_eq!(project.doc.video[0].clips[0].id, 2);
         assert_eq!(project.doc.audio.iter().map(|t| t.clips.len()).collect::<Vec<_>>(), [1, 1], "overlapping sounds get a track each");
         assert!(project.save(&folder).unwrap(), "it is written again in the new form");
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 15"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 16"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

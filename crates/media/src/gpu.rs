@@ -35,6 +35,7 @@ Texture3D look_up : register(t1);
 Texture3D node_a : register(t2);
 Texture3D node_b : register(t3);
 Texture3D node_c : register(t4);
+Texture3D source_colour : register(t5);
 SamplerState linear_clamp : register(s0);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 float node_mask(int k, float3 c, float2 uv) {
@@ -99,6 +100,7 @@ float4 sharpened(float2 uv) {
     return c;
 }
 float3 graded(float3 c, float2 uv) {
+    if (p.z > 0.0) { c = source_colour.SampleLevel(linear_clamp, saturate(c) * p.z + p.w, 0).rgb; }
     c = (c * g0.x - 0.5) * g0.y + 0.5 + g0.z;
     c.r *= g1.x;
     c.b *= g1.y;
@@ -157,6 +159,8 @@ pub struct Look<'a> {
     pub lut: Option<(&'a Path, &'a Lut)>,
     pub lut_strength: f32,
     pub nodes: [Option<NodeLook<'a>>; MAX_NODES],
+    /// The table that turns the file's colour into Rec.709 first, for log or HDR.
+    pub input: Option<(&'a Path, &'a Lut)>,
 }
 
 /// A node as the compositor applies it: its wheels and curves as a table, where its
@@ -188,6 +192,10 @@ fn node_constants(node: &NodeLook) -> [f32; 16] {
 }
 
 fn constants(matrix: [f32; 4], offset: [f32; 2], opacity: f32, step: [f32; 2], look: &Look, texel: [f32; 2], lut_size: usize) -> [f32; CONSTANTS] {
+    let input = look.input.map_or([0.0, 0.0], |(_, table)| {
+        let n = table.size.max(2) as f32;
+        [(n - 1.0) / n, 0.5 / n]
+    });
     let (g, fx) = (&look.grade, &look.effects);
     let n = lut_size.max(2) as f32;
     let blur = if fx.blur >= 0.5 { fx.blur.round().clamp(1.0, 12.0) } else { 0.0 };
@@ -195,7 +203,7 @@ fn constants(matrix: [f32; 4], offset: [f32; 2], opacity: f32, step: [f32; 2], l
     let all = [
         matrix[0], matrix[1], matrix[2], matrix[3],
         offset[0], offset[1], opacity, 0.0,
-        step[0], step[1], 0.0, 0.0,
+        step[0], step[1], input[0], input[1],
         2f32.powf(g.exposure), 1.0 + g.contrast, g.brightness * 0.5, (1.0 + g.saturation).max(0.0),
         1.0 + g.temperature * 0.18, 1.0 - g.temperature * 0.18, fx.grayscale as u8 as f32, fx.sepia as u8 as f32,
         fx.vignette, blur, fx.sharpen, if look.lut.is_some() { look.lut_strength } else { 0.0 },
@@ -393,20 +401,20 @@ impl Compositor {
         texture.ok_or_else(windows::core::Error::empty)
     }
 
-    fn draw(&self, target: &Surface, source: &ID3D11ShaderResourceView, luts: [&ID3D11ShaderResourceView; 1 + MAX_NODES], shader: &ID3D11PixelShader, blend: &ID3D11BlendState, constants: [f32; CONSTANTS], crop: [f32; 4]) {
+    fn draw(&self, target: &Surface, source: &ID3D11ShaderResourceView, luts: [&ID3D11ShaderResourceView; 2 + MAX_NODES], shader: &ID3D11PixelShader, blend: &ID3D11BlendState, constants: [f32; CONSTANTS], crop: [f32; 4]) {
         let (w, h) = (target.size.0 as f32, target.size.1 as f32);
         let scissor = windows::Win32::Foundation::RECT { left: (crop[0] * w).round() as i32, top: (crop[1] * h).round() as i32, right: (crop[2] * w).round() as i32, bottom: (crop[3] * h).round() as i32 };
         unsafe {
             let context = &self.context;
-            context.PSSetShaderResources(0, Some(&[None, None, None, None, None]));
+            context.PSSetShaderResources(0, Some(&[None, None, None, None, None, None]));
             context.OMSetRenderTargets(Some(&[target.target.clone()]), None);
             context.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: w, Height: h, MaxDepth: 1.0, ..Default::default() }]));
             context.RSSetScissorRects(Some(&[scissor]));
             context.UpdateSubresource(&self.constants, 0, None, constants.as_ptr().cast(), 0, 0);
             context.PSSetShader(shader, None);
             context.OMSetBlendState(blend, None, u32::MAX);
-            let [lut, a, b, c] = luts.map(|view| Some(view.clone()));
-            context.PSSetShaderResources(0, Some(&[Some(source.clone()), lut, a, b, c]));
+            let [lut, a, b, c, input] = luts.map(|view| Some(view.clone()));
+            context.PSSetShaderResources(0, Some(&[Some(source.clone()), lut, a, b, c, input]));
             context.Draw(4, 0);
         }
     }
@@ -431,7 +439,7 @@ impl Compositor {
                     self.sources.push(surface);
                 }
             }
-            let tables = layer.look.lut.into_iter().chain(layer.look.nodes.iter().flatten().map(|node| node.lut));
+            let tables = layer.look.lut.into_iter().chain(layer.look.input).chain(layer.look.nodes.iter().flatten().map(|node| node.lut));
             for (path, lut) in tables {
                 if !self.luts.contains_key(path) {
                     if self.luts.len() >= 48 {
@@ -463,12 +471,12 @@ impl Compositor {
         {
             unsafe { self.context.ClearRenderTargetView(a.target.as_ref(), &[0.0, 0.0, 0.0, 1.0]) };
             let (matrix, offset) = placement(bottom.width, bottom.height, a.size, &Transform::default(), true);
-            self.draw(a, &self.sources[0].view, [identity; 1 + MAX_NODES], &self.layer, &self.blends[0], constants(matrix, offset, 1.0, [0.0, 0.0], &plain, [0.0, 0.0], 2), WHOLE);
+            self.draw(a, &self.sources[0].view, [identity; 2 + MAX_NODES], &self.layer, &self.blends[0], constants(matrix, offset, 1.0, [0.0, 0.0], &plain, [0.0, 0.0], 2), WHOLE);
             for _ in 0..2 {
-                self.draw(b, &a.view, [identity; 1 + MAX_NODES], &self.blur, &self.blends[0], whole([1.0 / a.size.0 as f32, 0.0]), WHOLE);
-                self.draw(a, &b.view, [identity; 1 + MAX_NODES], &self.blur, &self.blends[0], whole([0.0, 1.0 / a.size.1 as f32]), WHOLE);
+                self.draw(b, &a.view, [identity; 2 + MAX_NODES], &self.blur, &self.blends[0], whole([1.0 / a.size.0 as f32, 0.0]), WHOLE);
+                self.draw(a, &b.view, [identity; 2 + MAX_NODES], &self.blur, &self.blends[0], whole([0.0, 1.0 / a.size.1 as f32]), WHOLE);
             }
-            self.draw(canvas, &a.view, [identity; 1 + MAX_NODES], &self.layer, &self.blends[0], whole([0.0, 0.0]), WHOLE);
+            self.draw(canvas, &a.view, [identity; 2 + MAX_NODES], &self.layer, &self.blends[0], whole([0.0, 0.0]), WHOLE);
         }
         for (i, layer) in layers.iter().enumerate() {
             let (matrix, offset) = placement(layer.width, layer.height, size, &layer.transform, false);
@@ -481,11 +489,12 @@ impl Compositor {
             let (lut_size, lut) = layer.look.lut.and_then(|(path, _)| self.luts.get(path)).map_or((2, identity), |(size, view)| (*size, view));
             let node_view = |k: usize| layer.look.nodes[k].and_then(|node| self.luts.get(node.lut.0)).map_or(identity, |(_, view)| view);
             let texel = [1.0 / layer.width.max(1) as f32, 1.0 / layer.height.max(1) as f32];
-            self.draw(canvas, &self.sources[i].view, [lut, node_view(0), node_view(1), node_view(2)], &self.layer, blend, constants(matrix, offset, layer.opacity.clamp(0.0, 1.0), [0.0, 0.0], &layer.look, texel, lut_size), layer.crop);
+            let input = layer.look.input.and_then(|(path, _)| self.luts.get(path)).map_or(identity, |(_, view)| view);
+            self.draw(canvas, &self.sources[i].view, [lut, node_view(0), node_view(1), node_view(2), input], &self.layer, blend, constants(matrix, offset, layer.opacity.clamp(0.0, 1.0), [0.0, 0.0], &layer.look, texel, lut_size), layer.crop);
         }
         let mut out = vec![0u8; size.0 * size.1 * 4];
         unsafe {
-            self.context.PSSetShaderResources(0, Some(&[None, None, None, None, None]));
+            self.context.PSSetShaderResources(0, Some(&[None, None, None, None, None, None]));
             self.context.CopyResource(staging, &canvas.texture);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
@@ -585,6 +594,21 @@ mod tests {
         assert!(near(inverted, [55, 155, 205]), "{inverted:?}");
         let half = with(Look { lut: Some((Path::new("invert.cube"), &invert)), lut_strength: 0.5, ..Look::default() });
         assert!(near(half, [128, 128, 128]), "{half:?}");
+    }
+
+    #[test]
+    fn log_footage_is_turned_into_rec709_before_the_grade() {
+        let grey = solid(16, 9, [105, 105, 105, 255]);
+        let table = crate::fx::SourceColour::SLog3.table();
+        let mut gpu = Compositor::software().unwrap();
+        let mut with = |look: Look| {
+            let layer = Layer { rgba: &grey, width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look };
+            at(&gpu.compose(std::slice::from_ref(&layer), (160, 90), Background::Black).unwrap(), 160, 80, 45)
+        };
+        let shown = with(Look { input: Some((Path::new("input:SLog3"), &table)), ..Look::default() });
+        assert!(near(shown, [125, 125, 125]), "S-Log3 grey shows as Rec.709 grey: {shown:?}");
+        let darker = with(Look { input: Some((Path::new("input:SLog3"), &table)), grade: ColorGrade { exposure: -1.0, ..ColorGrade::default() }, ..Look::default() });
+        assert!(darker[0] < 100, "the grade comes after: {darker:?}");
     }
 
     #[test]

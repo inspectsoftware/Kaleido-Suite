@@ -3,7 +3,7 @@
 //! overlap, and the main track (V1) is magnetic: its clips follow one another from
 //! the start with no gaps.
 use kaleido_suite_media::{
-    fx::{Background, ColorGrade, Effects, Node, TextOverlay, Tone, Transform},
+    fx::{Background, ColorGrade, Effects, Node, SourceColour, TextOverlay, Tone, Transform},
     motion::{Ease, Key, SpeedCurve, TransitionKind, source_offset, transform_at},
 };
 use serde::{Deserialize, Serialize};
@@ -164,6 +164,9 @@ pub struct VideoClip {
     /// The colour nodes after `tone`, each where its qualifier and window let it.
     #[serde(default)]
     pub nodes: Vec<Node>,
+    /// How its file holds its colour, turned into Rec.709 before the grade.
+    #[serde(default)]
+    pub source_colour: SourceColour,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -1522,6 +1525,7 @@ mod tests {
             angle: None,
             tone: Tone::default(),
             nodes: Vec::new(),
+            source_colour: SourceColour::Rec709,
         }
     }
 

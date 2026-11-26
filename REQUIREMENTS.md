@@ -161,7 +161,11 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [x] Tracking a window to what it covers: from the playhead forwards and back
       through the clip, by matching its patch frame to frame; tracking again or
       stopping it at any time
-- [ ] HDR and colour management (ACES or OCIO)
+- [x] Source colour: Sony S-Log3, Panasonic V-Log, ARRI LogC3, HDR PQ and HLG
+      clips turned into Rec.709 before the grade, highlights rolled off
+- [ ] HDR delivery (Rec.2100 PQ or HLG in 10 bits): needs a 10-bit encoder in the
+      engine
+- [ ] ACES or OCIO configurations
 - [x] Effects: grayscale, sepia, vignette, blur, sharpen, fade in, fade out, and reset
 - [x] Text: the words, font, size, colour, bold, left, centre or right, position,
       opacity, a box behind it, an outline of any width and colour, and a shadow

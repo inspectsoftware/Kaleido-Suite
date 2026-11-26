@@ -2,7 +2,7 @@
 //! Composites video/photo clips, color grades, effects, text overlays, and mixed
 //! audio tracks into MP4, MOV, PNG, JPG, or WAV.
 use crate::{
-    fx::{Background, ColorGrade, Effects, Lut, MAX_NODES, Node, TextOverlay, Tone, Transform, composite_text, load_photo},
+    fx::{Background, ColorGrade, Effects, Lut, MAX_NODES, Node, SourceColour, TextOverlay, Tone, Transform, composite_text, load_photo},
     gpu::{Compositor, Layer, Look, NodeLook},
     loudness::{gain_to, measure},
     mix::{SoundCache, mix, voices},
@@ -101,6 +101,8 @@ pub struct VideoClipSpec {
     pub nodes: Vec<Node>,
     /// The node whose mask to draw instead of the picture, in the preview.
     pub show_mask: Option<usize>,
+    /// How the file holds its colour.
+    pub source_colour: SourceColour,
     /// How many sound tracks its file has; its sound plays them all.
     pub audio_streams: usize,
     pub speed: Speed,
@@ -272,6 +274,7 @@ pub struct Renderer {
     photos: HashMap<PathBuf, Option<(usize, usize, Vec<u8>)>>,
     luts: HashMap<PathBuf, Option<Lut>>,
     toned: HashMap<u64, (PathBuf, Lut)>,
+    inputs: HashMap<SourceColour, (PathBuf, Lut)>,
     gpu: Option<Compositor>,
 }
 
@@ -344,13 +347,16 @@ impl Renderer {
             transform.x += shape.shift;
             let opacity = transform.opacity * clip.effects.fade_at(local_t, clip.duration) * shape.opacity;
             let source = clip.source_start + clip.speed.offset(local_t, clip.duration);
+            if clip.source_colour != SourceColour::Rec709 {
+                self.inputs.entry(clip.source_colour).or_insert_with(|| (PathBuf::from(format!("input:{:?}", clip.source_colour)), clip.source_colour.table()));
+            }
             pictures.push((w, h, rgba, transform, opacity, shape.crop, clip, primary, nodes, source));
         }
         let gpu = match &mut self.gpu {
             Some(gpu) => gpu,
             None => self.gpu.insert(Compositor::new().map_err(|e| format!("Direct3D could not start: {}", e.message()))?),
         };
-        let (luts, toned) = (&self.luts, &self.toned);
+        let (luts, toned, inputs) = (&self.luts, &self.toned, &self.inputs);
         let layers: Vec<Layer> = pictures
             .iter()
             .map(|(w, h, rgba, transform, opacity, crop, clip, primary, nodes, source)| {
@@ -362,7 +368,8 @@ impl Renderer {
                     let node = &clip.nodes[*index];
                     node_looks[slot] = toned.get(key).map(|(key, lut)| NodeLook { lut: (key.as_path(), lut), qualifier: node.qualifier, window: node.window_at(*source), parallel: node.parallel, show_mask: clip.show_mask == Some(*index) });
                 }
-                let look = Look { grade: clip.grade, effects: clip.effects, lut, lut_strength: strength, nodes: node_looks };
+                let input = inputs.get(&clip.source_colour).map(|(key, table)| (key.as_path(), table));
+                let look = Look { grade: clip.grade, effects: clip.effects, lut, lut_strength: strength, nodes: node_looks, input };
                 Layer { rgba, width: *w, height: *h, transform: *transform, opacity: *opacity, crop: *crop, look }
             })
             .collect();
@@ -512,6 +519,7 @@ mod tests {
             tone: Tone::default(),
             nodes: Vec::new(),
             show_mask: None,
+            source_colour: SourceColour::Rec709,
             audio_streams: 1,
             speed: Speed::default(),
             proxy: None,
@@ -553,6 +561,7 @@ mod tests {
             tone: Tone::default(),
             nodes: Vec::new(),
             show_mask: None,
+            source_colour: SourceColour::Rec709,
             audio_streams: 1,
             speed: Speed::default(),
             proxy: None,

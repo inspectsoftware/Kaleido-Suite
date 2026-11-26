@@ -332,7 +332,14 @@ every codec.
    at the frame it draws to where the window was placed. The sliders still move the
    whole window, path and all, so a track never has to be redone to nudge it, and a
    clip's speed or trim changes nothing because the path is in source time.
-27. **The installer has no `AppMutex`.** The updater runs the setup with
+27. **Colour management is a table before the grade.** A clip's source colour (a
+   camera log or HDR) is decoded to scene light, its gamut taken to Rec.709, the
+   highlights above 0.6 rolled off toward white, and the result encoded with a 2.4
+   gamma; all of that is a 65-point table the shader applies first, so the grade
+   and the nodes work on Rec.709 as they always did. Frames still come from Windows
+   in 8 bits, so HDR sources band more than they would in 10; delivering HDR waits
+   for a 10-bit encoder in the engine.
+28. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

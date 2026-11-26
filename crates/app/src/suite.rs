@@ -15,7 +15,7 @@ use kaleido_suite_media::{
     export::{
         ExportConfig, TimelineSpec, Renderer, export_still_frame, export_timeline, mix_timeline_audio_cached,
     },
-    fx::{Background, Blend, ColorGrade, Curve, Effects, FILTERS, FONTS, MAX_NODES, Node, Qualifier, TextAlign, TextMotion, Tone, Transform, Window, WindowShape, load_photo},
+    fx::{Background, Blend, ColorGrade, Curve, Effects, FILTERS, FONTS, MAX_NODES, Node, Qualifier, SourceColour, TextAlign, TextMotion, Tone, Transform, Window, WindowShape, load_photo},
     motion::{Ease, SpeedCurve, TransitionKind},
     beats::beats,
     loudness::{Loudness, measure},
@@ -1938,6 +1938,12 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
                 }
             }
         } else {
+            let spaces = SourceColour::ALL.map(SourceColour::name);
+            let at = SourceColour::ALL.iter().position(|c| *c == clip.source_colour).unwrap_or(0);
+            if let Some(pick) = choice_row(ui, "cc-source", "Source colour", &spaces, at) {
+                clip.source_colour = SourceColour::ALL[pick];
+                dirty = true;
+            }
             let names: Vec<&str> = FILTERS.iter().map(|f| f.0).chain(["Custom"]).collect();
             let fx = &clip.effects;
             let current = FILTERS.iter().position(|f| f.1 == clip.grade && f.2 == fx.grayscale && f.3 == fx.sepia && f.4 == fx.vignette).unwrap_or(FILTERS.len());
