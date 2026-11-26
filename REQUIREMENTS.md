@@ -166,6 +166,12 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [ ] HDR delivery (Rec.2100 PQ or HLG in 10 bits): needs a 10-bit encoder in the
       engine
 - [ ] ACES or OCIO configurations
+- [x] Keying: green or blue screen, any other colour, or the dark (or bright) parts,
+      with tolerance, softness and spill removal; what is kept can be shown in grey
+- [x] Masks: a layer shown only inside (or outside) a circle or rectangle, placed,
+      sized, turned and soft-edged
+- [ ] Compositing as a graph of nodes (Fusion's way): layers, keys, masks and blends
+      are a fixed stack per clip for now
 - [x] Effects: grayscale, sepia, vignette, blur, sharpen, fade in, fade out, and reset
 - [x] Text: the words, font, size, colour, bold, left, centre or right, position,
       opacity, a box behind it, an outline of any width and colour, and a shadow

@@ -2,7 +2,7 @@
 //! Composites video/photo clips, color grades, effects, text overlays, and mixed
 //! audio tracks into MP4, MOV, PNG, JPG, or WAV.
 use crate::{
-    fx::{Background, ColorGrade, Effects, Lut, MAX_NODES, Node, SourceColour, TextOverlay, Tone, Transform, composite_text, load_photo},
+    fx::{Background, ColorGrade, Effects, Keyer, Lut, MAX_NODES, Node, SourceColour, TextOverlay, Tone, Transform, Window, composite_text, load_photo},
     gpu::{Compositor, Layer, Look, NodeLook},
     loudness::{gain_to, measure},
     mix::{SoundCache, mix, voices},
@@ -103,6 +103,11 @@ pub struct VideoClipSpec {
     pub show_mask: Option<usize>,
     /// How the file holds its colour.
     pub source_colour: SourceColour,
+    pub keyer: Option<Keyer>,
+    /// The shape the clip shows inside (or outside) of.
+    pub matte: Option<Window>,
+    /// Draws what the keyer and the matte leave, in grey, in the preview.
+    pub show_matte: bool,
     /// How many sound tracks its file has; its sound plays them all.
     pub audio_streams: usize,
     pub speed: Speed,
@@ -369,7 +374,7 @@ impl Renderer {
                     node_looks[slot] = toned.get(key).map(|(key, lut)| NodeLook { lut: (key.as_path(), lut), qualifier: node.qualifier, window: node.window_at(*source), parallel: node.parallel, show_mask: clip.show_mask == Some(*index) });
                 }
                 let input = inputs.get(&clip.source_colour).map(|(key, table)| (key.as_path(), table));
-                let look = Look { grade: clip.grade, effects: clip.effects, lut, lut_strength: strength, nodes: node_looks, input };
+                let look = Look { grade: clip.grade, effects: clip.effects, lut, lut_strength: strength, nodes: node_looks, input, keyer: clip.keyer, matte: clip.matte, show_matte: clip.show_matte };
                 Layer { rgba, width: *w, height: *h, transform: *transform, opacity: *opacity, crop: *crop, look }
             })
             .collect();
@@ -520,6 +525,9 @@ mod tests {
             nodes: Vec::new(),
             show_mask: None,
             source_colour: SourceColour::Rec709,
+            keyer: None,
+            matte: None,
+            show_matte: false,
             audio_streams: 1,
             speed: Speed::default(),
             proxy: None,
@@ -562,6 +570,9 @@ mod tests {
             nodes: Vec::new(),
             show_mask: None,
             source_colour: SourceColour::Rec709,
+            keyer: None,
+            matte: None,
+            show_matte: false,
             audio_streams: 1,
             speed: Speed::default(),
             proxy: None,

@@ -1,7 +1,7 @@
 //! The compositor: a timeline's layers drawn on the GPU through Direct3D 11, each placed,
 //! scaled, turned, faded and blended onto a canvas, over a black, white or blurred
 //! background, and read back as RGBA. The preview and the export both draw with it.
-use crate::fx::{Background, Blend, ColorGrade, Effects, Lut, MAX_NODES, Qualifier, Transform, Window, WindowShape};
+use crate::fx::{Background, Blend, ColorGrade, Effects, KeyKind, Keyer, Lut, MAX_NODES, Qualifier, Transform, Window, WindowShape};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -21,7 +21,7 @@ use windows::{
 };
 
 const SHADERS: &str = r"
-cbuffer Layer : register(b0) { float4 m; float4 o; float4 p; float4 g0; float4 g1; float4 g2; float4 g3; float4 nodes[12]; };
+cbuffer Layer : register(b0) { float4 m; float4 o; float4 p; float4 g0; float4 g1; float4 g2; float4 g3; float4 nodes[12]; float4 k[4]; };
 struct Vertex { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 Vertex vs(uint id : SV_VertexID) {
     float2 c = float2((id & 1) ? 1.0 : -1.0, (id & 2) ? -1.0 : 1.0);
@@ -121,9 +121,37 @@ float3 graded(float3 c, float2 uv) {
     }
     return saturate(c);
 }
+float keyed(inout float3 c, float2 uv) {
+    uint flags = (uint)k[1].y;
+    float matte = 1.0;
+    float luma = dot(c, LUMA);
+    if (flags & 1) {
+        float2 cc = float2((c.b - luma) / 1.8556, (c.r - luma) / 1.5748);
+        matte = smoothstep(k[0].z, k[0].z + max(k[0].w, 1e-3), distance(cc, k[0].xy));
+        float2 toward = k[0].xy / max(length(k[0].xy), 1e-5);
+        cc -= toward * max(dot(cc, toward), 0.0) * k[1].x;
+        float r = luma + 1.5748 * cc.y, b = luma + 1.8556 * cc.x;
+        c = float3(r, (luma - 0.2126 * r - 0.0722 * b) / 0.7152, b);
+    }
+    if (flags & 2) {
+        matte = smoothstep(k[0].z - max(k[0].w, 1e-3), k[0].z, luma);
+        if (flags & 4) { matte = 1.0 - matte; }
+    }
+    if (flags & 8) {
+        float2 q = uv - k[2].xy;
+        float s = sin(k[3].x), co = cos(k[3].x);
+        q = float2(q.x * co + q.y * s, -q.x * s + q.y * co) / max(k[2].zw, 1e-3);
+        float d = (flags & 16) ? max(abs(q.x), abs(q.y)) : length(q);
+        float inside = 1.0 - smoothstep(1.0 - k[3].y, 1.0 + 1e-3, d);
+        matte *= (flags & 32) ? 1.0 - inside : inside;
+    }
+    return matte;
+}
 float4 layer(Vertex v) : SV_Target {
     float4 c = sharpened(v.uv);
-    float a = c.a * o.z;
+    float matte = keyed(c.rgb, v.uv);
+    if ((uint)k[1].y & 64) { return float4(matte, matte, matte, 1.0) * o.z; }
+    float a = c.a * o.z * matte;
     return float4(graded(c.rgb, v.uv) * a, a);
 }
 float4 blur(Vertex v) : SV_Target {
@@ -161,6 +189,11 @@ pub struct Look<'a> {
     pub nodes: [Option<NodeLook<'a>>; MAX_NODES],
     /// The table that turns the file's colour into Rec.709 first, for log or HDR.
     pub input: Option<(&'a Path, &'a Lut)>,
+    pub keyer: Option<Keyer>,
+    /// The shape the layer shows inside (or outside) of.
+    pub matte: Option<Window>,
+    /// Draws what the keyer and the matte leave, in grey, instead of the layer.
+    pub show_matte: bool,
 }
 
 /// A node as the compositor applies it: its wheels and curves as a table, where its
@@ -174,7 +207,27 @@ pub struct NodeLook<'a> {
     pub show_mask: bool,
 }
 
-const CONSTANTS: usize = 76;
+const CONSTANTS: usize = 92;
+
+fn key_constants(look: &Look) -> [f32; 16] {
+    let key = look.keyer.unwrap_or_default();
+    let matte = look.matte.unwrap_or_default();
+    let kind = match look.keyer.map(|k| k.kind) {
+        Some(KeyKind::Chroma) => 1,
+        Some(KeyKind::Luma) => 2 | (key.invert as u32) << 2,
+        None => 0,
+    };
+    let flags = kind | (look.matte.is_some() as u32) << 3 | ((matte.shape == WindowShape::Rectangle) as u32) << 4 | (matte.invert as u32) << 5 | (look.show_matte as u32) << 6;
+    let [cb, cr] = key.chroma();
+    #[rustfmt::skip]
+    let all = [
+        cb, cr, key.tolerance, key.soft,
+        key.spill, flags as f32, 0.0, 0.0,
+        matte.x, matte.y, matte.width, matte.height,
+        matte.rotation.to_radians(), matte.soft.clamp(0.0, 1.0), 0.0, 0.0,
+    ];
+    all
+}
 
 fn node_constants(node: &NodeLook) -> [f32; 16] {
     let q = node.qualifier.unwrap_or_default();
@@ -216,6 +269,7 @@ fn constants(matrix: [f32; 4], offset: [f32; 2], opacity: f32, step: [f32; 2], l
             out[28 + k * 16..][..16].copy_from_slice(&node_constants(node));
         }
     }
+    out[76..].copy_from_slice(&key_constants(look));
     out
 }
 
@@ -594,6 +648,35 @@ mod tests {
         assert!(near(inverted, [55, 155, 205]), "{inverted:?}");
         let half = with(Look { lut: Some((Path::new("invert.cube"), &invert)), lut_strength: 0.5, ..Look::default() });
         assert!(near(half, [128, 128, 128]), "{half:?}");
+    }
+
+    #[test]
+    fn a_keyed_layer_lets_the_one_under_it_through() {
+        let red = solid(16, 9, [220, 30, 30, 255]);
+        let mut screen = solid(16, 9, [26, 191, 51, 255]);
+        for y in 0..9 {
+            screen[(y * 16 + 15) * 4..][..3].copy_from_slice(&[230, 200, 170]);
+        }
+        let mut gpu = Compositor::software().unwrap();
+        let mut over = |look: Look| {
+            let under = Layer { rgba: &red, width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look: Look::default() };
+            let top = Layer { rgba: &screen, width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look };
+            let pixels = gpu.compose(&[under, top], (160, 90), Background::Black).unwrap();
+            (at(&pixels, 160, 80, 45), at(&pixels, 160, 157, 45))
+        };
+        let green = Keyer::default();
+        let (keyed, skin) = over(Look { keyer: Some(green), ..Look::default() });
+        assert!(near(keyed, [220, 30, 30]), "the green is gone: {keyed:?}");
+        assert!(near(skin, [230, 200, 170]), "the rest stays: {skin:?}");
+        assert!(green.matte([26.0 / 255.0, 191.0 / 255.0, 51.0 / 255.0]) < 0.01 && green.matte([0.9, 0.78, 0.67]) > 0.99);
+        let (shown, _) = over(Look { keyer: Some(green), show_matte: true, ..Look::default() });
+        assert!(near(shown, [0, 0, 0]), "the matte is black where keyed: {shown:?}");
+        let ring = Window { width: 0.1, height: 0.1, soft: 0.0, invert: true, ..Window::default() };
+        let (middle, edge) = over(Look { matte: Some(ring), ..Look::default() });
+        assert!(near(middle, [220, 30, 30]) && near(edge, [230, 200, 170]), "an inverted matte cuts the middle out: {middle:?} {edge:?}");
+        let dark = Keyer { kind: KeyKind::Luma, tolerance: 0.65, soft: 0.05, ..Keyer::default() };
+        let (middle, edge) = over(Look { keyer: Some(dark), ..Look::default() });
+        assert!(near(middle, [220, 30, 30]) && near(edge, [230, 200, 170]), "a luma key drops the dark: {middle:?} {edge:?}");
     }
 
     #[test]

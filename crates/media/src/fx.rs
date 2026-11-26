@@ -407,6 +407,64 @@ impl SourceColour {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum KeyKind {
+    #[default]
+    Chroma,
+    Luma,
+}
+
+/// What a layer leaves out so the layers under it show: for `Chroma`, colours within
+/// `tolerance` of `colour` (in Rec.709 chroma), with what is left of that colour
+/// spilled onto the rest taken back by `spill`; for `Luma`, what is darker than
+/// `tolerance` (or lighter, with `invert`). The edge fades over `soft`.
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Keyer {
+    pub kind: KeyKind,
+    pub colour: [f32; 3],
+    pub tolerance: f32,
+    pub soft: f32,
+    pub spill: f32,
+    pub invert: bool,
+}
+
+impl Default for Keyer {
+    fn default() -> Self {
+        Self { kind: KeyKind::Chroma, colour: [0.1, 0.75, 0.2], tolerance: 0.12, soft: 0.08, spill: 0.6, invert: false }
+    }
+}
+
+fn chroma(c: [f32; 3]) -> [f32; 2] {
+    let luma = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    [(c[2] - luma) / 1.8556, (c[0] - luma) / 1.5748]
+}
+
+impl Keyer {
+    /// How much of `c` stays, from 0 (keyed out) to 1, as the shader works it out.
+    pub fn matte(&self, c: [f32; 3]) -> f32 {
+        let smooth = |lo: f32, hi: f32, x: f32| {
+            let t = ((x - lo) / (hi - lo).max(1e-6)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        match self.kind {
+            KeyKind::Chroma => {
+                let (a, b) = (chroma(c), chroma(self.colour));
+                smooth(self.tolerance, self.tolerance + self.soft.max(1e-3), ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt())
+            }
+            KeyKind::Luma => {
+                let kept = smooth(self.tolerance - self.soft.max(1e-3), self.tolerance, 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]);
+                if self.invert { 1.0 - kept } else { kept }
+            }
+        }
+    }
+
+    /// The key colour's chroma, for the shader.
+    pub fn chroma(&self) -> [f32; 2] {
+        chroma(self.colour)
+    }
+}
+
 /// How many nodes a clip can have after its own grade.
 pub const MAX_NODES: usize = 3;
 

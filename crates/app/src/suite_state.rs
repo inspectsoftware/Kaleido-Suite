@@ -312,7 +312,7 @@ pub struct History {
 
 const UNDO_STEPS: usize = 200;
 const PROJECT_FORMAT: &str = "kaleido-suite-project";
-const PROJECT_VERSION: u64 = 16;
+const PROJECT_VERSION: u64 = 17;
 
 /// One project: its media bin, timeline, playhead and export settings, in a tab of its
 /// own and kept in a file of its own.
@@ -830,12 +830,16 @@ impl SuiteProject {
 
     /// The preview's timeline, with the mask of node `mask.1` of clip `mask.0` drawn in
     /// place of its picture.
-    pub fn preview_spec_showing(&self, mask: Option<(u64, usize)>) -> TimelineSpec {
+    pub fn preview_spec_showing(&self, mask: Option<(u64, usize)>, matte: Option<u64>) -> TimelineSpec {
         let mut spec = self.preview_spec();
+        let place = |id: u64| self.doc.video.iter().filter(|t| !t.hidden).flat_map(|t| &t.clips).position(|c| c.id == id);
         if let Some((id, node)) = mask
-            && let Some(i) = self.doc.video.iter().filter(|t| !t.hidden).flat_map(|t| &t.clips).position(|c| c.id == id)
+            && let Some(i) = place(id)
         {
             spec.video_clips[i].show_mask = Some(node);
+        }
+        if let Some(i) = matte.and_then(place) {
+            spec.video_clips[i].show_matte = true;
         }
         spec
     }
@@ -975,6 +979,8 @@ impl SuiteProject {
             tone: Tone::default(),
             nodes: Vec::new(),
             source_colour: SourceColour::Rec709,
+            keyer: None,
+            matte: None,
         };
         match lowest {
             Some(0) => self.doc.place_video(0, nested, start, true),
@@ -1057,6 +1063,8 @@ impl SuiteProject {
             tone: Tone::default(),
             nodes: Vec::new(),
             source_colour: SourceColour::Rec709,
+            keyer: None,
+            matte: None,
         };
         self.doc.place_video(at.index, multicam, first.timeline_start, at.index == 0);
         self.select(Selection::Video(id));
@@ -1124,6 +1132,9 @@ impl SuiteProject {
                 nodes: c.nodes.clone(),
                 show_mask: None,
                 source_colour: c.source_colour,
+                keyer: c.keyer,
+                matte: c.matte,
+                show_matte: false,
                 effects: c.effects,
                 transform: c.transform,
                 track,
@@ -1201,6 +1212,8 @@ fn picture_of(asset: &MediaAsset, id: u64, source: Ticks, len: Ticks) -> VideoCl
         tone: Tone::default(),
         nodes: Vec::new(),
         source_colour: SourceColour::Rec709,
+        keyer: None,
+        matte: None,
     }
 }
 
@@ -1328,6 +1341,8 @@ pub struct SuiteState {
     pub waveforms: HashMap<(PathBuf, usize), std::sync::Arc<[f32]>>,
     /// The colour node whose mask the preview shows, by clip and node.
     pub mask_shown: Option<(u64, usize)>,
+    /// The clip whose key and matte the preview shows in grey.
+    pub matte_shown: Option<u64>,
     /// The colour node the inspector shows: 0 for the clip's own grade, then its nodes.
     pub grade_node: usize,
     pub renaming: Option<usize>,
@@ -1380,6 +1395,7 @@ impl SuiteState {
             waveforms: HashMap::new(),
             mask_shown: None,
             grade_node: 0,
+            matte_shown: None,
             renaming: None,
             projects_list: None,
             export_open: false,
@@ -1628,6 +1644,9 @@ impl SuiteState {
                 nodes: Vec::new(),
                 show_mask: None,
                 source_colour: SourceColour::Rec709,
+                keyer: None,
+                matte: None,
+                show_matte: false,
                 audio_streams: 0,
                 speed: Speed::default(),
                 proxy: None,
@@ -1745,6 +1764,9 @@ impl SuiteState {
             nodes: Vec::new(),
             show_mask: None,
             source_colour: SourceColour::Rec709,
+            keyer: None,
+            matte: None,
+            show_matte: false,
             audio_streams: 1,
             speed: Speed::default(),
             proxy: None,
@@ -2156,8 +2178,12 @@ mod tests {
         assert_eq!(spec.video_clips.iter().map(|c| c.source_colour).collect::<Vec<_>>(), [SourceColour::Rec709, SourceColour::VLog]);
         assert_eq!(spec.video_clips[1].nodes.len(), 1);
         assert_eq!(spec.video_clips[1].show_mask, None, "an export never shows a mask");
-        let shown = st.project().preview_spec_showing(Some((second, 0)));
+        let shown = st.project().preview_spec_showing(Some((second, 0)), None);
         assert_eq!(shown.video_clips.iter().map(|c| c.show_mask).collect::<Vec<_>>(), [None, Some(0)]);
+        st.project_mut().doc.video_clip_mut(second).unwrap().keyer = Some(Default::default());
+        let shown = st.project().preview_spec_showing(None, Some(second));
+        assert_eq!(shown.video_clips.iter().map(|c| (c.keyer.is_some(), c.show_matte)).collect::<Vec<_>>(), [(false, false), (true, true)]);
+        assert!(!st.to_timeline_spec().video_clips[1].show_matte);
     }
 
     #[test]
@@ -2445,7 +2471,7 @@ mod tests {
         assert_eq!(project.doc.video[0].clips[0].id, 2);
         assert_eq!(project.doc.audio.iter().map(|t| t.clips.len()).collect::<Vec<_>>(), [1, 1], "overlapping sounds get a track each");
         assert!(project.save(&folder).unwrap(), "it is written again in the new form");
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 16"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 17"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

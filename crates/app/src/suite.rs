@@ -15,7 +15,7 @@ use kaleido_suite_media::{
     export::{
         ExportConfig, TimelineSpec, Renderer, export_still_frame, export_timeline, mix_timeline_audio_cached,
     },
-    fx::{Background, Blend, ColorGrade, Curve, Effects, FILTERS, FONTS, MAX_NODES, Node, Qualifier, SourceColour, TextAlign, TextMotion, Tone, Transform, Window, WindowShape, load_photo},
+    fx::{Background, Blend, ColorGrade, Curve, Effects, FILTERS, FONTS, KeyKind, Keyer, MAX_NODES, Node, Qualifier, SourceColour, TextAlign, TextMotion, Tone, Transform, Window, WindowShape, load_photo},
     motion::{Ease, SpeedCurve, TransitionKind},
     beats::beats,
     loudness::{Loudness, measure},
@@ -488,7 +488,8 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
         let fit = 800.0 / w.max(h) as f32;
         let selected = s.suite.project().selected();
         let mask = s.suite.mask_shown.filter(|(id, _)| selected == Some(Selection::Video(*id)));
-        let (timeline, t) = s.suite.source_spec().unwrap_or_else(|| (s.suite.project().preview_spec_showing(mask), secs(s.suite.project().playhead)));
+        let matte = s.suite.matte_shown.filter(|id| selected == Some(Selection::Video(*id)));
+        let (timeline, t) = s.suite.source_spec().unwrap_or_else(|| (s.suite.project().preview_spec_showing(mask, matte), secs(s.suite.project().playhead)));
         let _ = worker.tx.send(SuiteAsk::RenderPreview {
             t,
             exact: s.suite.preview_exact,
@@ -1742,19 +1743,7 @@ fn node_rows(ui: &mut Ui, clip: &mut crate::doc::VideoClip, picked: &mut usize, 
         dirty = true;
     }
     if let Some(w) = &mut node.window {
-        let shapes = [WindowShape::Circle, WindowShape::Rectangle];
-        let at = shapes.iter().position(|s| *s == w.shape).unwrap_or(0);
-        if let Some(pick) = choice_row(ui, "nd-shape", "Shape", &["Circle", "Rectangle"], at) {
-            w.shape = shapes[pick];
-            dirty = true;
-        }
-        dirty |= slider_row(ui, "nd-x", "Across", &mut w.x, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
-        dirty |= slider_row(ui, "nd-y", "Down", &mut w.y, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
-        dirty |= slider_row(ui, "nd-w", "Width", &mut w.width, 0.02, 1.0, |v| format!("{:.0}%", v * 200.0));
-        dirty |= slider_row(ui, "nd-h", "Height", &mut w.height, 0.02, 1.0, |v| format!("{:.0}%", v * 200.0));
-        dirty |= slider_row(ui, "nd-turn", "Rotation", &mut w.rotation, -180.0, 180.0, |v| format!("{v:+.0}°"));
-        dirty |= slider_row(ui, "nd-edge", "Soft edge", &mut w.soft, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
-        dirty |= toggle_row(ui, "nd-invert", "Outside it instead", &mut w.invert);
+        dirty |= window_rows(ui, "nd", w);
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
         let mut buttons = Row(row);
         let label = if node.tracked.is_empty() { "Track it through the clip" } else { "Track again" };
@@ -1767,6 +1756,80 @@ fn node_rows(ui: &mut Ui, clip: &mut crate::doc::VideoClip, picked: &mut usize, 
         }
     }
     dirty | tone_rows(ui, &mut node.tone)
+}
+
+/// A window's or a matte's shape, place, size, turn, edge and side.
+fn window_rows(ui: &mut Ui, salt: &'static str, w: &mut Window) -> bool {
+    let mut dirty = false;
+    let shapes = [WindowShape::Circle, WindowShape::Rectangle];
+    let at = shapes.iter().position(|s| *s == w.shape).unwrap_or(0);
+    if let Some(pick) = choice_row(ui, (salt, "shape"), "Shape", &["Circle", "Rectangle"], at) {
+        w.shape = shapes[pick];
+        dirty = true;
+    }
+    dirty |= slider_row(ui, (salt, "x"), "Across", &mut w.x, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
+    dirty |= slider_row(ui, (salt, "y"), "Down", &mut w.y, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
+    dirty |= slider_row(ui, (salt, "w"), "Width", &mut w.width, 0.02, 1.0, |v| format!("{:.0}%", v * 200.0));
+    dirty |= slider_row(ui, (salt, "h"), "Height", &mut w.height, 0.02, 1.0, |v| format!("{:.0}%", v * 200.0));
+    dirty |= slider_row(ui, (salt, "turn"), "Rotation", &mut w.rotation, -180.0, 180.0, |v| format!("{v:+.0}°"));
+    dirty |= slider_row(ui, (salt, "edge"), "Soft edge", &mut w.soft, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
+    dirty |= toggle_row(ui, (salt, "invert"), "Outside it instead", &mut w.invert);
+    dirty
+}
+
+/// The keyer and the matte of a layer, and whether the viewer shows what they leave.
+fn key_rows(ui: &mut Ui, clip: &mut crate::doc::VideoClip, matte_shown: &mut Option<u64>) -> bool {
+    let mut dirty = false;
+    ui.add_space(6.0);
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    ui.painter().text(row.left_center(), Align2::LEFT_CENTER, "Compositing", f(12.0), DIM);
+    const SCREENS: [(&str, [f32; 3]); 2] = [("Green screen", [0.1, 0.75, 0.2]), ("Blue screen", [0.1, 0.2, 0.8])];
+    let kinds = ["No key", "Green screen", "Blue screen", "Other colour", "Dark parts (luma)"];
+    let at = match clip.keyer {
+        None => 0,
+        Some(k) if k.kind == KeyKind::Luma => 4,
+        Some(k) => SCREENS.iter().position(|(_, c)| *c == k.colour).map_or(3, |i| i + 1),
+    };
+    if let Some(pick) = choice_row(ui, "ky-kind", "Key", &kinds, at) {
+        clip.keyer = match pick {
+            0 => None,
+            1 | 2 => Some(Keyer { kind: KeyKind::Chroma, colour: SCREENS[pick - 1].1, ..clip.keyer.unwrap_or_default() }),
+            3 => Some(Keyer { kind: KeyKind::Chroma, colour: [0.8, 0.2, 0.8], ..clip.keyer.unwrap_or_default() }),
+            _ => Some(Keyer { kind: KeyKind::Luma, tolerance: 0.2, ..Keyer::default() }),
+        };
+        dirty = true;
+    }
+    if let Some(key) = &mut clip.keyer {
+        if key.kind == KeyKind::Chroma {
+            if at == 3 {
+                for (i, name) in ["Red", "Green", "Blue"].into_iter().enumerate() {
+                    dirty |= slider_row(ui, ("ky-colour", i), name, &mut key.colour[i], 0.0, 1.0, |v| format!("{:.0}", v * 255.0));
+                }
+            }
+            dirty |= slider_row(ui, "ky-tolerance", "Tolerance", &mut key.tolerance, 0.0, 0.5, |v| format!("{:.0}%", v * 200.0));
+            dirty |= slider_row(ui, "ky-soft", "Softness", &mut key.soft, 0.0, 0.3, |v| format!("{:.0}%", v * 100.0 / 0.3));
+            dirty |= slider_row(ui, "ky-spill", "Spill removal", &mut key.spill, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
+        } else {
+            dirty |= slider_row(ui, "ky-tolerance", "Threshold", &mut key.tolerance, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
+            dirty |= slider_row(ui, "ky-soft", "Softness", &mut key.soft, 0.0, 0.3, |v| format!("{:.0}%", v * 100.0 / 0.3));
+            dirty |= toggle_row(ui, "ky-invert", "Drop the bright parts instead", &mut key.invert);
+        }
+    }
+    let mut masked = clip.matte.is_some();
+    if toggle_row(ui, "mt-on", "Mask: show only a shape", &mut masked) {
+        clip.matte = masked.then(Window::default);
+        dirty = true;
+    }
+    if let Some(matte) = &mut clip.matte {
+        dirty |= window_rows(ui, "mt", matte);
+    }
+    if clip.keyer.is_some() || clip.matte.is_some() {
+        let mut showing = *matte_shown == Some(clip.id);
+        if toggle_row(ui, "ky-show", "Show what is kept, in grey", &mut showing) {
+            *matte_shown = showing.then_some(clip.id);
+        }
+    }
+    dirty
 }
 
 /// The wheels and the curves of a clip's grade, with a reset for both.
@@ -1827,6 +1890,7 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     let angles = s.suite.project().angles(id);
     let mut mask_shown = s.suite.mask_shown;
     let mut grade_node = s.suite.grade_node;
+    let mut matte_shown = s.suite.matte_shown;
     let mut want_track = None;
 
     let tab = s.suite.project().inspector_tab;
@@ -1905,6 +1969,7 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
             if *place != shown {
                 clip.set_transform_at(source, *place);
             }
+            dirty |= key_rows(ui, clip, &mut matte_shown);
             let (br, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
             if button(ui, br, "ly-reset", "", "Reset layer", false, Kind::Ghost).clicked() {
                 clip.transform = Transform::default();
@@ -2019,6 +2084,10 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
         s.suite.set_pace(Selection::Video(id), pace);
     }
     s.suite.grade_node = grade_node;
+    if matte_shown != s.suite.matte_shown {
+        s.suite.matte_shown = matte_shown;
+        s.suite.mark_dirty();
+    }
     if mask_shown != s.suite.mask_shown {
         s.suite.mask_shown = mask_shown;
         s.suite.mark_dirty();

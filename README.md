@@ -35,6 +35,8 @@ Library, which gains an "Open in Kaleido Suite" button in its next release.
   RGB curves, and up to three colour nodes limited by a qualifier or a window that
   can track what it covers, and log or HDR footage (S-Log3, V-Log, LogC3, PQ, HLG)
   brought into Rec.709, all on the graphics card.
+- **Compositing.** Green and blue screen keys with spill removal, luma keys, and
+  shape masks on any layer, over the tracks under it.
 - **Effects.** Grayscale, sepia, vignette, blur, sharpen, fade in and fade out.
 - **Text.** Overlays with their own font, size, colour, weight, alignment, position,
   opacity, box, outline and shadow, coming on and going off with a fade, rise, pop or

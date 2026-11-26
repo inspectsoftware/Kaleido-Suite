@@ -339,7 +339,14 @@ every codec.
    and the nodes work on Rec.709 as they always did. Frames still come from Windows
    in 8 bits, so HDR sources band more than they would in 10; delivering HDR waits
    for a 10-bit encoder in the engine.
-28. **The installer has no `AppMutex`.** The updater runs the setup with
+28. **Keys and masks are the layer's alpha.** The keyer works on the file's own
+   colour, before the grade: a chroma key measures distance in Rec.709 chroma, so
+   brightness does not move it, and spill removal takes away the part of each
+   pixel's chroma that points toward the key colour. The matte multiplies in, and
+   the layer is drawn over the tracks below with that alpha, so compositing is
+   still one draw a layer and the blend modes keep working. A graph of compositing
+   nodes is left for later.
+29. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

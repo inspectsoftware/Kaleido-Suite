@@ -646,5 +646,15 @@ mod shots {
             suite.mask_shown = Some((first, 1));
         }
         shot_at(vec2(1280.0, 1900.0), 1.0, "suite-node.png");
+        {
+            let suite = &mut state.borrow_mut().suite;
+            let first = suite.project().doc.video[0].clips[0].id;
+            suite.project_mut().inspector_tab = suite_state::InspectorTab::Layer;
+            let clip = suite.project_mut().doc.video_clip_mut(first).unwrap();
+            clip.keyer = Some(kaleido_suite_media::fx::Keyer::default());
+            clip.matte = Some(kaleido_suite_media::fx::Window::default());
+            suite.matte_shown = Some(first);
+        }
+        shot_at(vec2(1280.0, 1700.0), 1.0, "suite-key.png");
     }
 }
