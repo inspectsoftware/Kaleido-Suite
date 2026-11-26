@@ -11,6 +11,7 @@ pub enum Action {
     LoadMedia(PathBuf),
     Relink(u64),
     PickLut(u64),
+    TrackWindow(u64, usize),
     FindBeats(PathBuf),
     MeasureLoudness,
     MakeProxies,

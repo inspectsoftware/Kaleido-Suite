@@ -158,7 +158,9 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       with a soft edge; its mask can be shown in the viewer
 - [x] Windows: a circle or rectangle, placed, sized, turned, soft-edged, or the
       outside of it
-- [ ] Tracking a window to what it covers
+- [x] Tracking a window to what it covers: from the playhead forwards and back
+      through the clip, by matching its patch frame to frame; tracking again or
+      stopping it at any time
 - [ ] HDR and colour management (ACES or OCIO)
 - [x] Effects: grayscale, sepia, vignette, blur, sharpen, fade in, fade out, and reset
 - [x] Text: the words, font, size, colour, bold, left, centre or right, position,

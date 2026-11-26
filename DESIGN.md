@@ -65,6 +65,7 @@ beside it.
 | Motion | `motion.rs` | Speed curves and `source_offset` (how far into its source a clip is at a time of it, at its speed, backwards or along its curve), keyframes (`Key`, `Ease`, `transform_at`, eased with smoothstep) and the transitions between two clips, each giving what it does to the outgoing and the incoming clip at a point of its progress (`Shape`: opacity, a move across, a crop). `TimelineSpec::drawn_at` puts both clips of a transition into the picture, held on their last and first frames past their ends. Text motions are `TextOverlay::at` in `fx.rs`, which also draws the outline (the letters' cover grown by a separable maximum) and the shadow (that blurred and moved). |
 | Compositor | `gpu.rs` | Direct3D 11, on the graphics card or, without one, on Windows' software renderer (WARP). Each layer is uploaded as a texture and drawn as a quad, fitted inside the canvas and then moved, scaled and turned, at its opacity, premultiplied, with one blend state per blend mode, inside its crop (a scissor rectangle, for wipes), its pixels graded, sharpened or blurred and looked up in its table on the way. A blurred background is the bottom picture drawn to cover an eighth-size target and blurred there in two directions, twice. The canvas is read back as RGBA. Shaders are compiled when it starts (`D3DCompile`). Tested on WARP. |
 | Beats | `beats.rs` | A song's beats: how much louder each hundredth of a second gets (low sound counted twice), the tempo as the shortest strong period of that between 60 and 180 beats a minute, and a grid at that tempo placed where the onsets line up best. Tested on a click track. |
+| Tracking | `track.rs` | Follows a window's patch through a clip: the file decoded small and in grey, around the playhead up to thirty seconds each way, each frame's patch found in the next by the least sum of differences within ten pixels. Tested on a moving square, and on a real file in the hardware test. |
 | Sync | `sync.rs` | How much later the same sound comes in one recording than another: the lag at which their loudness envelopes, each less its mean, agree the most. Tested on claps. |
 | Loudness | `loudness.rs` | ITU-R BS.1770 / EBU R128: K-weighting (two biquads at 48 kHz), 400 ms blocks a quarter apart, the absolute gate at -70 LUFS and the relative gate 10 LU down; the peak; and the gain that brings a mix to a target without passing -1 dBFS. Tested on a 1 kHz tone. |
 | Scopes | `scopes.rs` | A luma waveform (256 × 128), a vectorscope (Rec. 709 Cb and Cr, 128 × 128) and an RGB histogram, drawn from the preview picture on the worker when the scopes are open. |
@@ -326,7 +327,12 @@ every codec.
    group is averaged. The fixed number keeps the shader one program without loops
    over textures; three nodes past the primary covers the usual secondary, vignette
    and skin-tone work.
-26. **The installer has no `AppMutex`.** The updater runs the setup with
+26. **A tracked window keeps a path, not keyframes.** Tracking stores how far the
+   window moved at each frame's source time, and the renderer adds the path's shift
+   at the frame it draws to where the window was placed. The sliders still move the
+   whole window, path and all, so a track never has to be redone to nudge it, and a
+   clip's speed or trim changes nothing because the path is in source time.
+27. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

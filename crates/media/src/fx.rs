@@ -287,11 +287,35 @@ pub struct Node {
     pub window: Option<Window>,
     pub parallel: bool,
     pub enabled: bool,
+    /// Where tracking found the window going: at each of these seconds of the source,
+    /// how far across and down it moved, as parts of the picture.
+    pub tracked: Vec<[f32; 3]>,
 }
 
 impl Default for Node {
     fn default() -> Self {
-        Self { tone: Tone::default(), qualifier: None, window: None, parallel: false, enabled: true }
+        Self { tone: Tone::default(), qualifier: None, window: None, parallel: false, enabled: true, tracked: Vec::new() }
+    }
+}
+
+impl Node {
+    /// The window at `source` seconds of the clip's source, moved as tracking found.
+    pub fn window_at(&self, source: f32) -> Option<Window> {
+        let mut window = self.window?;
+        let after = self.tracked.iter().position(|p| p[0] > source);
+        let [dx, dy] = match after {
+            _ if self.tracked.is_empty() => [0.0, 0.0],
+            Some(0) => [self.tracked[0][1], self.tracked[0][2]],
+            None => self.tracked.last().map_or([0.0, 0.0], |p| [p[1], p[2]]),
+            Some(i) => {
+                let (a, b) = (self.tracked[i - 1], self.tracked[i]);
+                let t = ((source - a[0]) / (b[0] - a[0]).max(1e-6)).clamp(0.0, 1.0);
+                [a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+            }
+        };
+        window.x += dx;
+        window.y += dy;
+        Some(window)
     }
 }
 
@@ -802,6 +826,16 @@ mod tests {
         let flat_top = Curve(vec![[0.5, 1.0]]);
         assert!((0..=100).all(|i| flat_top.at(i as f32 / 100.0) <= 1.0));
         assert!((flat_top.at(0.8) - 1.0).abs() < 1e-5, "it stays at the top rather than bulging past it");
+    }
+
+    #[test]
+    fn a_tracked_window_moves_along_its_path() {
+        let node = Node { window: Some(Window { x: 0.5, y: 0.5, ..Window::default() }), tracked: vec![[1.0, 0.0, 0.0], [2.0, 0.2, -0.1]], ..Node::default() };
+        let at = |t: f32| node.window_at(t).map(|w| ((w.x * 100.0).round(), (w.y * 100.0).round()));
+        assert_eq!(at(0.0), Some((50.0, 50.0)), "before the path it waits at its start");
+        assert_eq!(at(1.5), Some((60.0, 45.0)));
+        assert_eq!(at(9.0), Some((70.0, 40.0)), "after it, at its end");
+        assert_eq!(Node::default().window_at(1.0), None);
     }
 
     #[test]

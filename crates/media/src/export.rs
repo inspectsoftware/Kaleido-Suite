@@ -343,7 +343,8 @@ impl Renderer {
             let mut transform = transform_at(clip.transform, &clip.keys, clip.source_start + clip.speed.offset(local_t, clip.duration));
             transform.x += shape.shift;
             let opacity = transform.opacity * clip.effects.fade_at(local_t, clip.duration) * shape.opacity;
-            pictures.push((w, h, rgba, transform, opacity, shape.crop, clip, primary, nodes));
+            let source = clip.source_start + clip.speed.offset(local_t, clip.duration);
+            pictures.push((w, h, rgba, transform, opacity, shape.crop, clip, primary, nodes, source));
         }
         let gpu = match &mut self.gpu {
             Some(gpu) => gpu,
@@ -352,14 +353,14 @@ impl Renderer {
         let (luts, toned) = (&self.luts, &self.toned);
         let layers: Vec<Layer> = pictures
             .iter()
-            .map(|(w, h, rgba, transform, opacity, crop, clip, primary, nodes)| {
+            .map(|(w, h, rgba, transform, opacity, crop, clip, primary, nodes, source)| {
                 let baked = primary.and_then(|key| toned.get(&key)).map(|(key, lut)| (key.as_path(), lut));
                 let lut = baked.or_else(|| clip.lut.as_deref().and_then(|file| Some((file, luts.get(file)?.as_ref()?))));
                 let strength = if baked.is_some() { 1.0 } else { clip.lut_strength };
                 let mut node_looks = [None; MAX_NODES];
                 for (slot, (index, key)) in nodes.iter().enumerate() {
                     let node = &clip.nodes[*index];
-                    node_looks[slot] = toned.get(key).map(|(key, lut)| NodeLook { lut: (key.as_path(), lut), qualifier: node.qualifier, window: node.window, parallel: node.parallel, show_mask: clip.show_mask == Some(*index) });
+                    node_looks[slot] = toned.get(key).map(|(key, lut)| NodeLook { lut: (key.as_path(), lut), qualifier: node.qualifier, window: node.window_at(*source), parallel: node.parallel, show_mask: clip.show_mask == Some(*index) });
                 }
                 let look = Look { grade: clip.grade, effects: clip.effects, lut, lut_strength: strength, nodes: node_looks };
                 Layer { rgba, width: *w, height: *h, transform: *transform, opacity: *opacity, crop: *crop, look }
@@ -622,5 +623,10 @@ mod tests {
         assert!(res.is_ok(), "export failed: {:?}", res.err());
         let meta = std::fs::metadata(&out).expect("output file missing");
         assert!(meta.len() > 1000, "output file too small: {} bytes", meta.len());
+        if cfg.codec == Codec::H264 {
+            let path = crate::track::track_window(&out, 0.0, 0.5, 1.0, 30.0, [0.5, 0.5], [0.1, 0.1]).expect("Windows decodes its own H.264, so the export can be tracked");
+            assert!(path.len() >= 25, "a frame each thirtieth of a second: {}", path.len());
+            assert!(path.iter().all(|p| p[1].abs() < 0.02 && p[2].abs() < 0.02), "still text stays put: {path:?}");
+        }
     }
 }

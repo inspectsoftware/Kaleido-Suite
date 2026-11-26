@@ -8,3 +8,4 @@ pub mod motion;
 pub mod play;
 pub mod scopes;
 pub mod sync;
+pub mod track;

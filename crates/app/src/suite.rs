@@ -6,7 +6,7 @@ use crate::{
     doc::{Aspect, Clip, Doc, Edge, MediaKind, Pace, SECOND, Transition, paced_drag, timecode, Selection, Span, Ticks, TrackKind, TrackRef, secs, snap_near, ticks},
     kit::*,
     state::{Action, State},
-    suite_state::{BitratePreset, Drag, SourceView, Tool, FORMATS, FRAME_RATES, InspectorTab, JobState, PRESETS, RESOLUTIONS, SuiteState, free_path, saved_projects},
+    suite_state::{BitratePreset, Drag, SourceView, Tool, TrackRequest, FORMATS, FRAME_RATES, InspectorTab, JobState, PRESETS, RESOLUTIONS, SuiteState, free_path, saved_projects},
     win,
 };
 use eframe::egui::*;
@@ -40,6 +40,7 @@ pub enum SuiteAsk {
     RenderPreview { t: f32, exact: bool, timeline: TimelineSpec, size: (usize, usize), scopes: bool },
     Export { job: u64, timeline: TimelineSpec, config: ExportConfig, at_secs: f32, cancel: Arc<AtomicBool> },
     ExportFrame { timeline: TimelineSpec, at_secs: f32, width: u32, height: u32, output: PathBuf, jpeg: bool },
+    TrackWindow(TrackRequest),
 }
 
 pub enum AudioAsk {
@@ -62,6 +63,7 @@ pub enum SuiteFound {
     JobProgress(u64, f32),
     JobDone(u64, Result<PathBuf, String>),
     FrameDone(Result<PathBuf, String>),
+    Tracked { clip: u64, node: usize, path: Result<Vec<[f32; 3]>, String> },
     Codecs(Vec<Codec>),
 }
 
@@ -278,6 +280,15 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                             wake_exp();
                         });
                     }
+                    SuiteAsk::TrackWindow(ask) => {
+                        let tx_track = tx_out.clone();
+                        let wake_track = wake.clone();
+                        let _ = std::thread::Builder::new().name("suite-track".into()).spawn(move || {
+                            let path = kaleido_suite_media::track::track_window(&ask.file, ask.start, ask.from, ask.end, ask.fps, ask.centre, ask.size);
+                            let _ = tx_track.send(SuiteFound::Tracked { clip: ask.clip, node: ask.node, path });
+                            wake_track();
+                        });
+                    }
                 }
             }
         })
@@ -366,6 +377,11 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
                     _ => {}
                 }
             }
+            SuiteFound::Tracked { clip, node, path } => match path {
+                Ok(path) if s.suite.tracked(clip, node, path.clone()) => s.say(format!("Window tracked over {:.1} s", path.last().map_or(0.0, |p| p[0]) - path.first().map_or(0.0, |p| p[0])), false),
+                Ok(_) => {}
+                Err(why) => s.say(why, true),
+            },
             SuiteFound::FrameDone(res) => match res {
                 Ok(path) => {
                     s.say(format!("Saved {}", path.file_name().unwrap_or_default().to_string_lossy()), false);
@@ -1668,7 +1684,7 @@ fn curve_editor(ui: &Ui, r: Rect, salt: &str, curve: &mut Curve, color: Color32)
 
 /// The clip's colour nodes: a strip to pick one (the clip's own grade first), add one or
 /// take the picked one away, and the picked one's settings.
-fn node_rows(ui: &mut Ui, clip: &mut crate::doc::VideoClip, picked: &mut usize, mask_shown: &mut Option<(u64, usize)>) -> bool {
+fn node_rows(ui: &mut Ui, clip: &mut crate::doc::VideoClip, picked: &mut usize, mask_shown: &mut Option<(u64, usize)>, track: &mut Option<usize>) -> bool {
     let mut dirty = false;
     ui.add_space(6.0);
     let current = (*picked).min(clip.nodes.len());
@@ -1739,6 +1755,16 @@ fn node_rows(ui: &mut Ui, clip: &mut crate::doc::VideoClip, picked: &mut usize, 
         dirty |= slider_row(ui, "nd-turn", "Rotation", &mut w.rotation, -180.0, 180.0, |v| format!("{v:+.0}°"));
         dirty |= slider_row(ui, "nd-edge", "Soft edge", &mut w.soft, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
         dirty |= toggle_row(ui, "nd-invert", "Outside it instead", &mut w.invert);
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+        let mut buttons = Row(row);
+        let label = if node.tracked.is_empty() { "Track it through the clip" } else { "Track again" };
+        if button(ui, buttons.left(button_w(ui, "", label, false)), "nd-track", "", label, false, Kind::Plain).on_hover_text("Place the window on something at the playhead; it follows that thing forwards and back").clicked() && !clip.is_photo {
+            *track = Some(index);
+        }
+        if !node.tracked.is_empty() && button(ui, buttons.left(button_w(ui, "", "Stop following", false)), "nd-untrack", "", "Stop following", false, Kind::Ghost).clicked() {
+            node.tracked.clear();
+            dirty = true;
+        }
     }
     dirty | tone_rows(ui, &mut node.tone)
 }
@@ -1801,6 +1827,7 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     let angles = s.suite.project().angles(id);
     let mut mask_shown = s.suite.mask_shown;
     let mut grade_node = s.suite.grade_node;
+    let mut want_track = None;
 
     let tab = s.suite.project().inspector_tab;
     let playhead = s.suite.project().playhead;
@@ -1946,7 +1973,7 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
                 }
                 dirty |= slider_row(ui, "cc-lut-strength", "Table strength", &mut clip.lut_strength, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
             }
-            dirty |= node_rows(ui, clip, &mut grade_node, &mut mask_shown);
+            dirty |= node_rows(ui, clip, &mut grade_node, &mut mask_shown, &mut want_track);
         }
 
         if !clip.is_photo {
@@ -1978,6 +2005,9 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     }
     if want_lut {
         s.actions.push(Action::PickLut(id));
+    }
+    if let Some(node) = want_track {
+        s.actions.push(Action::TrackWindow(id, node));
     }
     if let Some(pace) = paced {
         s.suite.set_pace(Selection::Video(id), pace);

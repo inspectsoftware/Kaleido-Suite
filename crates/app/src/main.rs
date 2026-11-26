@@ -197,6 +197,13 @@ impl App {
                 Action::FindBeats(path) => {
                     let _ = self.worker.audio_tx.send(suite::AudioAsk::FindBeats(path));
                 }
+                Action::TrackWindow(clip, node) => match self.state.suite.track_request(clip, node) {
+                    Some(ask) => {
+                        let _ = self.worker.tx.send(suite::SuiteAsk::TrackWindow(ask));
+                        self.state.say("Tracking the window…", false);
+                    }
+                    None => self.state.say("Only a window on a video clip can be tracked", true),
+                },
                 Action::PickLut(clip) => {
                     if let Some(table) = win::pick_lut() {
                         match kaleido_suite_media::fx::Lut::read_cube(&table) {
