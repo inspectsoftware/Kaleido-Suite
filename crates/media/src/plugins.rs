@@ -271,8 +271,56 @@ impl PluginFormat {
     }
 }
 
+/// A parameter's value at a moment: of the timeline for an audio plugin, of the clip's
+/// source for a video effect, in seconds.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ParamKey {
+    pub at: f64,
+    pub id: u32,
+    pub value: f64,
+}
+
+/// Parameter `id`'s value at `at`: between its keys in `keys`, held before the first
+/// and after the last, or `otherwise` when it has none.
+pub fn value_at(keys: &[ParamKey], id: u32, at: f64, otherwise: f64) -> f64 {
+    let mut own = keys.iter().filter(|k| k.id == id).peekable();
+    if own.peek().is_none() {
+        return otherwise;
+    }
+    let (mut before, mut after): (Option<&ParamKey>, Option<&ParamKey>) = (None, None);
+    for key in own {
+        if key.at <= at && before.is_none_or(|b| key.at >= b.at) {
+            before = Some(key);
+        }
+        if key.at > at && after.is_none_or(|a| key.at < a.at) {
+            after = Some(key);
+        }
+    }
+    match (before, after) {
+        (Some(b), Some(a)) => b.value + (a.value - b.value) * (at - b.at) / (a.at - b.at).max(1e-9),
+        (Some(k), None) | (None, Some(k)) => k.value,
+        (None, None) => otherwise,
+    }
+}
+
+/// Keys `keys` with a key for `id` at `at` (within `near` of one there) set to
+/// `value`, or taken away when `remove`.
+pub fn set_key(keys: &mut Vec<ParamKey>, id: u32, at: f64, value: f64, near: f64, remove: bool) {
+    let found = keys.iter().position(|k| k.id == id && (k.at - at).abs() <= near);
+    match (found, remove) {
+        (Some(i), true) => {
+            keys.remove(i);
+        }
+        (Some(i), false) => keys[i].value = value,
+        (None, false) => keys.push(ParamKey { at, id, value }),
+        (None, true) => {}
+    }
+    keys.sort_by(|a, b| a.at.total_cmp(&b.at));
+}
+
 /// A plugin in a chain: its file and format, which of the file's plugins it is, its
-/// name, the parameters set on it, and what it saved of itself when its window closed.
+/// name, the parameters set on it (and their keys over the timeline), and what it saved
+/// of itself when its window closed.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct PluginSlot {
@@ -284,11 +332,12 @@ pub struct PluginSlot {
     pub params: Vec<Param>,
     #[serde(with = "base64")]
     pub state: Option<Vec<u8>>,
+    pub keys: Vec<ParamKey>,
 }
 
 impl Default for PluginSlot {
     fn default() -> Self {
-        Self { path: PathBuf::new(), format: PluginFormat::Clap, id: String::new(), name: String::new(), enabled: true, params: Vec::new(), state: None }
+        Self { path: PathBuf::new(), format: PluginFormat::Clap, id: String::new(), name: String::new(), enabled: true, params: Vec::new(), state: None, keys: Vec::new() }
     }
 }
 
@@ -1097,6 +1146,20 @@ pub mod gain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyed_values_run_between_their_keys() {
+        let mut keys = Vec::new();
+        set_key(&mut keys, 7, 2.0, 1.0, 0.01, false);
+        set_key(&mut keys, 7, 0.0, 0.0, 0.01, false);
+        set_key(&mut keys, 9, 1.0, 5.0, 0.01, false);
+        assert_eq!([value_at(&keys, 7, -1.0, 0.5), value_at(&keys, 7, 1.0, 0.5), value_at(&keys, 7, 3.0, 0.5)], [0.0, 0.5, 1.0]);
+        assert_eq!(value_at(&keys, 8, 1.0, 0.25), 0.25, "a parameter without keys keeps its value");
+        set_key(&mut keys, 7, 2.005, 0.8, 0.01, false);
+        assert_eq!(value_at(&keys, 7, 2.0, 0.5), 0.8, "a key near one already there changes it");
+        set_key(&mut keys, 7, 2.0, 0.0, 0.01, true);
+        assert_eq!(keys.iter().filter(|k| k.id == 7).count(), 1);
+    }
 
     #[test]
     fn a_plugin_is_listed_set_and_run_over_the_sound() {

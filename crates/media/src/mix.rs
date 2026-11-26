@@ -230,6 +230,18 @@ impl Inserts {
     /// The voices' frames from `first` on, as many as `out` holds (at most a block),
     /// through the chains they are routed to and then the master's.
     pub fn block(&mut self, voices: &[Voice], first: usize, out: &mut [[f32; 2]]) {
+        let at = first as f64 / f64::from(RATE);
+        let animate = |chain: &mut Chain, slots: &[PluginSlot]| {
+            for (nth, slot) in slots.iter().filter(|s| s.enabled).enumerate().filter(|(_, s)| !s.keys.is_empty()) {
+                for p in &slot.params {
+                    chain.set(nth, p.id, crate::plugins::value_at(&slot.keys, p.id, at, p.value));
+                }
+            }
+        };
+        for ((chain, _), spec) in self.chains.iter_mut().zip(&self.slots.chains) {
+            animate(chain, &spec.slots);
+        }
+        animate(&mut self.master, &self.slots.master);
         out.fill([0.0; 2]);
         let mut sends = vec![vec![[0.0f32; 2]; out.len()]; self.chains.len()];
         let end = first + out.len();
@@ -321,6 +333,12 @@ mod tests {
         assert!(inserts.update(&quieter), "a changed value is taken in place");
         let out = inserts.render(&[voice(Some(0)), voice(Some(1)), voice(None)], 1500);
         assert!((out[700][0] - 0.4375).abs() < 1e-5, "0.25 × 2 × 0.25 + 0.25 × 0.25 + 0.25: {:?}", out[700]);
+        let mut rising = quieter.clone();
+        rising.master.push(gain(1.0));
+        rising.master[0].keys = vec![crate::plugins::ParamKey { at: 0.0, id: 7, value: 0.0 }, crate::plugins::ParamKey { at: 1500.0 / 48_000.0, id: 7, value: 2.0 }];
+        let mut keyed = Inserts::build(&rising, 48_000.0);
+        let out = keyed.render(&[voice(None)], 1536);
+        assert!(out[100][0].abs() < 1e-6 && (out[1100][0] - 0.25 * 1024.0 / 1500.0 * 2.0).abs() < 1e-3, "the master's gain follows its keys a block at a time: {} {}", out[100][0], out[1100][0]);
         let mut fewer = quieter.clone();
         fewer.master.push(gain(1.0));
         assert!(!inserts.update(&fewer), "another plugin needs the chain made again");

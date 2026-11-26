@@ -254,6 +254,7 @@ impl TimelineSpec {
         let chains = self.chains.iter().flat_map(|c| c.slots.iter().map(move |s| (s, c.into)));
         for (slot, into) in self.effects.iter().map(|s| (s, None)).chain(chains).filter(|(s, _)| s.enabled) {
             (&slot.path, &slot.id, into, &slot.state).hash(&mut h);
+            slot.keys.iter().for_each(|k| (k.at.to_bits(), k.id, k.value.to_bits()).hash(&mut h));
             slot.params.iter().for_each(|p| (p.id, p.value.to_bits()).hash(&mut h));
         }
         for v in &self.video_clips {
@@ -468,8 +469,9 @@ impl Renderer {
                     self.filters.insert(key.clone(), filter);
                 }
                 if let Some(filter) = self.filters.get_mut(&key) {
-                    slot.params.iter().for_each(|p| filter.set(p.id, p.value));
-                    filter.apply(f64::from(clip.source_start + clip.speed.offset(local_t, clip.duration)), &mut rgba, w, h);
+                    let at = f64::from(clip.source_start + clip.speed.offset(local_t, clip.duration));
+                    slot.params.iter().for_each(|p| filter.set(p.id, crate::plugins::value_at(&slot.keys, p.id, at, p.value)));
+                    filter.apply(at, &mut rgba, w, h);
                 }
             }
             if let Some(model) = &clip.cutout
@@ -866,6 +868,11 @@ mod tests {
         let filtered = TimelineSpec { video_clips: vec![VideoClipSpec { filters: vec![FilterSlot { path: invert.to_path_buf(), name: "Test Invert".to_owned(), ..FilterSlot::default() }], ..clip(Transform::default()) }], background: Background::Black, ..TimelineSpec::default() };
         let (rgba, _) = renderer.render(&filtered, 1.0, 16, 9, true).unwrap();
         assert_eq!(&rgba[..3], [0, 255, 255], "a frei0r filter runs on the clip's picture");
+        let keys = vec![crate::plugins::ParamKey { at: 0.0, id: 0, value: 0.0 }, crate::plugins::ParamKey { at: 2.0, id: 0, value: 1.0 }];
+        let amount = crate::plugins::Param { id: 0, name: "Amount".to_owned(), min: 0.0, max: 1.0, value: 1.0 };
+        let keyed = TimelineSpec { video_clips: vec![VideoClipSpec { filters: vec![FilterSlot { path: invert.to_path_buf(), params: vec![amount], keys, ..FilterSlot::default() }], ..clip(Transform::default()) }], background: Background::Black, ..TimelineSpec::default() };
+        let (rgba, _) = renderer.render(&keyed, 1.0, 16, 9, true).unwrap();
+        assert_eq!(&rgba[..3], [64, 128, 128], "halfway between its keys, it is half on");
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(at(120, 45), [255, 0, 0], "the nested timeline, drawn as one layer, half size, three quarters across");
         assert_eq!(at(40, 45), [255, 255, 255]);

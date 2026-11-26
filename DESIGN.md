@@ -428,7 +428,13 @@ every codec.
    the right tags and matrix. The file is a correct HDR file whose highlights stop
    at white; going above it needs a float pipeline. SDR masters now say BT.709 and
    are converted with its matrix too.
-40. **The installer has no `AppMutex`.** The updater runs the setup with
+40. **A plugin's keys live in its slot.** Keys are kept beside a slot's settings, at
+   seconds of the clip's source for a video effect (so trims and speed keep them on
+   the same pictures) and of the timeline for an audio plugin. A video effect is set
+   from them each frame; an audio chain each block of 512 frames, so its changes
+   move in steps of about 11 ms. A setting with keys is changed by moving its key at
+   the playhead.
+41. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

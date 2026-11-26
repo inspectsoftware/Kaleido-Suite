@@ -54,11 +54,13 @@ pub struct FilterSlot {
     pub name: String,
     pub enabled: bool,
     pub params: Vec<Param>,
+    /// Its parameters' keys, at seconds of the clip's source.
+    pub keys: Vec<crate::plugins::ParamKey>,
 }
 
 impl Default for FilterSlot {
     fn default() -> Self {
-        Self { path: PathBuf::new(), format: FilterFormat::Frei0r, id: String::new(), variants: Vec::new(), name: String::new(), enabled: true, params: Vec::new() }
+        Self { path: PathBuf::new(), format: FilterFormat::Frei0r, id: String::new(), variants: Vec::new(), name: String::new(), enabled: true, params: Vec::new(), keys: Vec::new() }
     }
 }
 
@@ -78,7 +80,7 @@ pub fn slot_for(path: &Path, id: &str) -> Result<FilterSlot, String> {
     let variants = if format == FilterFormat::Ofx { crate::ofx::identifiers(path)? } else { Vec::new() };
     let id = if id.is_empty() { variants.first().cloned().unwrap_or_default() } else { id.to_owned() };
     let (mut filter, name) = open(format, path, &id)?;
-    Ok(FilterSlot { path: path.to_path_buf(), format, id, variants, name, enabled: true, params: filter.params() })
+    Ok(FilterSlot { path: path.to_path_buf(), format, id, variants, name, enabled: true, params: filter.params(), keys: Vec::new() })
 }
 
 /// Where video effect plugins are kept: OpenFX's folder, the folders in `FREI0R_PATH`,

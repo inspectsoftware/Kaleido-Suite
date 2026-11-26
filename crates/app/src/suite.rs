@@ -324,7 +324,7 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                             let loaded = describe(&path).and_then(|(format, listed)| {
                                 let (id, name) = listed.into_iter().next().ok_or_else(|| "The file holds no plugins".to_owned())?;
                                 let params = open_plugin(format, &path, &id, 48_000.0)?.params();
-                                Ok(PluginSlot { path, format, id, name, enabled: true, params, state: None })
+                                Ok(PluginSlot { path, format, id, name, enabled: true, params, state: None, keys: Vec::new() })
                             });
                             let _ = tx_plugin.send(SuiteFound::PluginLoaded(place, loaded));
                             wake_plugin();
@@ -1516,6 +1516,8 @@ fn mixer_panel(ui: &mut Ui, r: Rect, s: &mut State) {
     let installed = s.suite.installed_plugins.get_or_insert_with(|| installed(&plugin_folders())).clone();
     let mut want_plugin = None;
     let mut want_window = None;
+    let playhead_at = f64::from(secs(s.suite.project().playhead));
+    let near = f64::from(secs(s.suite.project().doc.rate.frame())) / 2.0;
     let doc = &s.suite.project().doc;
     let tracks: Vec<TrackRef> = (0..doc.video.len()).map(|index| TrackRef { kind: TrackKind::Video, index }).chain((0..doc.audio.len()).map(|index| TrackRef { kind: TrackKind::Audio, index })).collect();
     let levels: Vec<f32> = tracks.iter().map(|t| s.suite.level(*t)).collect();
@@ -1566,7 +1568,7 @@ fn mixer_panel(ui: &mut Ui, r: Rect, s: &mut State) {
                 changed = true;
             }
             if effects_open && let Some(effects) = doc.effects_mut(place) {
-                let (edited, add) = effects_rows(ui, place, effects, &installed, &mut want_window);
+                let (edited, add) = effects_rows(ui, place, effects, &installed, &mut want_window, playhead_at, near);
                 changed |= edited;
                 if let Some(path) = add {
                     want_plugin = Some((path, place));
@@ -1596,7 +1598,7 @@ fn mixer_panel(ui: &mut Ui, r: Rect, s: &mut State) {
                 changed = true;
             }
             if effects_open {
-                let (edited, add) = effects_rows(ui, place, &mut bus.effects, &installed, &mut want_window);
+                let (edited, add) = effects_rows(ui, place, &mut bus.effects, &installed, &mut want_window, playhead_at, near);
                 changed |= edited;
                 if let Some(path) = add {
                     want_plugin = Some((path, place));
@@ -1624,7 +1626,7 @@ fn mixer_panel(ui: &mut Ui, r: Rect, s: &mut State) {
         }
         let (label, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
         ui.painter().text(label.left_center(), Align2::LEFT_CENTER, "Master effects", f(12.0), DIM);
-        let (edited, add) = effects_rows(ui, PluginTarget::Master, &mut doc.effects, &installed, &mut want_window);
+        let (edited, add) = effects_rows(ui, PluginTarget::Master, &mut doc.effects, &installed, &mut want_window, playhead_at, near);
         changed |= edited;
         if let Some(path) = add {
             want_plugin = Some((path, PluginTarget::Master));
@@ -1660,7 +1662,7 @@ fn effects_button(ui: &Ui, r: Rect, place: PluginTarget, count: usize) -> bool {
 
 /// A clip's video effects from plugins: each switched on or off, taken out, its
 /// settings shown by a click on its name; and the PC's effect plugins to add one from.
-fn filter_rows(ui: &mut Ui, filters: &mut Vec<FilterSlot>, installed: &[PathBuf]) -> (bool, Option<(PathBuf, String, Option<usize>)>) {
+fn filter_rows(ui: &mut Ui, filters: &mut Vec<FilterSlot>, installed: &[PathBuf], at: f64, near: f64) -> (bool, Option<(PathBuf, String, Option<usize>)>) {
     let mut wanted = None;
     let mut changed = false;
     ui.add_space(6.0);
@@ -1696,9 +1698,7 @@ fn filter_rows(ui: &mut Ui, filters: &mut Vec<FilterSlot>, installed: &[PathBuf]
         }
         if open {
             for param in &mut slot.params {
-                let mut value = param.value as f32;
-                if slider_row(ui, ("vf-param", i, param.id), &param.name, &mut value, param.min as f32, param.max as f32, |v| format!("{v:.2}")) {
-                    param.value = f64::from(value);
+                if keyed_param_row(ui, ("vf-param", i, param.id), param, &mut slot.keys, at, near) {
                     changed = true;
                 }
             }
@@ -1722,7 +1722,7 @@ fn filter_rows(ui: &mut Ui, filters: &mut Vec<FilterSlot>, installed: &[PathBuf]
 /// The effects at one place in the mix: each switched on or off, taken out, its
 /// settings shown by a click on its name; and the PC's CLAP plugins to add one from.
 /// Whether any changed, and the plugin file picked to add.
-fn effects_rows(ui: &mut Ui, place: PluginTarget, effects: &mut Vec<PluginSlot>, installed: &[PathBuf], opened: &mut Option<(PluginTarget, usize)>) -> (bool, Option<PathBuf>) {
+fn effects_rows(ui: &mut Ui, place: PluginTarget, effects: &mut Vec<PluginSlot>, installed: &[PathBuf], opened: &mut Option<(PluginTarget, usize)>, at: f64, near: f64) -> (bool, Option<PathBuf>) {
     let mut changed = false;
     let mut gone = None;
     for (i, slot) in effects.iter_mut().enumerate() {
@@ -1750,9 +1750,7 @@ fn effects_rows(ui: &mut Ui, place: PluginTarget, effects: &mut Vec<PluginSlot>,
         ui.painter().text(name_r.left_center(), Align2::LEFT_CENTER, elide(ui, &label, sb(11.5), name_r.width()), sb(11.5), TEXT);
         if open {
             for param in &mut slot.params {
-                let mut value = param.value as f32;
-                if slider_row(ui, ("fx-param", place, i, param.id), &param.name, &mut value, param.min as f32, param.max as f32, |v| format!("{v:.2}")) {
-                    param.value = f64::from(value);
+                if keyed_param_row(ui, ("fx-param", place, i, param.id), param, &mut slot.keys, at, near) {
                     changed = true;
                 }
             }
@@ -1816,6 +1814,44 @@ fn slider_row(ui: &mut Ui, salt: impl Salt, label: &str, value: &mut f32, lo: f3
         }
     }
     false
+}
+
+/// A plugin parameter's slider with a key button before its name: filled where a key
+/// is at `at`, outlined where the parameter has keys elsewhere. Moving it sets the key
+/// at `at` when the parameter has keys, else its one value; the button adds or takes
+/// away the key there. Whether anything changed.
+fn keyed_param_row(ui: &mut Ui, salt: impl Salt, param: &mut kaleido_suite_media::plugins::Param, keys: &mut Vec<kaleido_suite_media::plugins::ParamKey>, at: f64, near: f64) -> bool {
+    use kaleido_suite_media::plugins::{set_key, value_at};
+    let here = keys.iter().any(|k| k.id == param.id && (k.at - at).abs() <= near);
+    let animated = keys.iter().any(|k| k.id == param.id);
+    let mut value = value_at(keys, param.id, at, param.value) as f32;
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+    let diamond = Rect::from_center_size(pos2(row.left() + 7.0, row.top() + 9.0), vec2(14.0, 14.0));
+    let pressed = ui.interact(diamond, ui.scope_id().with((salt, "key")), Sense::click()).on_hover_text(if here { "Take away the key here" } else { "Add a key here" }).clicked();
+    let corners = vec![diamond.center_top(), diamond.right_center(), diamond.center_bottom(), diamond.left_center()];
+    let shape = if here { eframe::egui::Shape::convex_polygon(corners, ACCENT, Stroke::NONE) } else { eframe::egui::Shape::closed_line(corners, Stroke::new(1.2, if animated { ACCENT } else { FAINT })) };
+    ui.painter().add(shape);
+    let p = ui.painter();
+    p.text(row.left_top() + vec2(20.0, 2.0), Align2::LEFT_TOP, &param.name, f(12.0), DIM);
+    p.text(row.right_top() + vec2(0.0, 2.0), Align2::RIGHT_TOP, format!("{value:.2}"), mono(11.5), TEXT);
+    let track = Rect::from_min_max(pos2(row.left(), row.top() + 22.0), pos2(row.right(), row.bottom()));
+    let mut changed = false;
+    if let Some(nv) = slider(ui, track, salt, value, param.min as f32, param.max as f32)
+        && (nv - value).abs() > 1e-4
+    {
+        value = nv;
+        if animated {
+            set_key(keys, param.id, at, f64::from(value), near, false);
+        } else {
+            param.value = f64::from(value);
+        }
+        changed = true;
+    }
+    if pressed {
+        set_key(keys, param.id, at, f64::from(value), near, here);
+        changed = true;
+    }
+    changed
 }
 
 fn choice_row(ui: &mut Ui, salt: impl Salt, label: &str, options: &[&str], at: usize) -> Option<usize> {
@@ -2177,6 +2213,7 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     let mut want_cutout_model = false;
     let installed_filters = s.suite.installed_filters.get_or_insert_with(|| installed_filters(&filter_folders())).clone();
     let mut want_filter = None;
+    let near = f64::from(secs(s.suite.project().doc.rate.frame())) / 2.0;
 
     let tab = s.suite.project().inspector_tab;
     let playhead = s.suite.project().playhead;
@@ -2298,7 +2335,8 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
                     dirty = true;
                 }
             }
-            let (edited, add) = filter_rows(ui, &mut clip.filters, &installed_filters);
+            let source_at = f64::from(secs(clip.source_at(playhead)));
+            let (edited, add) = filter_rows(ui, &mut clip.filters, &installed_filters, source_at, near);
             dirty |= edited;
             want_filter = add;
         } else {

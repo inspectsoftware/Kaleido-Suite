@@ -230,8 +230,11 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       folder, the effect picked when a bundle holds several, numbers, switches,
       choices, colours and points as sliders, 8-bit or float pictures as the effect
       asks
-- [ ] OpenFX overlays and custom interfaces, the general context's extra clips, and
-      animated parameters
+- [x] Animated plugin settings: every setting of a clip's video effect (OpenFX and
+      frei0r alike, by the clip's source time) and of an audio plugin (by the
+      timeline's time) can have keys, set with the diamond beside it
+- [ ] OpenFX overlays drawn in the viewer, custom interfaces, and the general
+      context's extra clips
 
 ## Export
 
