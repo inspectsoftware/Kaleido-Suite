@@ -782,7 +782,7 @@ mod shots {
             let state = &mut state.borrow_mut();
             state.shortcuts_open = true;
             state.capturing = Some(keys::Command::Marker);
-            state.layouts[state::Page::Studio.index()] = [Some(300.0), Some(300.0), Some(230.0)];
+            state.layouts[state::Page::Studio.index()] = [Some(300.0), Some(300.0), Some(370.0)];
         }
         shot_at(vec2(1280.0, 800.0), 1.5, "suite-shortcuts.png");
         {

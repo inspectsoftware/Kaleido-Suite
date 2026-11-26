@@ -3382,7 +3382,7 @@ fn audio_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     }
 }
 
-const TRACK_H: f32 = 38.0;
+const TRACK_H: f32 = 56.0;
 const TRACK_GAP: f32 = 2.0;
 const HEAD_W: f32 = 144.0;
 const RULER_H: f32 = 22.0;
@@ -3445,7 +3445,19 @@ fn lane_at(top: f32, y: f32) -> Option<usize> {
     (lane >= 0.0).then_some(lane as usize)
 }
 
+/// The shell a clip is drawn in on the timeline: a video tape, a sound cassette, a
+/// photo's case, a title's sticker, or a plain block for a nested sequence.
+#[derive(Clone, PartialEq)]
+enum Shell {
+    Tape,
+    Cassette,
+    Case(PathBuf),
+    Sticker,
+    Nest,
+}
+
 struct ClipView {
+    shell: Shell,
     sel: Selection,
     span: Span,
     label: String,
@@ -3465,6 +3477,13 @@ fn clip_views(doc: &Doc, lane: TrackRef, missing: &HashSet<PathBuf>, waveforms: 
             .iter()
             .filter(|c| shown(c.span(), c.id))
             .map(|c| ClipView {
+                shell: if c.sequence.is_some() {
+                    Shell::Nest
+                } else if c.is_photo {
+                    Shell::Case(c.path.clone())
+                } else {
+                    Shell::Tape
+                },
                 sel: Selection::Video(c.id),
                 span: c.span(),
                 label: format!("{}{}{}{}", c.name, match (c.sequence, c.angle) {
@@ -3486,6 +3505,7 @@ fn clip_views(doc: &Doc, lane: TrackRef, missing: &HashSet<PathBuf>, waveforms: 
             .iter()
             .filter(|c| shown(c.span(), c.id))
             .map(|c| ClipView {
+                shell: Shell::Cassette,
                 sel: Selection::Audio(c.id),
                 span: c.span(),
                 label: format!("{}{}", c.name, pace_note(c.pace)),
@@ -3502,7 +3522,7 @@ fn clip_views(doc: &Doc, lane: TrackRef, missing: &HashSet<PathBuf>, waveforms: 
             .clips
             .iter()
             .filter(|c| shown(c.span(), c.id))
-            .map(|c| ClipView { sel: Selection::Text(c.id), span: c.span(), label: format!("T: {}", c.overlay.text.lines().next().unwrap_or("Text")), fill: Color32::from_rgb(88, 56, 46), missing: false, keys: Vec::new(), joined: false, wave: None, beats: Vec::new(), nest: None })
+            .map(|c| ClipView { shell: Shell::Sticker, sel: Selection::Text(c.id), span: c.span(), label: format!("T: {}", c.overlay.text.lines().next().unwrap_or("Text")), fill: Color32::from_rgb(88, 56, 46), missing: false, keys: Vec::new(), joined: false, wave: None, beats: Vec::new(), nest: None })
             .collect(),
     }
 }
@@ -3806,12 +3826,17 @@ fn lane_clips(ui: &Ui, canvas: Rect, order: &[TrackRef], zoom: f32, s: &mut Stat
         }
         for view in clip_views(&suite.project().doc, *lane, &suite.missing, &suite.waveforms, |span, id| (span.end() >= lo && span.start <= hi) || held.contains(&id)) {
             let rect = clip_rect(canvas.left(), y, TRACK_H, zoom, view.span.start, view.span.len);
-            let hit = clip_ui(ui, rect, ("clip", view.sel.id()), view.fill, suite.project().is_selected(view.sel), view.missing, &view.label);
+            let thumb = match &view.shell {
+                Shell::Case(path) => suite.thumbs.get(path),
+                _ => None,
+            };
+            let hit = clip_ui(ui, rect, ("clip", view.sel.id()), &view.shell, thumb, view.fill, suite.project().is_selected(view.sel), view.missing, &view.label);
             if dropping && pointer.is_some_and(|p| rect.contains(p)) {
                 dropped = Some(view.sel);
             }
             if let Some((peaks, from)) = &view.wave {
-                let shown = rect.shrink2(vec2(2.0, 4.0)).intersect(ui.clip_rect());
+                let shown = cassette_label(rect).shrink2(vec2(2.0, 0.0)).intersect(ui.clip_rect());
+                let shown = Rect::from_min_max(pos2(shown.left(), shown.top() + 14.0), shown.max);
                 let painter = ui.painter().with_clip_rect(shown);
                 let half = shown.height() / 2.0;
                 let mut x = shown.left().floor();
@@ -3819,7 +3844,7 @@ fn lane_clips(ui: &Ui, canvas: Rect, order: &[TrackRef], zoom: f32, s: &mut Stat
                     let at = |x: f32| ((secs(*from) + (x - rect.left()) / zoom) * 100.0).max(0.0) as usize;
                     let (first, last) = (at(x), at(x + 2.0).max(at(x) + 1));
                     let loud = peaks.get(first..last.min(peaks.len())).map_or(0.0, |part| part.iter().copied().fold(0.0, f32::max));
-                    painter.vline(x, (shown.center().y - loud.min(1.0) * half)..=(shown.center().y + loud.min(1.0) * half), Stroke::new(1.0, Color32::from_white_alpha(60)));
+                    painter.vline(x, (shown.center().y - loud.min(1.0) * half)..=(shown.center().y + loud.min(1.0) * half), Stroke::new(1.0, Color32::from_rgb(92, 90, 84)));
                     x += 2.0;
                 }
             }
@@ -4077,10 +4102,104 @@ struct ClipUi {
     body: Response,
 }
 
-fn clip_ui(ui: &Ui, rect: Rect, salt: (&str, u64), fill: Color32, selected: bool, missing: bool, label: &str) -> ClipUi {
-    ui.painter().rect_filled(rect, 4.0, fill);
-    let edge = if missing { ACCENT } else if selected { LIT } else { LINE };
-    ui.painter().rect_stroke(rect, 4.0, Stroke::new(if selected || missing { 1.5 } else { 1.0 }, edge), StrokeKind::Inside);
+const PAPER: Color32 = Color32::from_rgb(236, 234, 228);
+const PAPER_INK: Color32 = Color32::from_rgb(26, 26, 26);
+
+fn reel(p: &Painter, c: Pos2, r: f32) {
+    p.circle_filled(c, r, Color32::from_rgb(232, 230, 224));
+    p.circle_stroke(c, r, Stroke::new((r * 0.45).max(2.0), Color32::from_rgb(43, 36, 32)));
+    p.circle_filled(c, r * 0.28, Color32::from_rgb(43, 36, 32));
+}
+
+fn cassette_label(r: Rect) -> Rect {
+    Rect::from_min_max(r.min + vec2(6.0, 5.0), r.max - vec2(6.0, 9.0))
+}
+
+/// Draws a clip's shell: its look follows what the clip is, simpler as it gets short.
+fn draw_shell(ui: &Ui, r: Rect, shell: &Shell, thumb: Option<&TextureHandle>, fill: Color32, label: &str) {
+    let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+    let wide = r.width() >= 46.0;
+    match shell {
+        Shell::Tape => {
+            p.rect_filled(r, 6.0, Color32::from_rgb(28, 28, 30));
+            if wide {
+                let strip = Rect::from_min_max(r.min + vec2(6.0, 5.0), pos2(r.right() - 6.0, r.top() + 21.0));
+                p.rect_filled(strip, 2.0, PAPER);
+                p.text(strip.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, elide(ui, label, sb(11.0), strip.width() - 10.0), sb(11.0), PAPER_INK);
+            }
+            let window = Rect::from_min_max(pos2(r.left() + r.width() * 0.24, r.bottom() - 24.0), pos2(r.right() - r.width() * 0.24, r.bottom() - 7.0));
+            if window.width() >= 44.0 {
+                p.rect_filled(window, 4.0, Color32::from_rgb(8, 8, 9));
+                p.line_segment([window.left_center() + vec2(14.0, 0.0), window.right_center() - vec2(14.0, 0.0)], Stroke::new(4.0, Color32::from_rgb(30, 23, 18)));
+                reel(&p, window.left_center() + vec2(10.0, 0.0), 6.0);
+                reel(&p, window.right_center() - vec2(10.0, 0.0), 6.0);
+            } else {
+                reel(&p, pos2(r.center().x, r.bottom() - 15.0), 6.0);
+            }
+        }
+        Shell::Cassette => {
+            p.rect_filled(r, 5.0, if fill == Color32::from_rgb(44, 44, 44) { Color32::from_rgb(40, 40, 42) } else { Color32::from_rgb(54, 54, 58) });
+            let paper = cassette_label(r);
+            if paper.width() > 10.0 {
+                p.rect_filled(paper, 3.0, Color32::from_rgb(217, 214, 204));
+                if wide {
+                    p.text(paper.left_top() + vec2(6.0, 7.0), Align2::LEFT_CENTER, elide(ui, label, sb(10.5), paper.width() - 12.0), sb(10.5), PAPER_INK);
+                }
+                let window_w = (paper.width() - 24.0).min(72.0);
+                if window_w >= 30.0 {
+                    let window = Rect::from_center_size(pos2(paper.center().x, paper.top() + paper.height() * 0.62), vec2(window_w, 14.0));
+                    p.rect_filled(window, 7.0, Color32::from_rgb(20, 20, 22));
+                    reel(&p, window.left_center() + vec2(9.0, 0.0), 4.5);
+                    reel(&p, window.right_center() - vec2(9.0, 0.0), 4.5);
+                }
+            }
+        }
+        Shell::Case(_) => {
+            p.rect_filled(r, 4.0, Color32::from_rgb(18, 18, 20));
+            let mut y = r.top() + 3.0;
+            while y < r.bottom() - 2.0 {
+                p.hline((r.left() + 2.0)..=(r.left() + 8.0), y, Stroke::new(1.0, Color32::from_rgb(44, 44, 48)));
+                y += 3.0;
+            }
+            let cover = Rect::from_min_max(pos2(r.left() + 11.0, r.top() + 3.0), r.max - vec2(3.0, 3.0));
+            match thumb {
+                Some(texture) if cover.width() > 4.0 => {
+                    let size = texture.size_vec2();
+                    let scale = (cover.width() / size.x).max(cover.height() / size.y);
+                    let uv = Rect::from_center_size(pos2(0.5, 0.5), vec2(cover.width() / (size.x * scale), cover.height() / (size.y * scale)));
+                    p.add(epaint::RectShape::filled(cover, 2.0, Color32::WHITE).with_texture(texture.id(), uv));
+                }
+                _ => drop(p.rect_filled(cover, 2.0, Color32::from_rgb(52, 64, 82))),
+            }
+            if wide {
+                let text = elide(ui, label, sb(11.0), cover.width() - 16.0);
+                let plate = Rect::from_min_size(pos2(cover.left() + 4.0, cover.bottom() - 20.0), vec2(text_w(ui, &text, sb(11.0)) + 10.0, 16.0));
+                p.rect_filled(plate, 3.0, Color32::from_black_alpha(170));
+                p.text(plate.left_center() + vec2(5.0, 0.0), Align2::LEFT_CENTER, text, sb(11.0), TEXT);
+            }
+        }
+        Shell::Sticker => {
+            p.rect_filled(r, 3.0, Color32::from_rgb(241, 239, 232));
+            let words = label.strip_prefix("T: ").unwrap_or(label);
+            p.text(r.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, elide(ui, words, sb(12.5), r.width() - 24.0), sb(12.5), PAPER_INK);
+            let corner = r.right_bottom();
+            p.add(Shape::convex_polygon(vec![corner - vec2(11.0, 0.0), corner, corner - vec2(0.0, 11.0)], Color32::from_rgb(24, 24, 26), Stroke::NONE));
+            p.add(Shape::convex_polygon(vec![corner - vec2(11.0, 0.0), corner - vec2(0.0, 11.0), corner - vec2(11.0, 11.0)], Color32::from_rgb(214, 211, 200), Stroke::NONE));
+        }
+        Shell::Nest => {
+            p.rect_filled(r, 4.0, fill);
+            p.text(r.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, elide(ui, label, sb(11.5), (r.width() - 14.0).max(10.0)), sb(11.5), TEXT);
+        }
+    }
+}
+
+fn clip_ui(ui: &Ui, rect: Rect, salt: (&str, u64), shell: &Shell, thumb: Option<&TextureHandle>, fill: Color32, selected: bool, missing: bool, label: &str) -> ClipUi {
+    let shown_label = if missing { format!("Missing · {label}") } else { label.to_owned() };
+    draw_shell(ui, rect, shell, thumb, fill, &shown_label);
+    if missing || selected {
+        let edge = if missing { ACCENT } else { LIT };
+        ui.painter().rect_stroke(rect.expand(1.0), 6.0, Stroke::new(1.5, edge), StrokeKind::Outside);
+    }
     let hw = (rect.width() * 0.25).clamp(4.0, 10.0);
     let body = ui.interact(Rect::from_min_max(pos2(rect.left() + hw, rect.top()), pos2(rect.right() - hw, rect.bottom())), ui.scope_id().with((salt, "body")), Sense::click_and_drag());
     let left = ui.interact(Rect::from_min_size(rect.min, vec2(hw, rect.height())), ui.scope_id().with((salt, "left")), Sense::click_and_drag());
@@ -4093,13 +4212,9 @@ fn clip_ui(ui: &Ui, rect: Rect, salt: (&str, u64), fill: Color32, selected: bool
     if left.hovered() || left.dragged() || right.hovered() || right.dragged() {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
     }
-    if selected || all.iter().any(|(r, _)| r.hovered()) {
-        let grip = Stroke::new(2.0, if selected { LIT } else { DIM });
-        ui.painter().vline(rect.left() + 4.0, (rect.top() + 8.0)..=(rect.bottom() - 8.0), grip);
-        ui.painter().vline(rect.right() - 4.0, (rect.top() + 8.0)..=(rect.bottom() - 8.0), grip);
+    if all.iter().any(|(r, _)| r.hovered()) && !selected {
+        ui.painter().rect_stroke(rect.expand(1.0), 6.0, Stroke::new(1.0, BORDER_HOT), StrokeKind::Outside);
     }
-    let label = if missing { format!("Missing · {label}") } else { label.to_owned() };
-    ui.painter().text(rect.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, elide(ui, &label, sb(11.5), (rect.width() - 14.0).max(10.0)), sb(11.5), TEXT);
     ClipUi { clicked: all.iter().any(|(r, _)| r.clicked()), opened: body.double_clicked(), began: all.iter().find(|(r, _)| r.drag_started()).map(|(_, edge)| *edge), body: body.clone() }
 }
 

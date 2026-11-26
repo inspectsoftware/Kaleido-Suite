@@ -66,6 +66,11 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       sound, which no other page shows), then Color, Effects and Graph, in two rows
 - [x] Studio: one viewer with Source and Program, the Media and Inspector drawers
       that close to a tab, and the timeline across the full width
+- [x] Clips drawn as what they hold: a video as a tape with its name on a paper label
+      and its reels in a window, a sound as a cassette with its waveform printed on
+      the label, a photo as a case with its picture as the cover, a title as a paper
+      sticker; a short clip keeps a body and one reel; chosen clips are framed in
+      white, missing ones in red
 - [x] Timeline tools in its header: select, blade (click to cut), roll, slip, slide
       and text (click to put a title), with keys V, C, N, Y, U and T
 - [x] A right-click menu on every clip: split, delete, ripple delete, detach its

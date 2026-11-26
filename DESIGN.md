@@ -573,6 +573,9 @@ DESIGN.md, in `crates/app/src/kit.rs` and `suite.rs`:
   lighter fill and a 1.5 px white outline round the whole button.
 - The pages sit in the middle of the top bar, the page's name on its left and the
   project and Export on its right; each page has one place in the window.
+- Timeline clips are drawn as the thing they hold, flat and without shading: a tape
+  for a video, a cassette for a sound, a case for a photo, a sticker for a title.
+  Paper is the one light surface on the timeline, so the eye reads names there.
 - Labels in spaced capitals, numbers in Bahnschrift, icons from Segoe MDL2 Assets.
 - The icon is the optics lens: a polished barrel and domed glass with a kaleidoscope of
   coloured glass behind it, Kaleido's lens drawn as a finer optic. Each Windows icon

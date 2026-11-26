@@ -26,7 +26,8 @@ Library, which gains an "Open in Kaleido Suite" button in its next release.
   fixes lens distortion, enhances, adds clarity, takes away haze and mends spots,
   on photos and videos, and steadies shaky clips and evens their flicker. Studio
   has one viewer for Source and Program, Media and Inspector drawers, timeline tools
-  (blade, roll, slip, slide, text) and a right-click menu on every clip.
+  (blade, roll, slip, slide, text) and a right-click menu on every clip. Clips look
+  like what they hold: tapes, cassettes, photo cases and title stickers.
 - **Media.** A page of its own: videos, photos and sound as pictures sorted into
   bins, filtered by kind, by use and by what is missing, and sent to a page in one
   click. Files given on the command line or by a second start of Kaleido Suite go into
