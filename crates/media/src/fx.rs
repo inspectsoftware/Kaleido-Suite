@@ -481,6 +481,65 @@ pub fn steady(previous: &[u8], current: &mut [u8], strength: f32) {
     }
 }
 
+const REC709_TO_AP1: [[f32; 3]; 3] = [[0.613_097, 0.339_523, 0.047_379], [0.070_194, 0.916_354, 0.013_452], [0.020_616, 0.109_570, 0.869_815]];
+const AP1_TO_REC709: [[f32; 3]; 3] = [[1.704_859, -0.621_715, -0.083_299], [-0.130_078, 1.140_734, -0.010_560], [-0.023_964, -0.128_975, 1.153_013]];
+
+fn times(m: [[f32; 3]; 3], c: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|i| m[i][0] * c[0] + m[i][1] * c[1] + m[i][2] * c[2])
+}
+
+/// ACEScct's code value for scene light `light`.
+pub fn acescct_encode(light: f32) -> f32 {
+    if light <= 0.007_812_5 { 10.540_238 * light + 0.072_905_53 } else { (light.log2() + 9.72) / 17.52 }
+}
+
+/// The scene light ACEScct's code value `code` stands for.
+pub fn acescct_decode(code: f32) -> f32 {
+    if code <= 0.155_251_14 { (code - 0.072_905_53) / 10.540_238 } else { 2f32.powf(code * 17.52 - 9.72) }
+}
+
+impl SourceColour {
+    /// Scene light in Rec.709 primaries from the file's code values: a log or HDR
+    /// file's decoded as it was shot, a Rec.709 file's taken from its display gamma.
+    pub fn scene_linear(self, c: [f32; 3]) -> [f32; 3] {
+        if self == SourceColour::Rec709 {
+            return c.map(|v| v.max(0.0).powf(2.4));
+        }
+        times(self.to_rec709(), c.map(|v| self.linear(v)))
+    }
+
+    /// The table that brings this source into ACEScct (AP1 primaries), the space an
+    /// ACES project grades in.
+    pub fn aces_table(self) -> Lut {
+        let size = 65;
+        let rgb = (0..size * size * size)
+            .map(|i| {
+                let c = [i % size, i / size % size, i / (size * size)].map(|v| v as f32 / (size - 1) as f32);
+                times(REC709_TO_AP1, self.scene_linear(c)).map(acescct_encode)
+            })
+            .collect();
+        Lut { size, rgb }
+    }
+}
+
+/// The ACES output transform for a Rec.709 display, as the widely used fit of the
+/// RRT and ODT (Stephen Hill's, from his BakingLab, MIT licence) does it: from
+/// ACEScct to display code values.
+pub fn aces_view(code: [f32; 3]) -> [f32; 3] {
+    const INPUT: [[f32; 3]; 3] = [[0.597_19, 0.354_58, 0.048_23], [0.076_00, 0.908_34, 0.015_66], [0.028_40, 0.133_83, 0.837_77]];
+    const OUTPUT: [[f32; 3]; 3] = [[1.604_75, -0.531_08, -0.073_67], [-0.102_08, 1.108_13, -0.006_05], [-0.003_27, -0.072_76, 1.076_02]];
+    let fit = |v: f32| (v * (v + 0.024_578_6) - 0.000_090_537) / (v * (0.983_729 * v + 0.432_951) + 0.238_081);
+    let rec709 = times(AP1_TO_REC709, code.map(acescct_decode)).map(|v| v.max(0.0));
+    times(OUTPUT, times(INPUT, rec709).map(fit)).map(|v| v.clamp(0.0, 1.0).powf(1.0 / 2.4))
+}
+
+/// `aces_view` as a table, 33 points a side.
+pub fn aces_view_table() -> Lut {
+    let size = 33;
+    let rgb = (0..size * size * size).map(|i| aces_view([i % size, i / size % size, i / (size * size)].map(|v| v as f32 / (size - 1) as f32))).collect();
+    Lut { size, rgb }
+}
+
 /// How many nodes a clip can have after its own grade.
 pub const MAX_NODES: usize = 3;
 
@@ -1158,6 +1217,21 @@ mod tests {
         let flat_top = Curve(vec![[0.5, 1.0]]);
         assert!((0..=100).all(|i| flat_top.at(i as f32 / 100.0) <= 1.0));
         assert!((flat_top.at(0.8) - 1.0).abs() < 1e-5, "it stays at the top rather than bulging past it");
+    }
+
+    #[test]
+    fn an_aces_project_grades_in_acescct_and_shows_through_the_output_transform() {
+        assert!((acescct_encode(0.18) - 0.4136).abs() < 1e-3);
+        assert!((acescct_decode(acescct_encode(0.18)) - 0.18).abs() < 1e-5);
+        assert!((acescct_decode(acescct_encode(0.001)) - 0.001).abs() < 1e-6, "the toe is linear and turns back too");
+        let grey = SourceColour::SLog3.aces_table().sample([420.0 / 1023.0; 3]);
+        assert!(grey.iter().all(|v| (v - 0.4136).abs() < 0.01), "S-Log3 grey is ACEScct grey: {grey:?}");
+        let shown = aces_view([0.4136; 3]);
+        assert!(shown.iter().all(|v| (v - shown[0]).abs() < 0.01 && *v > 0.3 && *v < 0.55), "grey stays grey and mid: {shown:?}");
+        let bright = aces_view([acescct_encode(16.0); 3]);
+        assert!(bright.iter().all(|v| *v > 0.95 && *v <= 1.0), "highlights roll toward white: {bright:?}");
+        let table = aces_view_table();
+        assert!(table.sample([0.4136; 3]).iter().zip(shown).all(|(a, b)| (a - b).abs() < 0.01));
     }
 
     #[test]

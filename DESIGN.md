@@ -434,7 +434,15 @@ every codec.
    from them each frame; an audio chain each block of 512 frames, so its changes
    move in steps of about 11 ms. A setting with keys is changed by moving its key at
    the playhead.
-41. **The installer has no `AppMutex`.** The updater runs the setup with
+41. **ACES is a pair of tables around the grade.** In an ACES sequence each clip's
+   input table takes its source colour to scene light, the AP1 primaries and
+   ACEScct, so the grade, the tables and the nodes work in ACEScct as Resolve's
+   ACEScct grading does; the layers are composited there, and the finished picture
+   goes through the ACES output transform for Rec.709 before the text is drawn.
+   That transform is the fitted RRT and ODT many renderers use, close to the
+   Academy's but not identical; OpenColorIO, which would give the exact one and any
+   config, has no C interface to host it through.
+42. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

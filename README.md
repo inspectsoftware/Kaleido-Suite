@@ -30,6 +30,7 @@ Library, which gains an "Open in Kaleido Suite" button in its next release.
   source's shape, 16:9, 9:16, 1:1 or 4:5, over black, white or a blurred background.
 - **Preview** with sound, played in step with the sound's own clock (Space plays and
   pauses). The frame under the playhead can be saved as a PNG.
+- **ACES.** Grade a sequence in ACEScct and see it through the ACES output transform.
 - **Colour.** Brightness, contrast, saturation, temperature and exposure for each
   clip, filters, look-up tables (`.cube`, `.3dl`, `.csp`, `.spi3d`, `.spi1d`), lift, gamma and gain wheels, and master and
   RGB curves, and up to three colour nodes limited by a qualifier or a window that

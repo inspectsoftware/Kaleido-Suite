@@ -851,6 +851,10 @@ pub struct Doc {
     /// The CLAP plugins the whole mix goes through, in order.
     #[serde(default)]
     pub effects: Vec<PluginSlot>,
+    /// Whether the project is graded in ACES: clips brought into ACEScct and the
+    /// picture shown through the ACES output transform for Rec.709.
+    #[serde(default)]
+    pub aces: bool,
 }
 
 /// A group of tracks mixed together: dialogue, music, effects.
@@ -876,7 +880,7 @@ pub enum PluginTarget {
 
 impl Default for Doc {
     fn default() -> Self {
-        Self { rate: Rate::default(), canvas: Canvas::default(), next_id: 4, media: Vec::new(), video: vec![Track::new(1)], audio: vec![Track::new(2)], text: vec![Track::new(3)], markers: Vec::new(), buses: Vec::new(), master: 1.0, effects: Vec::new() }
+        Self { rate: Rate::default(), canvas: Canvas::default(), next_id: 4, media: Vec::new(), video: vec![Track::new(1)], audio: vec![Track::new(2)], text: vec![Track::new(3)], markers: Vec::new(), buses: Vec::new(), master: 1.0, effects: Vec::new(), aces: false }
     }
 }
 

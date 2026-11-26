@@ -170,7 +170,10 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       Rec.2020, written by FFmpeg; the picture keeps its SDR range with white at 203
       nits, since the grade works in 8 bits
 - [ ] HDR highlights above diffuse white: needs a floating-point picture pipeline
-- [ ] ACES or OCIO configurations
+- [x] ACES: a sequence can be graded in ACEScct, every clip brought in from its source
+      colour, and shown through the ACES output transform for Rec.709 (the widely
+      used fitted RRT and ODT, not the Academy's exact one)
+- [ ] OCIO configurations: OpenColorIO has no C interface to host it through
 - [x] Keying: green or blue screen, any other colour, or the dark (or bright) parts,
       with tolerance, softness and spill removal; what is kept can be shown in grey
 - [x] Masks: a layer shown only inside (or outside) a circle or rectangle, placed,

@@ -2211,6 +2211,7 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     let mut matte_shown = s.suite.matte_shown;
     let mut want_track = None;
     let mut want_cutout_model = false;
+    let mut aces_project = s.suite.project().doc.aces;
     let installed_filters = s.suite.installed_filters.get_or_insert_with(|| installed_filters(&filter_folders())).clone();
     let mut want_filter = None;
     let near = f64::from(secs(s.suite.project().doc.rate.frame())) / 2.0;
@@ -2340,6 +2341,10 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
             dirty |= edited;
             want_filter = add;
         } else {
+            let mut aces = aces_project;
+            if toggle_row(ui, "cc-aces", "This sequence in ACES (ACEScct, Rec.709 output)", &mut aces) {
+                aces_project = aces;
+            }
             let spaces = SourceColour::ALL.map(SourceColour::name);
             let at = SourceColour::ALL.iter().position(|c| *c == clip.source_colour).unwrap_or(0);
             if let Some(pick) = choice_row(ui, "cc-source", "Source colour", &spaces, at) {
@@ -2413,6 +2418,10 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     }
     if want_lut {
         s.actions.push(Action::PickLut(id));
+    }
+    if aces_project != s.suite.project().doc.aces {
+        s.suite.project_mut().doc.aces = aces_project;
+        s.suite.mark_dirty();
     }
     if want_cutout_model {
         s.actions.push(Action::GetCutoutModel);

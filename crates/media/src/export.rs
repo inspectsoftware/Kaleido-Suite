@@ -204,6 +204,9 @@ pub struct TimelineSpec {
     pub effects: Vec<PluginSlot>,
     /// The chains of plugins of its tracks and buses, which clips are routed to.
     pub chains: Vec<ChainSpec>,
+    /// Whether it is an ACES project: clips brought into ACEScct, graded there, and
+    /// the picture shown through the ACES output transform.
+    pub aces: bool,
 }
 
 impl TimelineSpec {
@@ -389,7 +392,8 @@ pub struct Renderer {
     photos: HashMap<PathBuf, Option<(usize, usize, Vec<u8>)>>,
     luts: HashMap<PathBuf, Option<Lut>>,
     toned: HashMap<u64, (PathBuf, Lut)>,
-    inputs: HashMap<SourceColour, (PathBuf, Lut)>,
+    inputs: HashMap<(SourceColour, bool), (PathBuf, Lut)>,
+    view: Option<Lut>,
     settled: HashMap<PathBuf, (f32, Vec<u8>)>,
     filters: HashMap<(PathBuf, String, usize), Box<dyn Filter>>,
     cutouts: HashMap<PathBuf, Option<Cutout>>,
@@ -429,6 +433,26 @@ impl Renderer {
     /// or a video without a decoder for its codec). Fails only when Direct3D cannot
     /// start.
     pub fn render(&mut self, timeline: &TimelineSpec, t: f32, width: usize, height: usize, exact: bool) -> std::result::Result<(Vec<u8>, Option<PathBuf>), String> {
+        let (mut canvas, missing) = self.draw(timeline, t, width, height, exact)?;
+        if timeline.aces {
+            let view = self.view.get_or_insert_with(crate::fx::aces_view_table);
+            for pixel in canvas.chunks_exact_mut(4) {
+                let shown = view.sample([pixel[0], pixel[1], pixel[2]].map(|v| f32::from(v) / 255.0));
+                for k in 0..3 {
+                    pixel[k] = (shown[k] * 255.0).round() as u8;
+                }
+            }
+        }
+        for tc in &timeline.text_clips {
+            if t >= tc.timeline_start && t < tc.timeline_start + tc.duration {
+                composite_text(&mut canvas, width, height, &tc.overlay.at(t - tc.timeline_start, tc.duration));
+            }
+        }
+        Ok((canvas, missing))
+    }
+
+    /// The timeline's layers drawn, before its text and its output transform.
+    fn draw(&mut self, timeline: &TimelineSpec, t: f32, width: usize, height: usize, exact: bool) -> std::result::Result<(Vec<u8>, Option<PathBuf>), String> {
         let mut undecodable = None;
         let mut pictures = Vec::new();
         if self.toned.len() >= 48 {
@@ -437,7 +461,8 @@ impl Renderer {
         for (clip, shape) in timeline.drawn_at(t) {
             let local_t = (t - clip.timeline_start).clamp(0.0, (clip.duration - 1e-3).max(0.0));
             let raw = if let Some(inner) = &clip.nested {
-                let (rgba, missing) = self.render(inner, clip.source_start + clip.speed.offset(local_t, clip.duration), width, height, exact)?;
+                let inner_t = clip.source_start + clip.speed.offset(local_t, clip.duration);
+                let (rgba, missing) = if timeline.aces { self.draw(inner, inner_t, width, height, exact)? } else { self.render(inner, inner_t, width, height, exact)? };
                 if missing.is_some() {
                     undecodable = missing;
                 }
@@ -505,8 +530,10 @@ impl Renderer {
             transform.x += shape.shift;
             let opacity = transform.opacity * clip.effects.fade_at(local_t, clip.duration) * shape.opacity;
             let source = clip.source_start + clip.speed.offset(local_t, clip.duration);
-            if clip.source_colour != SourceColour::Rec709 {
-                self.inputs.entry(clip.source_colour).or_insert_with(|| (PathBuf::from(format!("input:{:?}", clip.source_colour)), clip.source_colour.table()));
+            let aces = timeline.aces;
+            if (clip.source_colour != SourceColour::Rec709 || aces) && !(aces && clip.nested.is_some()) {
+                let colour = clip.source_colour;
+                self.inputs.entry((colour, aces)).or_insert_with(|| (PathBuf::from(format!("input:{colour:?}:{aces}")), if aces { colour.aces_table() } else { colour.table() }));
             }
             pictures.push((w, h, rgba, transform, opacity, shape.crop, clip, primary, nodes, source));
         }
@@ -526,17 +553,12 @@ impl Renderer {
                     let node = &clip.nodes[*index];
                     node_looks[slot] = toned.get(key).map(|(key, lut)| NodeLook { lut: (key.as_path(), lut), qualifier: node.qualifier, window: node.window_at(*source), parallel: node.parallel, show_mask: clip.show_mask == Some(*index) });
                 }
-                let input = inputs.get(&clip.source_colour).map(|(key, table)| (key.as_path(), table));
+                let input = if timeline.aces && clip.nested.is_some() { None } else { inputs.get(&(clip.source_colour, timeline.aces)).map(|(key, table)| (key.as_path(), table)) };
                 let look = Look { grade: clip.grade, effects: clip.effects, lut, lut_strength: strength, nodes: node_looks, input, keyer: clip.keyer, matte: clip.matte, show_matte: clip.show_matte };
                 Layer { rgba, width: *w, height: *h, transform: *transform, opacity: *opacity, crop: *crop, look }
             })
             .collect();
-        let mut canvas = gpu.compose(&layers, (width, height), timeline.background).map_err(|e| format!("Could not draw the picture: {}", e.message()))?;
-        for tc in &timeline.text_clips {
-            if t >= tc.timeline_start && t < tc.timeline_start + tc.duration {
-                composite_text(&mut canvas, width, height, &tc.overlay.at(t - tc.timeline_start, tc.duration));
-            }
-        }
+        let canvas = gpu.compose(&layers, (width, height), timeline.background).map_err(|e| format!("Could not draw the picture: {}", e.message()))?;
         Ok((canvas, undecodable))
     }
 }
@@ -841,6 +863,7 @@ mod tests {
             background: Background::White,
             effects: Vec::new(),
             chains: Vec::new(),
+            aces: false,
         };
         let out = dir.join("still.png");
         export_still_frame(&timeline, 1.0, 160, 90, &out, false).unwrap();
@@ -863,6 +886,8 @@ mod tests {
         assert!((i32::from(rgba[0]) - 128).abs() <= 3 && rgba[1] < 3 && rgba[2] < 3, "the red curve halves the red: {:?}", &rgba[..3]);
         let (rgba, _) = renderer.render(&toned(Tone::default()), 1.0, 16, 9, true).unwrap();
         assert_eq!(&rgba[..3], [255, 0, 0], "and a straight one leaves it");
+        let (rgba, _) = renderer.render(&TimelineSpec { aces: true, ..toned(Tone::default()) }, 1.0, 16, 9, true).unwrap();
+        assert!(rgba[0] > 150 && rgba[0] < 255 && rgba[1] < 60 && rgba[2] < 60, "through ACES, red is still red, rolled off a little: {:?}", &rgba[..3]);
         let invert = Path::new("built-in/render-invert.dll");
         crate::frei0r::invert::install(invert);
         let filtered = TimelineSpec { video_clips: vec![VideoClipSpec { filters: vec![FilterSlot { path: invert.to_path_buf(), name: "Test Invert".to_owned(), ..FilterSlot::default() }], ..clip(Transform::default()) }], background: Background::Black, ..TimelineSpec::default() };
@@ -892,6 +917,7 @@ mod tests {
             background: Background::Black,
             effects: Vec::new(),
             chains: Vec::new(),
+            aces: false,
         };
         let cfg = ExportConfig {
             output_path: out.clone(),
