@@ -7,7 +7,7 @@ use crate::{
     ffmpeg::{Hdr, Intermediate, Writer},
     filters::{Filter, FilterSlot, open as open_filter},
     fx::{Background, ColorGrade, Effects, Keyer, Lut, MAX_NODES, Node, SourceColour, TextOverlay, Tone, Transform, Window, composite_text, load_photo, steady},
-    gpu::{Compositor, Layer, Look, NodeLook},
+    gpu::{Compositor, Layer, Look, NodeLook, Pixels},
     loudness::{gain_to, measure},
     mix::{ChainSpec, InsertSlots, Inserts, SoundCache, mix, voices},
     plugins::PluginSlot,
@@ -407,15 +407,28 @@ fn between_frames(viewer: &mut Pictures, at: f32, fps: f32, retime: Retime, exac
     Some((w, h, made))
 }
 
+enum Frame {
+    Narrow(Vec<u8>),
+    Wide(Vec<u16>),
+}
+
+enum Canvas {
+    Narrow(Vec<u8>),
+    Wide(Vec<f32>),
+}
+
 /// Draws a timeline's pictures, keeping the files it has open and its compositor from
 /// one picture to the next.
 #[derive(Default)]
 pub struct Renderer {
+    deep: bool,
+    hdr: bool,
+    deep_viewers: HashMap<PathBuf, Option<crate::ffmpeg::Reader>>,
     viewers: HashMap<PathBuf, Option<Pictures>>,
     photos: HashMap<PathBuf, Option<(usize, usize, Vec<u8>)>>,
     luts: HashMap<PathBuf, Option<Lut>>,
     toned: HashMap<u64, (PathBuf, Lut)>,
-    inputs: HashMap<(SourceColour, bool), (PathBuf, Lut)>,
+    inputs: HashMap<(SourceColour, bool, bool), (PathBuf, Lut)>,
     view: Option<Lut>,
     settled: HashMap<PathBuf, (f32, Vec<u8>)>,
     filters: HashMap<(PathBuf, String, usize), Box<dyn Filter>>,
@@ -438,6 +451,12 @@ fn tone_key(lut: Option<&PathBuf>, strength: f32, tone: &Tone) -> u64 {
 }
 
 impl Renderer {
+    /// A renderer for an export: log and HDR footage read at 16 bits a channel through
+    /// FFmpeg, and with `hdr`, their light past white kept for an HDR file.
+    pub fn for_export(hdr: bool) -> Renderer {
+        Renderer { deep: true, hdr, ..Renderer::default() }
+    }
+
     /// The key of the one table `lut` at `strength` and then `tone` come to, baked now
     /// if it was not yet.
     fn bake(&mut self, lut: Option<&PathBuf>, strength: f32, tone: &Tone) -> u64 {
@@ -456,7 +475,7 @@ impl Renderer {
     /// or a video without a decoder for its codec). Fails only when Direct3D cannot
     /// start.
     pub fn render(&mut self, timeline: &TimelineSpec, t: f32, width: usize, height: usize, exact: bool) -> std::result::Result<(Vec<u8>, Option<PathBuf>), String> {
-        let (mut canvas, missing) = self.draw(timeline, t, width, height, exact)?;
+        let (mut canvas, missing) = self.draw_narrow(timeline, t, width, height, exact)?;
         if timeline.aces {
             let view = self.view.get_or_insert_with(crate::fx::aces_view_table);
             for pixel in canvas.chunks_exact_mut(4) {
@@ -474,8 +493,59 @@ impl Renderer {
         Ok((canvas, missing))
     }
 
+    /// `render` in floating point, four floats a pixel, with what is brighter than
+    /// white kept above 1 for an HDR file.
+    pub fn render_wide(&mut self, timeline: &TimelineSpec, t: f32, width: usize, height: usize, exact: bool) -> std::result::Result<(Vec<f32>, Option<PathBuf>), String> {
+        let (canvas, missing) = self.draw(timeline, t, width, height, exact, true)?;
+        let mut canvas = match canvas {
+            Canvas::Wide(canvas) => canvas,
+            Canvas::Narrow(bytes) => bytes.iter().map(|v| f32::from(*v) / 255.0).collect(),
+        };
+        if timeline.aces {
+            let view = self.view.get_or_insert_with(crate::fx::aces_view_table);
+            for pixel in canvas.chunks_exact_mut(4) {
+                let shown = view.sample([pixel[0], pixel[1], pixel[2]]);
+                pixel[..3].copy_from_slice(&shown);
+            }
+        }
+        let texts: Vec<_> = timeline.text_clips.iter().filter(|tc| t >= tc.timeline_start && t < tc.timeline_start + tc.duration).collect();
+        if !texts.is_empty() {
+            let before: Vec<u8> = canvas.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8).collect();
+            let mut lettered = before.clone();
+            for tc in texts {
+                composite_text(&mut lettered, width, height, &tc.overlay.at(t - tc.timeline_start, tc.duration));
+            }
+            for ((pixel, was), now) in canvas.chunks_exact_mut(4).zip(before.chunks_exact(4)).zip(lettered.chunks_exact(4)) {
+                if was != now {
+                    pixel.iter_mut().zip(now).for_each(|(v, n)| *v = f32::from(*n) / 255.0);
+                }
+            }
+        }
+        Ok((canvas, missing))
+    }
+
+    fn draw_narrow(&mut self, timeline: &TimelineSpec, t: f32, width: usize, height: usize, exact: bool) -> std::result::Result<(Vec<u8>, Option<PathBuf>), String> {
+        let (canvas, missing) = self.draw(timeline, t, width, height, exact, false)?;
+        let canvas = match canvas {
+            Canvas::Narrow(bytes) => bytes,
+            Canvas::Wide(floats) => floats.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8).collect(),
+        };
+        Ok((canvas, missing))
+    }
+
+    /// A frame of `clip`'s file at 16 bits a channel, when it is log or HDR footage
+    /// read for an export and nothing worked out on the processor needs it at 8.
+    fn deep_frame(&mut self, clip: &VideoClipSpec, at: f32, most: (u32, u32), exact: bool) -> Option<(usize, usize, Vec<u16>)> {
+        let worked_on_processor = clip.filters.iter().any(|s| s.enabled) || clip.cutout.is_some() || clip.graph.is_some() || clip.effects.denoise_time > 0.0 || (exact && clip.retime != Retime::Nearest);
+        if !self.deep || clip.source_colour == SourceColour::Rec709 || clip.is_photo || clip.nested.is_some() || worked_on_processor {
+            return None;
+        }
+        let reader = self.deep_viewers.entry(clip.path.clone()).or_insert_with(|| crate::ffmpeg::Reader::open_wide(&clip.path, most));
+        reader.as_mut()?.frame_wide(Duration::from_secs_f32(at.max(0.0)))
+    }
+
     /// The timeline's layers drawn, before its text and its output transform.
-    fn draw(&mut self, timeline: &TimelineSpec, t: f32, width: usize, height: usize, exact: bool) -> std::result::Result<(Vec<u8>, Option<PathBuf>), String> {
+    fn draw(&mut self, timeline: &TimelineSpec, t: f32, width: usize, height: usize, exact: bool, wide: bool) -> std::result::Result<(Canvas, Option<PathBuf>), String> {
         let mut undecodable = None;
         let mut pictures = Vec::new();
         if self.toned.len() >= 48 {
@@ -483,9 +553,12 @@ impl Renderer {
         }
         for (clip, shape) in timeline.drawn_at(t) {
             let local_t = (t - clip.timeline_start).clamp(0.0, (clip.duration - 1e-3).max(0.0));
-            let raw = if let Some(inner) = &clip.nested {
+            let deep = self.deep_frame(clip, (clip.source_start + clip.speed.offset(local_t, clip.duration)).max(0.0), (width as u32, height as u32), exact);
+            let raw = if deep.is_some() {
+                None
+            } else if let Some(inner) = &clip.nested {
                 let inner_t = clip.source_start + clip.speed.offset(local_t, clip.duration);
-                let (rgba, missing) = if timeline.aces { self.draw(inner, inner_t, width, height, exact)? } else { self.render(inner, inner_t, width, height, exact)? };
+                let (rgba, missing) = if timeline.aces { self.draw_narrow(inner, inner_t, width, height, exact)? } else { self.render(inner, inner_t, width, height, exact)? };
                 if missing.is_some() {
                     undecodable = missing;
                 }
@@ -506,49 +579,57 @@ impl Renderer {
                     found
                 }
             };
-            let Some((w, h, mut rgba)) = raw else {
-                undecodable = Some(clip.path.clone());
-                continue;
+            let (w, h, mut frame) = match (deep, raw) {
+                (Some((w, h, words)), _) => (w, h, Frame::Wide(words)),
+                (None, Some((w, h, rgba))) => (w, h, Frame::Narrow(rgba)),
+                (None, None) => {
+                    undecodable = Some(clip.path.clone());
+                    continue;
+                }
             };
-            for (n, slot) in clip.filters.iter().enumerate().filter(|(_, s)| s.enabled) {
-                let key = (slot.path.clone(), slot.id.clone(), n);
-                if !self.filters.contains_key(&key) {
-                    let Ok((filter, _)) = open_filter(slot.format, &slot.path, &slot.id) else { continue };
-                    self.filters.insert(key.clone(), filter);
+            if let Frame::Narrow(taken) = &mut frame {
+                let mut rgba = std::mem::take(taken);
+                for (n, slot) in clip.filters.iter().enumerate().filter(|(_, s)| s.enabled) {
+                    let key = (slot.path.clone(), slot.id.clone(), n);
+                    if !self.filters.contains_key(&key) {
+                        let Ok((filter, _)) = open_filter(slot.format, &slot.path, &slot.id) else { continue };
+                        self.filters.insert(key.clone(), filter);
+                    }
+                    if let Some(filter) = self.filters.get_mut(&key) {
+                        let at = f64::from(clip.source_start + clip.speed.offset(local_t, clip.duration));
+                        slot.params.iter().for_each(|p| filter.set(p.id, crate::plugins::value_at(&slot.keys, p.id, at, p.value)));
+                        filter.apply(at, &mut rgba, w, h);
+                    }
                 }
-                if let Some(filter) = self.filters.get_mut(&key) {
-                    let at = f64::from(clip.source_start + clip.speed.offset(local_t, clip.duration));
-                    slot.params.iter().for_each(|p| filter.set(p.id, crate::plugins::value_at(&slot.keys, p.id, at, p.value)));
-                    filter.apply(at, &mut rgba, w, h);
-                }
-            }
-            if let Some(model) = &clip.cutout
-                && let Some(cutout) = self.cutouts.entry(model.clone()).or_insert_with(|| Cutout::open(model).ok())
-                && let Ok(alpha) = cutout.alpha(&rgba, w, h)
-            {
-                for (pixel, kept) in rgba.chunks_exact_mut(4).zip(alpha) {
-                    pixel[3] = ((u16::from(pixel[3]) * u16::from(kept)) / 255) as u8;
-                }
-            }
-            if let Some(graph) = &clip.graph {
-                let at = clip.source_start + clip.speed.offset(local_t, clip.duration);
-                let (photos, viewers) = (&mut self.photos, &mut self.viewers);
-                let mut media = |path: &Path| graph_media(photos, viewers, path, at, (w, h));
-                rgba = graph.evaluate(&GraphPicture::from_bytes(w, h, &rgba), &mut media).to_bytes();
-            }
-            if clip.effects.denoise_time > 0.0 && !clip.is_photo && clip.nested.is_none() {
-                let at = clip.source_start + clip.speed.offset(local_t, clip.duration);
-                if let Some((before, previous)) = self.settled.get(&clip.path)
-                    && previous.len() == rgba.len()
-                    && (at - before).abs() > 1e-4
-                    && (at - before).abs() < 0.1
+                if let Some(model) = &clip.cutout
+                    && let Some(cutout) = self.cutouts.entry(model.clone()).or_insert_with(|| Cutout::open(model).ok())
+                    && let Ok(alpha) = cutout.alpha(&rgba, w, h)
                 {
-                    steady(previous, &mut rgba, clip.effects.denoise_time);
+                    for (pixel, kept) in rgba.chunks_exact_mut(4).zip(alpha) {
+                        pixel[3] = ((u16::from(pixel[3]) * u16::from(kept)) / 255) as u8;
+                    }
                 }
-                if self.settled.len() >= 8 && !self.settled.contains_key(&clip.path) {
-                    self.settled.clear();
+                if let Some(graph) = &clip.graph {
+                    let at = clip.source_start + clip.speed.offset(local_t, clip.duration);
+                    let (photos, viewers) = (&mut self.photos, &mut self.viewers);
+                    let mut media = |path: &Path| graph_media(photos, viewers, path, at, (w, h));
+                    rgba = graph.evaluate(&GraphPicture::from_bytes(w, h, &rgba), &mut media).to_bytes();
                 }
-                self.settled.insert(clip.path.clone(), (at, rgba.clone()));
+                if clip.effects.denoise_time > 0.0 && !clip.is_photo && clip.nested.is_none() {
+                    let at = clip.source_start + clip.speed.offset(local_t, clip.duration);
+                    if let Some((before, previous)) = self.settled.get(&clip.path)
+                        && previous.len() == rgba.len()
+                        && (at - before).abs() > 1e-4
+                        && (at - before).abs() < 0.1
+                    {
+                        steady(previous, &mut rgba, clip.effects.denoise_time);
+                    }
+                    if self.settled.len() >= 8 && !self.settled.contains_key(&clip.path) {
+                        self.settled.clear();
+                    }
+                    self.settled.insert(clip.path.clone(), (at, rgba.clone()));
+                }
+                *taken = rgba;
             }
             if let Some(file) = &clip.lut {
                 self.luts.entry(file.clone()).or_insert_with(|| Lut::read(file).ok());
@@ -560,20 +641,31 @@ impl Renderer {
             let opacity = transform.opacity * clip.effects.fade_at(local_t, clip.duration) * shape.opacity;
             let source = clip.source_start + clip.speed.offset(local_t, clip.duration);
             let aces = timeline.aces;
+            let open = self.hdr && !aces;
             if (clip.source_colour != SourceColour::Rec709 || aces) && !(aces && clip.nested.is_some()) {
                 let colour = clip.source_colour;
-                self.inputs.entry((colour, aces)).or_insert_with(|| (PathBuf::from(format!("input:{colour:?}:{aces}")), if aces { colour.aces_table() } else { colour.table() }));
+                self.inputs.entry((colour, aces, open)).or_insert_with(|| {
+                    let table = if aces {
+                        colour.aces_table()
+                    } else if open {
+                        colour.open_table()
+                    } else {
+                        colour.table()
+                    };
+                    (PathBuf::from(format!("input:{colour:?}:{aces}:{open}")), table)
+                });
             }
-            pictures.push((w, h, rgba, transform, opacity, shape.crop, clip, primary, nodes, source));
+            pictures.push((w, h, frame, transform, opacity, shape.crop, clip, primary, nodes, source));
         }
         let gpu = match &mut self.gpu {
             Some(gpu) => gpu,
             None => self.gpu.insert(Compositor::new().map_err(|e| format!("Direct3D could not start: {}", e.message()))?),
         };
         let (luts, toned, inputs) = (&self.luts, &self.toned, &self.inputs);
+        let open = self.hdr && !timeline.aces;
         let layers: Vec<Layer> = pictures
             .iter()
-            .map(|(w, h, rgba, transform, opacity, crop, clip, primary, nodes, source)| {
+            .map(|(w, h, frame, transform, opacity, crop, clip, primary, nodes, source)| {
                 let baked = primary.and_then(|key| toned.get(&key)).map(|(key, lut)| (key.as_path(), lut));
                 let lut = baked.or_else(|| clip.lut.as_deref().and_then(|file| Some((file, luts.get(file)?.as_ref()?))));
                 let strength = if baked.is_some() { 1.0 } else { clip.lut_strength };
@@ -582,12 +674,17 @@ impl Renderer {
                     let node = &clip.nodes[*index];
                     node_looks[slot] = toned.get(key).map(|(key, lut)| NodeLook { lut: (key.as_path(), lut), qualifier: node.qualifier, window: node.window_at(*source), parallel: node.parallel, show_mask: clip.show_mask == Some(*index) });
                 }
-                let input = if timeline.aces && clip.nested.is_some() { None } else { inputs.get(&(clip.source_colour, timeline.aces)).map(|(key, table)| (key.as_path(), table)) };
+                let input = if timeline.aces && clip.nested.is_some() { None } else { inputs.get(&(clip.source_colour, timeline.aces, open)).map(|(key, table)| (key.as_path(), table)) };
                 let look = Look { grade: clip.grade, effects: clip.effects, lut, lut_strength: strength, nodes: node_looks, input, keyer: clip.keyer, matte: clip.matte, show_matte: clip.show_matte };
-                Layer { rgba, width: *w, height: *h, transform: *transform, opacity: *opacity, crop: *crop, look }
+                let pixels = match frame {
+                    Frame::Narrow(bytes) => Pixels::Narrow(bytes),
+                    Frame::Wide(words) => Pixels::Wide(words),
+                };
+                Layer { pixels, width: *w, height: *h, transform: *transform, opacity: *opacity, crop: *crop, look }
             })
             .collect();
-        let canvas = gpu.compose(&layers, (width, height), timeline.background).map_err(|e| format!("Could not draw the picture: {}", e.message()))?;
+        let failed = |e: windows::core::Error| format!("Could not draw the picture: {}", e.message());
+        let canvas = if wide { Canvas::Wide(gpu.compose_wide(&layers, (width, height), timeline.background).map_err(failed)?) } else { Canvas::Narrow(gpu.compose(&layers, (width, height), timeline.background).map_err(failed)?) };
         Ok((canvas, undecodable))
     }
 }
@@ -651,18 +748,29 @@ pub fn export_timeline(
             return Err(format!("{} already exists", file_name(&config.output_path)));
         }
         let mut writer = Writer::create(&config.output_path, kind, (width, height), fps, &mixed_for(timeline, config)?)?;
-        let mut renderer = Renderer::default();
+        let hdr = matches!(kind, Intermediate::ProResHdr(_));
+        let mut renderer = Renderer::for_export(hdr);
         for frame_idx in 0..total_frames {
             if cancel.load(Relaxed) {
                 drop(writer);
                 let _ = std::fs::remove_file(&config.output_path);
                 return Err("Export cancelled.".to_owned());
             }
-            let (rgba, undecodable) = renderer.render(timeline, frame_idx as f32 / fps as f32, width as usize, height as usize, true)?;
+            let t = frame_idx as f32 / fps as f32;
+            let undecodable = if hdr {
+                let (picture, undecodable) = renderer.render_wide(timeline, t, width as usize, height as usize, true)?;
+                writer.push_wide(&picture)?;
+                undecodable
+            } else {
+                let (rgba, undecodable) = renderer.render(timeline, t, width as usize, height as usize, true)?;
+                writer.push(&rgba)?;
+                undecodable
+            };
             if let Some(path) = undecodable {
+                drop(writer);
+                let _ = std::fs::remove_file(&config.output_path);
                 return Err(format!("Could not decode {}", file_name(&path)));
             }
-            writer.push(&rgba)?;
             progress(((frame_idx + 1) as f32 / total_frames as f32) * 0.95);
         }
         writer.finish()?;
@@ -675,7 +783,7 @@ pub fn export_timeline(
     }
     let mut video = OfflineVideo::create(&config.output_path, container, config.codec, (width, height), fps, config.bitrate_kbps, config.rate_control, &mixed_for(timeline, config)?)?;
 
-    let mut renderer = Renderer::default();
+    let mut renderer = Renderer::for_export(false);
     for frame_idx in 0..total_frames {
         if cancel.load(Relaxed) {
             return Err("Export cancelled.".to_owned());
@@ -836,11 +944,20 @@ mod tests {
         export_timeline(&timeline, &config, 0.0, |_| {}, Arc::new(AtomicBool::new(false))).unwrap();
         let probe = crate::ffmpeg::probe(&out).unwrap();
         assert_eq!(probe.size, (128, 72));
-        let from_master = TimelineSpec { video_clips: vec![VideoClipSpec { path: out.clone(), is_photo: false, fps: 25.0, ..still }], background: Background::Black, ..TimelineSpec::default() };
+        let from_master = TimelineSpec { video_clips: vec![VideoClipSpec { path: out.clone(), is_photo: false, fps: 25.0, ..still.clone() }], background: Background::Black, ..TimelineSpec::default() };
         let (rgba, missing) = Renderer::default().render(&from_master, 0.2, 128, 72, true).unwrap();
         assert_eq!(missing, None, "the master is read, through FFmpeg if Windows cannot");
         let px = &rgba[(36 * 128 + 64) * 4..][..3];
         assert!(px[1] > 170 && px[0] < 40 && px[2] < 40, "green comes back: {px:?}");
+
+        let bright = TimelineSpec { video_clips: vec![VideoClipSpec { grade: ColorGrade { exposure: 1.5, ..ColorGrade::default() }, ..still.clone() }], background: Background::Black, ..TimelineSpec::default() };
+        let hdr = dir.join("hdr.mov");
+        export_timeline(&bright, &ExportConfig { output_path: hdr.clone(), format: ExportFormat::HdrPq, ..config }, 0.0, |_| {}, Arc::new(AtomicBool::new(false))).unwrap();
+        let from_hdr = TimelineSpec { video_clips: vec![VideoClipSpec { path: hdr, is_photo: false, fps: 25.0, source_colour: SourceColour::Pq, ..still }], background: Background::Black, ..TimelineSpec::default() };
+        let (wide, missing) = Renderer::for_export(true).render_wide(&from_hdr, 0.2, 128, 72, true).unwrap();
+        assert_eq!(missing, None);
+        let px = &wide[(36 * 128 + 64) * 4..][..3];
+        assert!(px[1] > 1.9 && px[1] < 2.5 && px[0] < 0.4 && px[2] < 0.4, "the green graded past white comes back from the HDR master at its light: {px:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -919,6 +1036,16 @@ mod tests {
         assert_eq!(&rgba[..3], [255, 0, 0], "and a straight one leaves it");
         let (rgba, _) = renderer.render(&TimelineSpec { aces: true, ..toned(Tone::default()) }, 1.0, 16, 9, true).unwrap();
         assert!(rgba[0] > 150 && rgba[0] < 255 && rgba[1] < 60 && rgba[2] < 60, "through ACES, red is still red, rolled off a little: {:?}", &rgba[..3]);
+
+        let pushed = TimelineSpec { video_clips: vec![VideoClipSpec { grade: ColorGrade { exposure: 1.5, ..ColorGrade::default() }, ..clip(Transform::default()) }], background: Background::Black, ..TimelineSpec::default() };
+        let (wide, _) = Renderer::for_export(true).render_wide(&pushed, 1.0, 16, 9, true).unwrap();
+        assert!(wide[0] > 2.5, "red graded past white keeps its light for an HDR file: {}", wide[0]);
+        assert_eq!(Renderer::default().render(&pushed, 1.0, 16, 9, true).unwrap().0[0], 255);
+        let pq = TimelineSpec { video_clips: vec![VideoClipSpec { source_colour: SourceColour::Pq, ..clip(Transform::default()) }], background: Background::Black, ..TimelineSpec::default() };
+        let (wide, _) = Renderer::for_export(true).render_wide(&pq, 1.0, 16, 9, true).unwrap();
+        assert!(wide[0] > 4.0, "a PQ file's 10,000-nit red stays far past white: {}", wide[0]);
+        let (sdr, _) = Renderer::for_export(false).render_wide(&pq, 1.0, 16, 9, true).unwrap();
+        assert!(sdr[0] <= 1.0 && sdr[0] > 0.8, "and rolls off below white for SDR: {}", sdr[0]);
         let invert = Path::new("built-in/render-invert.dll");
         crate::frei0r::invert::install(invert);
         let filtered = TimelineSpec { video_clips: vec![VideoClipSpec { filters: vec![FilterSlot { path: invert.to_path_buf(), name: "Test Invert".to_owned(), ..FilterSlot::default() }], ..clip(Transform::default()) }], background: Background::Black, ..TimelineSpec::default() };

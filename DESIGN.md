@@ -345,9 +345,8 @@ every codec.
    camera log or HDR) is decoded to scene light, its gamut taken to Rec.709, the
    highlights above 0.6 rolled off toward white, and the result encoded with a 2.4
    gamma; all of that is a 65-point table the shader applies first, so the grade
-   and the nodes work on Rec.709 as they always did. Frames still come from Windows
-   in 8 bits, so HDR sources band more than they would in 10; delivering HDR waits
-   for a 10-bit encoder in the engine.
+   and the nodes work on Rec.709 as they always did. For an HDR master the table
+   leaves out the roll-off, so light past white stays above 1 (decision 39).
 28. **Keys and masks are the layer's alpha.** The keyer works on the file's own
    colour, before the grade: a chroma key measures distance in Rec.709 chroma, so
    brightness does not move it, and spill removal takes away the part of each
@@ -422,13 +421,21 @@ every codec.
    10, which today's models have outgrown. ONNX Runtime's own DLL is bundled instead
    and reached through its C API, whose table only ever grows, so the places of its
    functions hold for later versions too.
-39. **HDR masters carry the SDR picture at reference white.** The compositor and
-   the grade work in 8-bit Rec.709, so an HDR master takes that picture to linear
-   light, to the Rec.2020 gamut, and encodes it as PQ or HLG with diffuse white at
-   203 nits (BT.2408), into 16-bit RGB that FFmpeg turns into 10-bit ProRes with
-   the right tags and matrix. The file is a correct HDR file whose highlights stop
-   at white; going above it needs a float pipeline. SDR masters now say BT.709 and
-   are converted with its matrix too.
+39. **The picture is floating point past the decoder, and 1 is diffuse white.**
+   Layers are composited on a half-float canvas, in Rec.709 with a 2.4 gamma, and
+   the grade, tables and nodes carry what is brighter than 1 instead of clipping it
+   (a table is looked up at the clipped colour and the excess added back). The
+   preview and SDR files take the canvas to 8 bits, which clips at white as before;
+   screen and multiply layers clip at white first, since their blends assume it.
+   An HDR master reads the canvas as floats, takes it to linear light and the
+   Rec.2020 gamut, and encodes PQ or HLG with diffuse white at 203 nits (BT.2408),
+   into 16-bit RGB that FFmpeg turns into 10-bit ProRes with the right tags. An
+   export reads log and HDR files through FFmpeg at 16 bits a channel; a clip that
+   needs its pixels on the processor (plugins, background removal, a graph, noise
+   reduction over time, retiming between frames) or a nested sequence stays at 8
+   bits, which those stages work in. The preview keeps Windows' 8-bit decoders for
+   speed. An ACES sequence goes through its Rec.709 output transform, so its HDR
+   masters stop at white.
 40. **A plugin's keys live in its slot.** Keys are kept beside a slot's settings, at
    seconds of the clip's source for a video effect (so trims and speed keep them on
    the same pictures) and of the timeline for an audio plugin. A video effect is set

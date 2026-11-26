@@ -387,6 +387,16 @@ impl SourceColour {
 
     /// The Rec.709 colour the file's `c` shows as.
     pub fn to_display(self, c: [f32; 3]) -> [f32; 3] {
+        self.displayed(c, true)
+    }
+
+    /// `to_display` for an HDR picture: light past white kept above 1 instead of
+    /// rolled off below it.
+    pub fn to_open_display(self, c: [f32; 3]) -> [f32; 3] {
+        self.displayed(c, false)
+    }
+
+    fn displayed(self, c: [f32; 3], roll_off: bool) -> [f32; 3] {
         if self == SourceColour::Rec709 {
             return c;
         }
@@ -394,15 +404,24 @@ impl SourceColour {
         let m = self.to_rec709();
         let shoulder = |x: f32| {
             const KNEE: f32 = 0.6;
-            if x <= KNEE { x.max(0.0) } else { KNEE + (1.0 - KNEE) * (1.0 - (-(x - KNEE) / (1.0 - KNEE)).exp()) }
+            if x <= KNEE || !roll_off { x.max(0.0) } else { KNEE + (1.0 - KNEE) * (1.0 - (-(x - KNEE) / (1.0 - KNEE)).exp()) }
         };
         std::array::from_fn(|i| shoulder(m[i][0] * light[0] + m[i][1] * light[1] + m[i][2] * light[2]).powf(1.0 / 2.4))
     }
 
     /// The table that does `to_display`, 65 points a side.
     pub fn table(self) -> Lut {
+        self.table_of(true)
+    }
+
+    /// The table that does `to_open_display`, 65 points a side.
+    pub fn open_table(self) -> Lut {
+        self.table_of(false)
+    }
+
+    fn table_of(self, roll_off: bool) -> Lut {
         let size = 65;
-        let rgb = (0..size * size * size).map(|i| self.to_display([i % size, i / size % size, i / (size * size)].map(|v| v as f32 / (size - 1) as f32))).collect();
+        let rgb = (0..size * size * size).map(|i| self.displayed([i % size, i / size % size, i / (size * size)].map(|v| v as f32 / (size - 1) as f32), roll_off)).collect();
         Lut { size, rgb }
     }
 }

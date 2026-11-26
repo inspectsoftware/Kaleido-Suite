@@ -92,6 +92,7 @@ pub struct Reader {
     file: PathBuf,
     size: (usize, usize),
     fps: f32,
+    wide: bool,
     running: Option<(Child, ChildStdout, f32)>,
 }
 
@@ -99,7 +100,14 @@ impl Reader {
     /// A reader of `file` drawing its pictures within `most`, when it has pictures.
     pub fn open(file: &Path, most: (u32, u32)) -> Option<Reader> {
         let probe = probe(file).filter(|p| p.has_video && p.size.0 > 0)?;
-        Some(Reader { file: file.to_path_buf(), size: fitted(probe.size, most), fps: if probe.fps > 0.0 { probe.fps } else { 30.0 }, running: None })
+        Some(Reader { file: file.to_path_buf(), size: fitted(probe.size, most), fps: if probe.fps > 0.0 { probe.fps } else { 30.0 }, wide: false, running: None })
+    }
+
+    /// A reader of `file` that gives 16 bits a channel, for files with more than 8.
+    pub fn open_wide(file: &Path, most: (u32, u32)) -> Option<Reader> {
+        let mut reader = Reader::open(file, most)?;
+        reader.wide = true;
+        Some(reader)
     }
 
     fn start(&mut self, at: f32) -> Option<()> {
@@ -108,7 +116,7 @@ impl Reader {
         let mut child = tool("ffmpeg.exe")?
             .args(["-v", "error", "-ss", &format!("{:.4}", at.max(0.0)), "-i"])
             .arg(&self.file)
-            .args(["-an", "-vf", &format!("scale={w}:{h}"), "-pix_fmt", "rgba", "-f", "rawvideo", "-"])
+            .args(["-an", "-vf", &format!("scale={w}:{h}"), "-pix_fmt", if self.wide { "rgba64le" } else { "rgba" }, "-f", "rawvideo", "-"])
             .spawn()
             .ok()?;
         let out = child.stdout.take()?;
@@ -125,6 +133,19 @@ impl Reader {
 
     /// The picture at `at`, read on from the one before when it follows it.
     pub fn frame(&mut self, at: Duration) -> Option<(usize, usize, Vec<u8>)> {
+        let picture = self.read(at)?;
+        let (w, h) = self.size;
+        Some((w, h, if self.wide { picture.chunks_exact(2).map(|c| c[1]).collect() } else { picture }))
+    }
+
+    /// `frame` at 16 bits a channel, from a reader opened with `open_wide`.
+    pub fn frame_wide(&mut self, at: Duration) -> Option<(usize, usize, Vec<u16>)> {
+        let picture = self.read(at)?;
+        let (w, h) = self.size;
+        Some((w, h, if self.wide { picture.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect() } else { picture.iter().map(|v| u16::from(*v) * 257).collect() }))
+    }
+
+    fn read(&mut self, at: Duration) -> Option<Vec<u8>> {
         let at = at.as_secs_f32();
         let step = 1.0 / self.fps;
         let follows = self.running.as_ref().is_some_and(|(_, _, next)| at >= *next - 1.5 * step && at <= *next + 2.0);
@@ -132,7 +153,7 @@ impl Reader {
             self.start(at)?;
         }
         let (w, h) = self.size;
-        let mut picture = vec![0u8; w * h * 4];
+        let mut picture = vec![0u8; w * h * if self.wide { 8 } else { 4 }];
         loop {
             let (_, out, next) = self.running.as_mut()?;
             if out.read_exact(&mut picture).is_err() {
@@ -142,7 +163,7 @@ impl Reader {
             let shown = *next;
             *next += step;
             if shown + 0.5 * step >= at {
-                return Some((w, h, picture));
+                return Some(picture);
             }
         }
     }
@@ -197,22 +218,41 @@ fn encode_hdr(hdr: Hdr, light: f32) -> f32 {
     }
 }
 
+/// The most light PQ carries, 10,000 nits, as a multiple of diffuse white.
+const PEAK: f32 = 10_000.0 / 203.0;
+
 /// An 8-bit Rec.709 RGBA picture as 16-bit Rec.2020 RGB carrying it as HDR: its
 /// colours taken to the wider gamut and its white put at 203 nits.
 pub fn to_hdr(rgba: &[u8], hdr: Hdr) -> Vec<u8> {
-    let linear: Vec<f32> = (0..256).map(|v| (v as f32 / 255.0).powf(2.4)).collect();
+    to_hdr_wide(&rgba.iter().map(|v| f32::from(*v) / 255.0).collect::<Vec<_>>(), hdr)
+}
+
+/// A Rec.709 RGBA picture in floating point, 1 for diffuse white, as 16-bit Rec.2020
+/// RGB carrying it as HDR: white at 203 nits and what is brighter above it, up to
+/// what the carrier holds.
+pub fn to_hdr_wide(rgba: &[f32], hdr: Hdr) -> Vec<u8> {
     let steps = 4096;
-    let encoded: Vec<f32> = (0..=steps).map(|i| encode_hdr(hdr, i as f32 / steps as f32)).collect();
-    let encode = |v: f32| {
-        let at = v.clamp(0.0, 1.0) * steps as f32;
+    let linear: Vec<f32> = (0..=steps).map(|i| (i as f32 / steps as f32).powf(2.4)).collect();
+    let to_light = |v: f32| {
+        if v > 1.0 {
+            return v.powf(2.4).min(PEAK);
+        }
+        let at = v.max(0.0) * steps as f32;
         let i = (at as usize).min(steps - 1);
-        encoded[i] + (encoded[i + 1] - encoded[i]) * (at - i as f32)
+        linear[i] + (linear[i + 1] - linear[i]) * (at - i as f32)
+    };
+    let below: Vec<f32> = (0..=steps).map(|i| encode_hdr(hdr, i as f32 / steps as f32)).collect();
+    let above: Vec<f32> = (0..=steps).map(|i| encode_hdr(hdr, 1.0 + (PEAK - 1.0) * i as f32 / steps as f32)).collect();
+    let encode = |light: f32| {
+        let (table, at) = if light <= 1.0 { (&below, light.max(0.0) * steps as f32) } else { (&above, (light.min(PEAK) - 1.0) / (PEAK - 1.0) * steps as f32) };
+        let i = (at as usize).min(steps - 1);
+        table[i] + (table[i + 1] - table[i]) * (at - i as f32)
     };
     let mut out = Vec::with_capacity(rgba.len() / 4 * 6);
     for p in rgba.chunks_exact(4) {
-        let c = [linear[p[0] as usize], linear[p[1] as usize], linear[p[2] as usize]];
+        let c = [to_light(p[0]), to_light(p[1]), to_light(p[2])];
         for row in REC709_TO_REC2020 {
-            let v = (encode(row[0] * c[0] + row[1] * c[1] + row[2] * c[2]) * 65535.0).round() as u16;
+            let v = (encode(row[0] * c[0] + row[1] * c[1] + row[2] * c[2]) * 65535.0).round().clamp(0.0, 65535.0) as u16;
             out.extend(v.to_le_bytes());
         }
     }
@@ -270,6 +310,17 @@ impl Writer {
         self.input.as_mut().ok_or("FFmpeg stopped")?.write_all(bytes).map_err(|_| "FFmpeg stopped taking pictures".to_owned())
     }
 
+    /// `push` for a picture in floating point, whose highlights an HDR file keeps.
+    pub fn push_wide(&mut self, rgba: &[f32]) -> Result<(), String> {
+        match self.hdr {
+            Some(hdr) => {
+                let bytes = to_hdr_wide(rgba, hdr);
+                self.input.as_mut().ok_or("FFmpeg stopped")?.write_all(&bytes).map_err(|_| "FFmpeg stopped taking pictures".to_owned())
+            }
+            None => self.push(&rgba.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8).collect::<Vec<_>>()),
+        }
+    }
+
     /// Ends the file, and says whether FFmpeg wrote it.
     pub fn finish(mut self) -> Result<(), String> {
         drop(self.input.take());
@@ -304,6 +355,13 @@ mod tests {
         let red = to_hdr(&[255, 0, 0, 255], Hdr::Pq);
         let channels: Vec<u16> = red.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         assert!(channels[0] > channels[1] && channels[1] > channels[2] && channels[2] > 0, "Rec.709 red sits inside Rec.2020: {channels:?}");
+
+        let thousand_nits = (1000.0f32 / 203.0).powf(1.0 / 2.4);
+        let bright = to_hdr_wide(&[thousand_nits, thousand_nits, thousand_nits, 1.0], Hdr::Pq);
+        let code = u16::from_le_bytes([bright[0], bright[1]]) as f32 / 65535.0;
+        assert!((code - 0.7518).abs() < 0.003, "a highlight past white keeps its 1,000 nits: {code}");
+        let past = to_hdr_wide(&[9.0, 9.0, 9.0, 1.0], Hdr::Pq);
+        assert_eq!(u16::from_le_bytes([past[0], past[1]]), 65535, "PQ stops at 10,000 nits");
     }
 
     #[test]

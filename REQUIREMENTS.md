@@ -182,9 +182,11 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [x] Source colour: Sony S-Log3, Panasonic V-Log, ARRI LogC3, HDR PQ and HLG
       clips turned into Rec.709 before the grade, highlights rolled off
 - [x] HDR delivery: Rec.2100 PQ or HLG ProRes 422 HQ masters in 10 bits, tagged
-      Rec.2020, written by FFmpeg; the picture keeps its SDR range with white at 203
-      nits, since the grade works in 8 bits
-- [ ] HDR highlights above diffuse white: needs a floating-point picture pipeline
+      Rec.2020, written by FFmpeg, with white at 203 nits
+- [x] HDR highlights above diffuse white: the layers are composited in floating
+      point, log and HDR footage is read at 16 bits for an export, and an HDR master
+      keeps what the file or the grade puts past white, up to 10,000 nits for PQ;
+      SDR outputs roll an HDR file's highlights off as before
 - [x] ACES: a sequence can be graded in ACEScct, every clip brought in from its source
       colour, and shown through the ACES output transform for Rec.709 (the widely
       used fitted RRT and ODT, not the Academy's exact one)

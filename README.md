@@ -48,7 +48,8 @@ Library, which gains an "Open in Kaleido Suite" button in its next release.
 - **Background removal.** Keep the people in a clip and lose the rest, on this PC.
 - **Captions from speech.** On this PC, in any language, with whisper.cpp.
 - **Any file, and masters.** Files Windows cannot open are read through FFmpeg, and
-  ProRes and DNxHR masters are written with it.
+  ProRes and DNxHR masters are written with it. HDR masters (PQ or HLG) keep the
+  highlights of HDR footage and of grades pushed past white.
 - **Node compositing.** A graph of nodes for any clip: keys, masks, glows, grades and
   merges of other files, wired by dragging.
 - **Compositing.** Green and blue screen keys with spill removal, luma keys, and

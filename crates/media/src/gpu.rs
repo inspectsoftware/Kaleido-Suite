@@ -14,7 +14,7 @@ use windows::{
                 D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, Fxc::D3DCompile, ID3DBlob,
             },
             Direct3D11::*,
-            Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC},
+            Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC},
         },
     },
     core::{Result, s},
@@ -78,7 +78,7 @@ void run_node(int k, Texture3D table, float2 uv, inout float3 c, inout float3 gi
     float mask = node_mask(k, source, uv);
     if (flags & 32) { shown = mask; }
     float4 r = nodes[k * 4 + 3];
-    float3 result = lerp(source, table.SampleLevel(linear_clamp, source * r.z + r.w, 0).rgb, mask);
+    float3 result = lerp(source, table.SampleLevel(linear_clamp, saturate(source) * r.z + r.w, 0).rgb + max(source - 1.0, 0.0), mask);
     if (parallel) { group += 1.0; c = lerp(c, result, 1.0 / group); }
     else { given = c; group = 1.0; c = result; }
 }
@@ -122,8 +122,8 @@ float3 graded(float3 c, float2 uv) {
     c = dot(c, LUMA) + (c - dot(c, LUMA)) * g0.w;
     if (g1.z > 0.5) { c = dot(c, LUMA); }
     if (g1.w > 0.5) { c = min(float3(dot(c, float3(0.393, 0.769, 0.189)), dot(c, float3(0.349, 0.686, 0.168)), dot(c, float3(0.272, 0.534, 0.131))), 1.0); }
-    c = saturate(c);
-    if (g2.w > 0.0) { c = lerp(c, look_up.SampleLevel(linear_clamp, c * g3.z + g3.w, 0).rgb, g2.w); }
+    c = max(c, 0.0);
+    if (g2.w > 0.0) { c = lerp(c, look_up.SampleLevel(linear_clamp, saturate(c) * g3.z + g3.w, 0).rgb + max(c - 1.0, 0.0), g2.w); }
     float3 given = c;
     float group = 1.0, shown = -1.0;
     run_node(0, node_a, uv, c, given, group, shown);
@@ -134,7 +134,7 @@ float3 graded(float3 c, float2 uv) {
         float2 d = uv * 2.0 - 1.0;
         c *= saturate(1.0 - dot(d, d) * 0.5 * g2.x * 1.15);
     }
-    return saturate(c);
+    return k[1].z > 0.5 ? saturate(c) : max(c, 0.0);
 }
 float keyed(inout float3 c, float2 uv) {
     uint flags = (uint)k[1].y;
@@ -169,6 +169,9 @@ float4 layer(Vertex v) : SV_Target {
     float a = c.a * o.z * matte;
     return float4(graded(c.rgb, v.uv) * a, a);
 }
+float4 copy(Vertex v) : SV_Target {
+    return picture.Sample(linear_clamp, v.uv);
+}
 float4 blur(Vertex v) : SV_Target {
     float2 d = p.xy;
     float4 s = picture.Sample(linear_clamp, v.uv) * 0.227027;
@@ -180,9 +183,39 @@ float4 blur(Vertex v) : SV_Target {
 
 pub const WHOLE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
+/// A layer's RGBA pixels: 8 bits a channel, or 16 for a source with more than 8.
+#[derive(Clone, Copy)]
+pub enum Pixels<'a> {
+    Narrow(&'a [u8]),
+    Wide(&'a [u16]),
+}
+
+impl Pixels<'_> {
+    fn format(self) -> DXGI_FORMAT {
+        match self {
+            Pixels::Narrow(_) => DXGI_FORMAT_R8G8B8A8_UNORM,
+            Pixels::Wide(_) => DXGI_FORMAT_R16G16B16A16_UNORM,
+        }
+    }
+
+    fn bytes_per_pixel(self) -> usize {
+        match self {
+            Pixels::Narrow(_) => 4,
+            Pixels::Wide(_) => 8,
+        }
+    }
+
+    fn data(self) -> (*const std::ffi::c_void, usize) {
+        match self {
+            Pixels::Narrow(bytes) => (bytes.as_ptr().cast(), bytes.len()),
+            Pixels::Wide(words) => (words.as_ptr().cast(), words.len() * 2),
+        }
+    }
+}
+
 /// One picture to draw: its pixels, where it goes, and how much of it shows.
 pub struct Layer<'a> {
-    pub rgba: &'a [u8],
+    pub pixels: Pixels<'a>,
     pub width: usize,
     pub height: usize,
     pub transform: Transform,
@@ -223,6 +256,7 @@ pub struct NodeLook<'a> {
 }
 
 const CONSTANTS: usize = 92;
+const CLIPPED_AT_WHITE: usize = 82;
 
 fn key_constants(look: &Look) -> [f32; 16] {
     let key = look.keyer.unwrap_or_default();
@@ -290,6 +324,7 @@ fn constants(matrix: [f32; 4], offset: [f32; 2], opacity: f32, step: [f32; 2], l
 
 struct Surface {
     size: (usize, usize),
+    format: DXGI_FORMAT,
     texture: ID3D11Texture2D,
     view: ID3D11ShaderResourceView,
     target: Option<ID3D11RenderTargetView>,
@@ -301,6 +336,7 @@ pub struct Compositor {
     vertex: ID3D11VertexShader,
     layer: ID3D11PixelShader,
     blur: ID3D11PixelShader,
+    copy: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
     rasterizer: ID3D11RasterizerState,
     blends: [ID3D11BlendState; 4],
@@ -308,8 +344,9 @@ pub struct Compositor {
     identity: ID3D11ShaderResourceView,
     luts: HashMap<PathBuf, (usize, ID3D11ShaderResourceView)>,
     sources: Vec<Surface>,
-    canvas: Option<(Surface, ID3D11Texture2D)>,
+    canvas: Option<Surface>,
     soft: Option<[Surface; 2]>,
+    outputs: Vec<(Surface, ID3D11Texture2D)>,
 }
 
 fn compile(entry: &str, target: &str) -> Result<Vec<u8>> {
@@ -384,11 +421,12 @@ impl Compositor {
         let (mut device, mut context) = (None, None);
         unsafe { D3D11CreateDevice(None, driver, HMODULE::default(), D3D11_CREATE_DEVICE_FLAG(0), None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context))? };
         let (device, context): (ID3D11Device, ID3D11DeviceContext) = (device.ok_or_else(windows::core::Error::empty)?, context.ok_or_else(windows::core::Error::empty)?);
-        let (mut vertex, mut layer, mut blur, mut sampler, mut rasterizer, mut constants) = (None, None, None, None, None, None);
+        let (mut vertex, mut layer, mut blur, mut copy, mut sampler, mut rasterizer, mut constants) = (None, None, None, None, None, None, None);
         unsafe {
             device.CreateVertexShader(&compile("vs", "vs_4_0")?, None, Some(&mut vertex))?;
             device.CreatePixelShader(&compile("layer", "ps_4_0")?, None, Some(&mut layer))?;
             device.CreatePixelShader(&compile("blur", "ps_4_0")?, None, Some(&mut blur))?;
+            device.CreatePixelShader(&compile("copy", "ps_4_0")?, None, Some(&mut copy))?;
             let sampling = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
                 AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -417,6 +455,7 @@ impl Compositor {
             vertex: vertex.ok_or_else(missing)?,
             layer: layer.ok_or_else(missing)?,
             blur: blur.ok_or_else(missing)?,
+            copy: copy.ok_or_else(missing)?,
             sampler: sampler.ok_or_else(missing)?,
             rasterizer: rasterizer.ok_or_else(missing)?,
             blends,
@@ -426,16 +465,17 @@ impl Compositor {
             sources: Vec::new(),
             canvas: None,
             soft: None,
+            outputs: Vec::new(),
         })
     }
 
-    fn surface(&self, size: (usize, usize), target: bool) -> Result<Surface> {
+    fn surface(&self, size: (usize, usize), format: DXGI_FORMAT, target: bool) -> Result<Surface> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: size.0.max(1) as u32,
             Height: size.1.max(1) as u32,
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | if target { D3D11_BIND_RENDER_TARGET.0 } else { 0 }) as u32,
@@ -450,16 +490,16 @@ impl Compositor {
                 self.device.CreateRenderTargetView(texture, None, Some(&mut rtv))?;
             }
         }
-        Ok(Surface { size, texture: texture.ok_or_else(windows::core::Error::empty)?, view: view.ok_or_else(windows::core::Error::empty)?, target: rtv })
+        Ok(Surface { size, format, texture: texture.ok_or_else(windows::core::Error::empty)?, view: view.ok_or_else(windows::core::Error::empty)?, target: rtv })
     }
 
-    fn readback(&self, size: (usize, usize)) -> Result<ID3D11Texture2D> {
+    fn readback(&self, size: (usize, usize), format: DXGI_FORMAT) -> Result<ID3D11Texture2D> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: size.0.max(1) as u32,
             Height: size.1.max(1) as u32,
             MipLevels: 1,
             ArraySize: 1,
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_STAGING,
             CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
@@ -492,16 +532,67 @@ impl Compositor {
     /// and returns its pixels as opaque RGBA. A blurred background is the bottom layer
     /// stretched to cover the canvas and blurred.
     pub fn compose(&mut self, layers: &[Layer], size: (usize, usize), background: Background) -> Result<Vec<u8>> {
+        let size = self.paint(layers, size, background)?;
+        let mut out = vec![0u8; size.0 * size.1 * 4];
+        self.read_out(size, DXGI_FORMAT_R8G8B8A8_UNORM, 4, &mut out)?;
+        for pixel in out.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+        Ok(out)
+    }
+
+    /// `compose` in floating point, four floats a pixel, with what is brighter than
+    /// white kept above 1 instead of clipped.
+    pub fn compose_wide(&mut self, layers: &[Layer], size: (usize, usize), background: Background) -> Result<Vec<f32>> {
+        let size = self.paint(layers, size, background)?;
+        let mut bytes = vec![0u8; size.0 * size.1 * 16];
+        self.read_out(size, DXGI_FORMAT_R32G32B32A32_FLOAT, 16, &mut bytes)?;
+        let mut out: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        for pixel in out.chunks_exact_mut(4) {
+            pixel[3] = 1.0;
+        }
+        Ok(out)
+    }
+
+    fn read_out(&mut self, size: (usize, usize), format: DXGI_FORMAT, bytes_per_pixel: usize, out: &mut [u8]) -> Result<()> {
+        if !self.outputs.iter().any(|(surface, _)| surface.size == size && surface.format == format) {
+            self.outputs.retain(|(surface, _)| surface.format != format);
+            self.outputs.push((self.surface(size, format, true)?, self.readback(size, format)?));
+        }
+        let canvas = self.canvas.as_ref().ok_or_else(windows::core::Error::empty)?;
+        let (target, staging) = self.outputs.iter().find(|(surface, _)| surface.size == size && surface.format == format).ok_or_else(windows::core::Error::empty)?;
+        let plain = Look::default();
+        let whole = constants([1.0, 0.0, 0.0, 1.0], [0.0, 0.0], 1.0, [0.0, 0.0], &plain, [0.0, 0.0], 2);
+        let identity = &self.identity;
+        self.draw(target, &canvas.view, [identity; 2 + MAX_NODES], &self.copy, &self.blends[0], whole, WHOLE);
+        let row = size.0 * bytes_per_pixel;
+        unsafe {
+            self.context.PSSetShaderResources(0, Some(&[None, None, None, None, None, None]));
+            self.context.CopyResource(staging, &target.texture);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let pitch = mapped.RowPitch as usize;
+            let rows = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * size.1);
+            for (y, line) in out.chunks_exact_mut(row).enumerate() {
+                line.copy_from_slice(&rows[y * pitch..y * pitch + row]);
+            }
+            self.context.Unmap(staging, 0);
+        }
+        Ok(())
+    }
+
+    fn paint(&mut self, layers: &[Layer], size: (usize, usize), background: Background) -> Result<(usize, usize)> {
         let size = (size.0.max(1), size.1.max(1));
-        if self.canvas.as_ref().is_none_or(|(canvas, _)| canvas.size != size) {
-            self.canvas = Some((self.surface(size, true)?, self.readback(size)?));
+        if self.canvas.as_ref().is_none_or(|canvas| canvas.size != size) {
+            self.canvas = Some(self.surface(size, DXGI_FORMAT_R16G16B16A16_FLOAT, true)?);
             let soft = ((size.0 / 8).max(1), (size.1 / 8).max(1));
-            self.soft = Some([self.surface(soft, true)?, self.surface(soft, true)?]);
+            self.soft = Some([self.surface(soft, DXGI_FORMAT_R16G16B16A16_FLOAT, true)?, self.surface(soft, DXGI_FORMAT_R16G16B16A16_FLOAT, true)?]);
         }
         for (i, layer) in layers.iter().enumerate() {
             let wanted = (layer.width.max(1), layer.height.max(1));
-            if self.sources.get(i).is_none_or(|s| s.size != wanted) {
-                let surface = self.surface(wanted, false)?;
+            let format = layer.pixels.format();
+            if self.sources.get(i).is_none_or(|s| s.size != wanted || s.format != format) {
+                let surface = self.surface(wanted, format, false)?;
                 if i < self.sources.len() {
                     self.sources[i] = surface;
                 } else {
@@ -517,8 +608,10 @@ impl Compositor {
                     self.luts.insert(path.to_path_buf(), (lut.size, lut_view(&self.device, lut)?));
                 }
             }
-            if layer.rgba.len() >= wanted.0 * wanted.1 * 4 {
-                unsafe { self.context.UpdateSubresource(&self.sources[i].texture, 0, None, layer.rgba.as_ptr().cast(), (wanted.0 * 4) as u32, 0) };
+            let bytes_per_pixel = layer.pixels.bytes_per_pixel();
+            let (data, len) = layer.pixels.data();
+            if len >= wanted.0 * wanted.1 * bytes_per_pixel {
+                unsafe { self.context.UpdateSubresource(&self.sources[i].texture, 0, None, data, (wanted.0 * bytes_per_pixel) as u32, 0) };
             }
         }
         unsafe {
@@ -529,7 +622,7 @@ impl Compositor {
             self.context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             self.context.RSSetState(&self.rasterizer);
         }
-        let (canvas, staging) = self.canvas.as_ref().ok_or_else(windows::core::Error::empty)?;
+        let canvas = self.canvas.as_ref().ok_or_else(windows::core::Error::empty)?;
         let fill = if background == Background::White { [1.0; 4] } else { [0.0, 0.0, 0.0, 1.0] };
         unsafe { self.context.ClearRenderTargetView(canvas.target.as_ref(), &fill) };
         let plain = Look::default();
@@ -549,35 +642,21 @@ impl Compositor {
         }
         for (i, layer) in layers.iter().enumerate() {
             let (matrix, offset) = placement(layer.width, layer.height, size, &layer.transform, false);
-            let blend = &self.blends[match layer.transform.blend {
+            let blend = match layer.transform.blend {
                 Blend::Normal => 0,
                 Blend::Add => 1,
                 Blend::Screen => 2,
                 Blend::Multiply => 3,
-            }];
+            };
             let (lut_size, lut) = layer.look.lut.and_then(|(path, _)| self.luts.get(path)).map_or((2, identity), |(size, view)| (*size, view));
             let node_view = |k: usize| layer.look.nodes[k].and_then(|node| self.luts.get(node.lut.0)).map_or(identity, |(_, view)| view);
             let texel = [1.0 / layer.width.max(1) as f32, 1.0 / layer.height.max(1) as f32];
             let input = layer.look.input.and_then(|(path, _)| self.luts.get(path)).map_or(identity, |(_, view)| view);
-            self.draw(canvas, &self.sources[i].view, [lut, node_view(0), node_view(1), node_view(2), input], &self.layer, blend, constants(matrix, offset, layer.opacity.clamp(0.0, 1.0), [0.0, 0.0], &layer.look, texel, lut_size), layer.crop);
+            let mut drawn = constants(matrix, offset, layer.opacity.clamp(0.0, 1.0), [0.0, 0.0], &layer.look, texel, lut_size);
+            drawn[CLIPPED_AT_WHITE] = if blend >= 2 { 1.0 } else { 0.0 };
+            self.draw(canvas, &self.sources[i].view, [lut, node_view(0), node_view(1), node_view(2), input], &self.layer, &self.blends[blend], drawn, layer.crop);
         }
-        let mut out = vec![0u8; size.0 * size.1 * 4];
-        unsafe {
-            self.context.PSSetShaderResources(0, Some(&[None, None, None, None, None, None]));
-            self.context.CopyResource(staging, &canvas.texture);
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            let pitch = mapped.RowPitch as usize;
-            let rows = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * size.1);
-            for (y, row) in out.chunks_exact_mut(size.0 * 4).enumerate() {
-                row.copy_from_slice(&rows[y * pitch..y * pitch + size.0 * 4]);
-            }
-            self.context.Unmap(staging, 0);
-        }
-        for pixel in out.chunks_exact_mut(4) {
-            pixel[3] = 255;
-        }
-        Ok(out)
+        Ok(size)
     }
 }
 
@@ -605,23 +684,33 @@ mod tests {
         let blue = solid(10, 10, [0, 0, 255, 255]);
         let small = Transform { x: 0.25, y: 0.5, scale: 0.4, ..Transform::default() };
         let layers = [
-            Layer { rgba: &red, width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look: Look::default() },
-            Layer { rgba: &blue, width: 10, height: 10, transform: small, opacity: 0.5, crop: WHOLE, look: Look::default() },
+            Layer { pixels: Pixels::Narrow(&red), width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look: Look::default() },
+            Layer { pixels: Pixels::Narrow(&blue), width: 10, height: 10, transform: small, opacity: 0.5, crop: WHOLE, look: Look::default() },
         ];
         let out = gpu.compose(&layers, (160, 90), Background::Black).unwrap();
         assert!(near(at(&out, 160, 150, 45), [255, 0, 0]), "the red picture fills a canvas of its shape");
         assert!(near(at(&out, 160, 40, 45), [128, 0, 128]), "half the blue over the red, a quarter of the way across");
         assert!(near(at(&out, 160, 90, 45), [255, 0, 0]), "the scaled-down blue does not reach the middle");
 
-        let added = [Layer { rgba: &red, width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look: Look::default() }, Layer { rgba: &blue, width: 10, height: 10, transform: Transform { blend: Blend::Add, scale: 4.0, ..Transform::default() }, opacity: 1.0, crop: WHOLE, look: Look::default() }];
+        let added = [Layer { pixels: Pixels::Narrow(&red), width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look: Look::default() }, Layer { pixels: Pixels::Narrow(&blue), width: 10, height: 10, transform: Transform { blend: Blend::Add, scale: 4.0, ..Transform::default() }, opacity: 1.0, crop: WHOLE, look: Look::default() }];
         assert!(near(at(&gpu.compose(&added, (160, 90), Background::Black).unwrap(), 160, 80, 45), [255, 0, 255]));
+
+        let half: Vec<u16> = [32768u16, 0, 0, 65535].repeat(16 * 9);
+        let deep = [Layer { pixels: Pixels::Wide(&half), width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look: Look::default() }];
+        assert!(near(at(&gpu.compose(&deep, (160, 90), Background::Black).unwrap(), 160, 80, 45), [128, 0, 0]), "16-bit pixels are drawn too");
+
+        let brighter = Look { grade: ColorGrade { exposure: 1.0, ..ColorGrade::default() }, ..Look::default() };
+        let lit = [Layer { pixels: Pixels::Narrow(&red), width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look: brighter }];
+        let wide = gpu.compose_wide(&lit, (160, 90), Background::Black).unwrap();
+        assert!((wide[(45 * 160 + 80) * 4] - 2.0).abs() < 0.01, "red at twice the light stays twice white: {}", wide[(45 * 160 + 80) * 4]);
+        assert_eq!(at(&gpu.compose(&lit, (160, 90), Background::Black).unwrap(), 160, 80, 45), [255, 0, 0], "and clips at white in 8 bits");
     }
 
     #[test]
     fn a_picture_of_another_shape_shows_the_background_beside_it() {
         let mut gpu = Compositor::software().unwrap();
         let green = solid(9, 16, [0, 200, 0, 255]);
-        let layers = [Layer { rgba: &green, width: 9, height: 16, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look: Look::default() }];
+        let layers = [Layer { pixels: Pixels::Narrow(&green), width: 9, height: 16, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look: Look::default() }];
         let black = gpu.compose(&layers, (160, 90), Background::Black).unwrap();
         assert!(near(at(&black, 160, 5, 45), [0, 0, 0]));
         assert!(near(at(&black, 160, 80, 45), [0, 200, 0]));
@@ -636,8 +725,8 @@ mod tests {
         let mut gpu = Compositor::software().unwrap();
         let (red, blue) = (solid(16, 9, [255, 0, 0, 255]), solid(16, 9, [0, 0, 255, 255]));
         let layers = [
-            Layer { rgba: &red, width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look: Look::default() },
-            Layer { rgba: &blue, width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: [0.0, 0.0, 0.5, 1.0], look: Look::default() },
+            Layer { pixels: Pixels::Narrow(&red), width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look: Look::default() },
+            Layer { pixels: Pixels::Narrow(&blue), width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: [0.0, 0.0, 0.5, 1.0], look: Look::default() },
         ];
         let out = gpu.compose(&layers, (160, 90), Background::Black).unwrap();
         assert!(near(at(&out, 160, 40, 45), [0, 0, 255]));
@@ -648,7 +737,7 @@ mod tests {
     fn a_layer_is_graded_and_looked_up_on_the_card() {
         let tint = solid(16, 9, [200, 100, 50, 255]);
         let with = |look: Look| {
-            let layer = Layer { rgba: &tint, width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look };
+            let layer = Layer { pixels: Pixels::Narrow(&tint), width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look };
             at(&gpu_compose(&layer), 160, 80, 45)
         };
         fn gpu_compose(layer: &Layer) -> Vec<u8> {
@@ -678,7 +767,7 @@ mod tests {
         }
         let mut gpu = Compositor::software().unwrap();
         let mut look_at = |denoise: f32| {
-            let layer = Layer { rgba: &grainy, width: 32, height: 18, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look: Look { effects: Effects { denoise, ..Effects::default() }, ..Look::default() } };
+            let layer = Layer { pixels: Pixels::Narrow(&grainy), width: 32, height: 18, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look: Look { effects: Effects { denoise, ..Effects::default() }, ..Look::default() } };
             let pixels = gpu.compose(std::slice::from_ref(&layer), (32, 18), Background::Black).unwrap();
             let spread = (2..14).map(|x| at(&pixels, 32, x, 9)[0] as i32).fold((255, 0), |(lo, hi), v| (lo.min(v), hi.max(v)));
             (spread.1 - spread.0, at(&pixels, 32, 14, 9)[0], at(&pixels, 32, 17, 9)[0])
@@ -698,8 +787,8 @@ mod tests {
         }
         let mut gpu = Compositor::software().unwrap();
         let mut over = |look: Look| {
-            let under = Layer { rgba: &red, width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look: Look::default() };
-            let top = Layer { rgba: &screen, width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look };
+            let under = Layer { pixels: Pixels::Narrow(&red), width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look: Look::default() };
+            let top = Layer { pixels: Pixels::Narrow(&screen), width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look };
             let pixels = gpu.compose(&[under, top], (160, 90), Background::Black).unwrap();
             (at(&pixels, 160, 80, 45), at(&pixels, 160, 157, 45))
         };
@@ -724,7 +813,7 @@ mod tests {
         let table = crate::fx::SourceColour::SLog3.table();
         let mut gpu = Compositor::software().unwrap();
         let mut with = |look: Look| {
-            let layer = Layer { rgba: &grey, width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look };
+            let layer = Layer { pixels: Pixels::Narrow(&grey), width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look };
             at(&gpu.compose(std::slice::from_ref(&layer), (160, 90), Background::Black).unwrap(), 160, 80, 45)
         };
         let shown = with(Look { input: Some((Path::new("input:SLog3"), &table)), ..Look::default() });
@@ -742,7 +831,7 @@ mod tests {
         }
         let mut gpu = Compositor::software().unwrap();
         let mut with = |nodes: [Option<NodeLook>; MAX_NODES]| {
-            let layer = Layer { rgba: &halves, width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look: Look { nodes, ..Look::default() } };
+            let layer = Layer { pixels: Pixels::Narrow(&halves), width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look: Look { nodes, ..Look::default() } };
             let pixels = gpu.compose(std::slice::from_ref(&layer), (160, 90), Background::Black).unwrap();
             (at(&pixels, 160, 80, 45), at(&pixels, 160, 5, 45), at(&pixels, 160, 157, 45))
         };
