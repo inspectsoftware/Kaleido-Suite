@@ -11,6 +11,7 @@ mod host;
 mod interchange;
 mod keys;
 mod kit;
+mod shell;
 mod state;
 mod suite;
 mod suite_state;
@@ -267,6 +268,9 @@ impl App {
                             Err(why) => self.state.say(why, true),
                         }
                     }
+                }
+                Action::CheckUpdate => {
+                    let _ = self.updater.tx.send(updater::UpdateAsk::Check { manual: true });
                 }
                 Action::PickExportFolder => {
                     let state = &mut self.state;
@@ -585,7 +589,7 @@ mod shots {
             state,
         );
         harness.run_steps(2);
-        harness.key_press_modifiers(Modifiers::SHIFT, Key::Num1);
+        harness.key_press_modifiers(Modifiers::SHIFT, Key::Num4);
         harness.run_steps(2);
         assert_eq!(harness.state().page, state::Page::Spectrum);
         harness.get_by_label("2  two.mp4").click();
@@ -612,7 +616,7 @@ mod shots {
         let spec = harness.state().suite.project().to_timeline_spec();
         assert!(suite_state::ungraded(spec).video_clips.iter().all(|c| c.grade.saturation == 0.0));
 
-        harness.key_press_modifiers(Modifiers::SHIFT, Key::Num2);
+        harness.key_press_modifiers(Modifiers::SHIFT, Key::Num5);
         harness.run_steps(2);
         harness.get_by_label("Sepia").click();
         harness.run_steps(2);
@@ -643,7 +647,7 @@ mod shots {
         harness.run_steps(2);
         assert!(!harness.state().suite.board_open);
 
-        harness.key_press_modifiers(Modifiers::SHIFT, Key::Num3);
+        harness.key_press_modifiers(Modifiers::SHIFT, Key::Num6);
         harness.run_steps(2);
         let texture = harness.ctx.load_texture("test-preview", ColorImage::new([160, 90], vec![Color32::GRAY; 160 * 90]), TextureOptions::LINEAR);
         harness.state_mut().suite.preview = Some(texture);
@@ -654,7 +658,7 @@ mod shots {
         let spots = harness.state().suite.project().doc.video[0].clips[0].correction.spots.clone();
         assert_eq!(spots.len(), 1, "a click in the viewer mends a spot there");
         assert!((spots[0].at[0] - 0.5).abs() < 0.05 && spots[0].heal);
-        harness.key_press_modifiers(Modifiers::SHIFT, Key::Num4);
+        harness.key_press_modifiers(Modifiers::SHIFT, Key::Num3);
         harness.run_steps(2);
         assert_eq!(harness.state().page, state::Page::Studio);
     }
@@ -696,8 +700,8 @@ mod shots {
         state.borrow_mut().suite.export_open = false;
         let hours_ago = |h: u64| std::time::SystemTime::now() - Duration::from_secs(h * 3600);
         state.borrow_mut().suite.projects_list = Some(vec![
-            suite_state::SavedProject { file: PathBuf::from("D:\\Projects\\1.kproj"), name: "Summer Trip".to_owned(), clips: 14, modified: hours_ago(2) },
-            suite_state::SavedProject { file: PathBuf::from("D:\\Projects\\2.kproj"), name: "Ranked Highlights".to_owned(), clips: 1, modified: hours_ago(50) },
+            suite_state::SavedProject { file: PathBuf::from("D:\\Projects\\1.kproj"), name: "Summer Trip".to_owned(), clips: 14, modified: hours_ago(2), cover: None, photo: false },
+            suite_state::SavedProject { file: PathBuf::from("D:\\Projects\\2.kproj"), name: "Ranked Highlights".to_owned(), clips: 1, modified: hours_ago(50), cover: None, photo: false },
         ]);
         shot_at(vec2(1280.0, 800.0), 1.5, "suite-projects.png");
         {
@@ -754,7 +758,7 @@ mod shots {
             let state = &mut state.borrow_mut();
             state.shortcuts_open = true;
             state.capturing = Some(keys::Command::Marker);
-            state.layouts[3] = [Some(300.0), Some(300.0), Some(230.0)];
+            state.layouts[state::Page::Studio.index()] = [Some(300.0), Some(300.0), Some(230.0)];
         }
         shot_at(vec2(1280.0, 800.0), 1.5, "suite-shortcuts.png");
         {
@@ -839,5 +843,9 @@ mod shots {
         shot_at(vec2(1280.0, 800.0), 1.5, "suite-fx.png");
         state.borrow_mut().page = state::Page::Focus;
         shot_at(vec2(1280.0, 800.0), 1.5, "suite-focus.png");
+        state.borrow_mut().page = state::Page::Home;
+        shot_at(vec2(1440.0, 900.0), 1.0, "suite-home.png");
+        state.borrow_mut().page = state::Page::Studio;
+        shot_at(vec2(1440.0, 900.0), 1.0, "suite-studio.png");
     }
 }

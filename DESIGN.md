@@ -557,7 +557,11 @@ DESIGN.md, in `crates/app/src/kit.rs` and `suite.rs`:
   things you type or drag in, are darker than what holds them. No glow for depth.
 - **Masked edges.** A row or list that goes on past what is shown fades out at that
   edge (`kit::fade`, `kit::fade_scroll`) instead of cutting a card in half.
-- No rail bars: nothing marks a row or a panel with a bar on its edge.
+- No rail bars: nothing marks a row or a panel with a bar on its edge, and nothing
+  marks the open page or tab with an underline. What is open or chosen is framed: a
+  lighter fill and a 1.5 px white outline round the whole button.
+- The pages sit in the middle of the top bar, the page's name on its left and the
+  project and Export on its right; each page has one place in the window.
 - Labels in spaced capitals, numbers in Bahnschrift, icons from Segoe MDL2 Assets.
 - The icon is the optics lens: a polished barrel and domed glass with a kaleidoscope of
   coloured glass behind it, Kaleido's lens drawn as a finer optic. Each Windows icon

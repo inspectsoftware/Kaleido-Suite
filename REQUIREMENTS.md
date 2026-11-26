@@ -19,11 +19,19 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 
 ## Pages
 
-- [x] Four pages on the same project, selection and playhead, switched from the bar
-      at the bottom or with Shift+1 to 4: Spectrum (colour, with the scopes and a
-      strip of the timeline's clips), FX (effects and node compositing over the full
-      timeline), Focus (sharpening, noise reduction, retiming and background removal,
-      with the clip strip) and Studio (the whole editor, as before)
+- [x] Six pages on the same project, selection and playhead, centred in the top bar
+      and switched with a click or Shift+1 to 6: Home, Media, Studio (the whole
+      editor), Spectrum (colour, with the scopes and a strip of the timeline's clips),
+      FX (effects and node compositing over the full timeline) and Focus
+      (corrections, with the clip strip). The open page is framed, never underlined
+- [x] The top bar: the page's name and a line about it, the project switcher (switch,
+      new, open a photo, open a saved project, rename, close), undo and redo, the
+      export queue's progress, and Export for every page
+- [x] Home: the program drawn as an exploded blueprint whose page key opens each
+      page; the open project with Continue, the recent projects with their pictures,
+      New, Photo and All projects; what is new, this session's exports, and the
+      settings (export folder, snapping, proxies, shortcuts, updates)
+- [ ] Media as a page of its own: every file sorted by bin and kind, sent to a page
 - [x] Each page keeps its own panel sizes, and the page open at closing comes back
 - [x] Spectrum: copy a clip's grade (its wheels, curves, tables and nodes) and paste
       it onto the clips chosen in the strip (Ctrl+click for more) or onto every
@@ -54,8 +62,8 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 
 ## Projects
 
-- [x] Several projects at once, one tab each, each with its own media bin, timeline,
-      playhead and export settings: new, switch and close
+- [x] Several projects at once, each with its own media bin, timeline, playhead and
+      export settings: new, switch and close from the project switcher
 - [x] Projects save themselves: an open project that changed is written to its own
       file within a second, safely, with no Save button; an empty one gets no file
 - [x] The tabs open at closing come back at the next start

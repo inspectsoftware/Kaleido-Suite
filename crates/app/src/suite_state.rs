@@ -1528,11 +1528,15 @@ fn speed(pace: Pace) -> Speed {
 }
 
 /// A project listed in the Projects window, read from its file.
+#[derive(Clone)]
 pub struct SavedProject {
     pub file: PathBuf,
     pub name: String,
     pub clips: usize,
     pub modified: std::time::SystemTime,
+    /// Its first video or photo, for its picture on Home.
+    pub cover: Option<PathBuf>,
+    pub photo: bool,
 }
 
 /// The projects kept in `folder`, most recently changed first.
@@ -1551,7 +1555,9 @@ pub fn saved_projects(folder: &Path) -> Vec<SavedProject> {
             let count = |list: &serde_json::Value| list.as_array().map_or(0, Vec::len);
             let tracks = |kind: &str| doc[kind].as_array().map_or(0, |tracks| tracks.iter().map(|t| count(&t["clips"])).sum::<usize>());
             let clips = ["video", "audio", "text"].into_iter().map(tracks).sum::<usize>() + ["video_clips", "audio_clips", "text_clips"].into_iter().map(|k| count(&doc[k])).sum::<usize>();
-            Some(SavedProject { name: project["name"].as_str().unwrap_or("Untitled").to_owned(), clips, modified, file })
+            let cover = doc["media"].as_array().and_then(|media| media.iter().find(|m| m["kind"] != "Audio")).and_then(|m| m["path"].as_str()).map(PathBuf::from);
+            let photo = project["kind"] == "Photo";
+            Some(SavedProject { name: project["name"].as_str().unwrap_or("Untitled").to_owned(), clips, modified, file, cover, photo })
         })
         .collect();
     found.sort_by(|a, b| b.modified.cmp(&a.modified));
@@ -1688,6 +1694,10 @@ pub struct SuiteState {
     pub shown: Option<(usize, usize, Vec<u8>)>,
     /// The grade copied to paste onto other clips.
     pub copied_grade: Option<GradeCopy>,
+    /// The saved projects as last read for Home, and when.
+    pub saved: Option<(f64, Vec<SavedProject>)>,
+    /// The project covers whose pictures were asked for.
+    pub covers_asked: HashSet<PathBuf>,
     /// The effect presets, and the file they are kept in.
     pub presets: Vec<EffectPreset>,
     pub presets_file: Option<PathBuf>,
@@ -1754,6 +1764,8 @@ impl SuiteState {
             before: None,
             shown: None,
             copied_grade: None,
+            saved: None,
+            covers_asked: HashSet::new(),
             presets: Vec::new(),
             presets_file: None,
             treating: None,

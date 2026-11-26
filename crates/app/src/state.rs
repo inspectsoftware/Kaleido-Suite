@@ -28,6 +28,7 @@ pub enum Action {
     /// Saves the edit for another editor: an OpenTimelineIO file when true, an EDL when false.
     HandOver(bool),
     PickExportFolder,
+    CheckUpdate,
     StartExport,
     CancelExport(u64),
     ExportFrame,
@@ -54,25 +55,29 @@ pub struct State {
     pub shortcuts_open: bool,
     /// For each page, the left panel's and the right panel's widths and the bottom
     /// panel's height, where the user dragged them; none is worked out from the window.
-    pub layouts: [[Option<f32>; 3]; 4],
+    pub layouts: [[Option<f32>; 3]; 6],
     pub page: Page,
 }
 
 /// The pages of the window, each for one kind of work on the same project.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Page {
+    Home,
+    Media,
+    #[default]
+    Studio,
     Spectrum,
     Fx,
     Focus,
-    #[default]
-    Studio,
 }
 
 impl Page {
-    pub const ALL: [Page; 4] = [Page::Spectrum, Page::Fx, Page::Focus, Page::Studio];
+    pub const ALL: [Page; 6] = [Page::Home, Page::Media, Page::Studio, Page::Spectrum, Page::Fx, Page::Focus];
 
     pub fn name(self) -> &'static str {
         match self {
+            Page::Home => "Home",
+            Page::Media => "Media",
             Page::Spectrum => "Spectrum",
             Page::Fx => "FX",
             Page::Focus => "Focus",
@@ -81,7 +86,7 @@ impl Page {
     }
 
     pub fn index(self) -> usize {
-        Page::ALL.iter().position(|p| *p == self).unwrap_or(3)
+        Page::ALL.iter().position(|p| *p == self).unwrap_or(2)
     }
 
     fn layout_setting(self) -> String {
@@ -94,7 +99,7 @@ impl Page {
 
 impl State {
     pub fn new(export_folder: PathBuf, projects_folder: PathBuf) -> Self {
-        Self { suite: SuiteState::new(export_folder), projects_folder, unopened: Vec::new(), t: 0.0, toast: None, codecs: vec![Codec::H264], update: UpdateState::default(), actions: Vec::new(), keys: Keymap::default(), capturing: None, shortcuts_open: false, layouts: [[None; 3]; 4], page: Page::Studio }
+        Self { suite: SuiteState::new(export_folder), projects_folder, unopened: Vec::new(), t: 0.0, toast: None, codecs: vec![Codec::H264], update: UpdateState::default(), actions: Vec::new(), keys: Keymap::default(), capturing: None, shortcuts_open: false, layouts: [[None; 3]; 6], page: Page::Studio }
     }
 
     /// The settings, and the projects that were open when Suite last closed, in their tabs.
@@ -116,7 +121,7 @@ impl State {
                 }
             }
         }
-        state.page = setting("page=").next().and_then(|name| Page::ALL.into_iter().find(|p| p.name() == name)).unwrap_or_default();
+        state.page = setting("page=").next().and_then(|name| Page::ALL.into_iter().find(|p| p.name() == name)).unwrap_or(Page::Home);
         let mut failed = None;
         let active = setting("active=").next().and_then(|n| n.parse().ok()).unwrap_or(0);
         let mut active_tab = 1;
@@ -163,9 +168,7 @@ impl State {
                 text += &format!("{}{}\n", page.layout_setting(), sizes.map(|v| v.map_or_else(String::new, |v| format!("{v:.0}"))).join(","));
             }
         }
-        if self.page != Page::Studio {
-            text += &format!("page={}\n", self.page.name());
-        }
+        text += &format!("page={}\n", self.page.name());
         let kept: Vec<_> = self.suite.projects.iter().enumerate().filter_map(|(i, p)| Some((i, p.file.as_ref()?))).collect();
         for project in kept.iter().map(|(_, p)| *p).chain(&self.unopened) {
             text += &format!("project={}\n", project.display());
@@ -217,8 +220,8 @@ mod tests {
         state.suite.default_export_folder = PathBuf::from("D:\\Ünïcode\\Exports");
         state.suite.snapping = false;
         state.keys.bind(Command::Split, crate::keys::Chord::parse("Ctrl+K").unwrap());
-        state.layouts[3] = [Some(260.0), None, Some(300.0)];
-        state.layouts[0] = [Some(320.0), Some(400.0), None];
+        state.layouts[Page::Studio.index()] = [Some(260.0), None, Some(300.0)];
+        state.layouts[Page::Spectrum.index()] = [Some(320.0), Some(400.0), None];
         state.page = Page::Spectrum;
         state.suite.add_media(PathBuf::from("one.mp4"), Some(4.0), (1920, 1080), 30.0, true);
         state.suite.project_mut().name = "One".to_owned();
@@ -237,6 +240,7 @@ mod tests {
         assert!(back.toast.is_none());
         assert!(missing.suite.snapping && !back.suite.snapping);
         assert_eq!(back.keys.chords(Command::Split)[0].text(), "Ctrl+K");
-        assert_eq!((back.layouts[3], back.layouts[0], back.page), ([Some(260.0), None, Some(300.0)], [Some(320.0), Some(400.0), None], Page::Spectrum));
+        assert_eq!(missing.page, Page::Home, "a first start opens on Home");
+        assert_eq!((back.layouts[Page::Studio.index()], back.layouts[Page::Spectrum.index()], back.page), ([Some(260.0), None, Some(300.0)], [Some(320.0), Some(400.0), None], Page::Spectrum));
     }
 }

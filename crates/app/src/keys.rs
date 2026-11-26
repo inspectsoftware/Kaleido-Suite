@@ -3,6 +3,8 @@
 use eframe::egui::{InputState, Key};
 use std::collections::HashMap;
 
+const PAGES: [&str; 6] = ["Home", "Media", "Studio", "Spectrum", "FX", "Focus"];
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Command {
     Play,
@@ -32,7 +34,7 @@ pub enum Command {
 }
 
 impl Command {
-    pub const ALL: [Command; 35] = [
+    pub const ALL: [Command; 37] = [
         Command::Play,
         Command::Split,
         Command::Delete,
@@ -68,12 +70,14 @@ impl Command {
         Command::Page(2),
         Command::Page(3),
         Command::Page(4),
+        Command::Page(5),
+        Command::Page(6),
     ];
 
     pub fn name(self) -> String {
         let name = match self {
             Command::Angle(n) => return format!("Multicam: cut to angle {n}"),
-            Command::Page(n) => return format!("Go to the {} page", ["Spectrum", "FX", "Focus", "Studio"].get(usize::from(n).wrapping_sub(1)).unwrap_or(&"")),
+            Command::Page(n) => return format!("Go to the {} page", PAGES.get(usize::from(n).wrapping_sub(1)).unwrap_or(&"")),
             Command::Play => "Play and pause",
             Command::Split => "Split at the playhead",
             Command::Delete => "Delete the selected clips",
@@ -103,7 +107,7 @@ impl Command {
     fn setting(self) -> String {
         match self {
             Command::Angle(n) => format!("key.Angle{n}"),
-            Command::Page(n) => format!("key.Page{n}"),
+            Command::Page(n) => format!("key.Page{}", PAGES.get(usize::from(n).wrapping_sub(1)).unwrap_or(&"")),
             _ => format!("key.{self:?}"),
         }
     }
@@ -136,7 +140,7 @@ impl Command {
             Command::Overwrite => vec![plain(Key::Period)],
             Command::CloseSource => vec![plain(Key::Escape)],
             Command::Angle(n) => [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9].get(usize::from(n).wrapping_sub(1)).map(|k| plain(*k)).into_iter().collect(),
-            Command::Page(n) => [Key::Num1, Key::Num2, Key::Num3, Key::Num4].get(usize::from(n).wrapping_sub(1)).map(|k| shift(*k)).into_iter().collect(),
+            Command::Page(n) => [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6].get(usize::from(n).wrapping_sub(1)).map(|k| shift(*k)).into_iter().collect(),
         }
     }
 }

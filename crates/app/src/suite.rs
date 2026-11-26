@@ -725,14 +725,19 @@ pub fn show(ui: &mut Ui, area: Rect, s: &mut State) {
         }
     }
 
-    let tab_bar_h = 28.0;
-    let tab_bar = Rect::from_min_size(area.min, vec2(area.width(), tab_bar_h));
-    project_tabs_bar(ui, tab_bar, s);
-
-    let page_bar = Rect::from_min_max(pos2(area.left(), area.bottom() - 34.0), area.max);
-    pages_bar(ui, page_bar, s);
-    let work = Rect::from_min_max(pos2(area.left(), tab_bar.bottom() + GAP), pos2(area.right(), page_bar.top() - GAP));
+    let bar = Rect::from_min_size(area.min, vec2(area.width(), crate::shell::BAR_HEIGHT));
+    crate::shell::top_bar(ui, bar, s);
+    let work = Rect::from_min_max(pos2(area.left(), bar.bottom() + GAP * 2.0), area.max);
     match s.page {
+        Page::Home => crate::shell::home_page(ui, work, s),
+        Page::Media => {
+            let panes = panes(ui, work, s, Some((work.width() * 0.3).clamp(300.0, 420.0)), (work.width() * 0.25).clamp(280.0, 340.0), 0.0);
+            if let Some(left) = panes.left {
+                media_bin(ui, left, s);
+            }
+            preview_panel(ui, panes.centre, s);
+            inspector_panel(ui, panes.right, s, &[InspectorTab::Layer, InspectorTab::Speed, InspectorTab::Sound], true);
+        }
         Page::Studio => {
             let panes = panes(ui, work, s, Some((work.width() * 0.22).clamp(230.0, 290.0)), (work.width() * 0.25).clamp(280.0, 340.0), (work.height() * 0.34).clamp(200.0, 265.0));
             if let Some(left) = panes.left {
@@ -870,16 +875,6 @@ fn panes(ui: &mut Ui, work: Rect, s: &mut State, left: Option<f32>, right: f32, 
 }
 
 /// The bar of pages at the foot of the window.
-fn pages_bar(ui: &mut Ui, r: Rect, s: &mut State) {
-    card(ui, r, PANEL);
-    let names: Vec<&str> = Page::ALL.iter().map(|p| p.name()).collect();
-    let width = names.iter().map(|n| text_w(ui, n, f(13.0)) + 22.0).sum::<f32>() + 6.0;
-    let bar = Rect::from_center_size(r.center(), vec2(width, 26.0));
-    if let Some(pick) = segmented(ui, bar, "suite-pages", &names, s.page.index()) {
-        s.page = Page::ALL[pick];
-    }
-}
-
 /// The timeline's video and photo clips in order, as thumbnails: a click picks one and
 /// takes the playhead to its start.
 fn clip_strip(ui: &mut Ui, r: Rect, s: &mut State) {
@@ -1186,7 +1181,7 @@ fn shortcuts_modal(ui: &mut Ui, full: Rect, s: &mut State) {
     }
 }
 
-fn stop_playing(s: &mut State) {
+pub(crate) fn stop_playing(s: &mut State) {
     if s.suite.playing {
         s.suite.playing = false;
         s.actions.push(Action::StopAudio);
@@ -1195,14 +1190,14 @@ fn stop_playing(s: &mut State) {
     }
 }
 
-fn undo(s: &mut State) {
+pub(crate) fn undo(s: &mut State) {
     stop_playing(s);
     if !s.suite.undo() {
         s.say("Nothing to undo", false);
     }
 }
 
-fn redo(s: &mut State) {
+pub(crate) fn redo(s: &mut State) {
     stop_playing(s);
     if !s.suite.redo() {
         s.say("Nothing to redo", false);
@@ -1271,7 +1266,32 @@ fn jobs_list(ui: &mut Ui, s: &mut State) {
     }
 }
 
-fn ago(modified: std::time::SystemTime) -> String {
+/// Opens the export dialog for the open project.
+pub(crate) fn export_now(s: &mut State) {
+    stop_playing(s);
+    let src = s.suite.canvas_size();
+    s.suite.project_mut().export.sync_preset_bitrate(src);
+    s.suite.export_open = true;
+}
+
+/// Opens the saved project in `file`, or switches to it when it is open, and says
+/// whether that worked.
+pub(crate) fn open_saved(s: &mut State, file: &std::path::Path) -> bool {
+    stop_playing(s);
+    match s.suite.open_project(file) {
+        Ok(_) => {
+            let paths: Vec<PathBuf> = s.suite.project().doc.media.iter().map(|m| m.path.clone()).collect();
+            s.actions.extend(paths.into_iter().map(Action::LoadMedia));
+            true
+        }
+        Err(why) => {
+            s.say(why, true);
+            false
+        }
+    }
+}
+
+pub(crate) fn ago(modified: std::time::SystemTime) -> String {
     let minutes = modified.elapsed().map_or(0, |d| d.as_secs() / 60);
     match minutes {
         0 => "just now".to_owned(),
@@ -1324,16 +1344,10 @@ fn projects_modal(ui: &mut Ui, full: Rect, s: &mut State) {
         });
         fade_scroll(child.painter(), &faded, MODAL);
     });
-    if let Some(file) = open {
-        stop_playing(s);
-        match s.suite.open_project(&file) {
-            Ok(_) => {
-                let paths: Vec<PathBuf> = s.suite.project().doc.media.iter().map(|m| m.path.clone()).collect();
-                s.actions.extend(paths.into_iter().map(Action::LoadMedia));
-                close = true;
-            }
-            Err(why) => s.say(why, true),
-        }
+    if let Some(file) = open
+        && open_saved(s, &file)
+    {
+        close = true;
     }
     if let Some(file) = recycle {
         if let Some(idx) = s.suite.projects.iter().position(|p| p.file.as_deref() == Some(file.as_path())) {
@@ -1362,161 +1376,6 @@ fn projects_modal(ui: &mut Ui, full: Rect, s: &mut State) {
 
 /// Top strip of Suite: switch between open projects, rename one (double-click), close
 /// tabs, start a new project, or open a saved one.
-fn project_tabs_bar(ui: &mut Ui, r: Rect, s: &mut State) {
-    card(ui, r, PANEL);
-    let inner = r.shrink2(vec2(6.0, 3.0));
-    let mut x = inner.left();
-    let count = s.suite.projects.len();
-    let active = s.suite.active_project;
-    let mut switch_to = None;
-    let mut close_idx = None;
-    let mut want_new = false;
-    let mut rename_done = false;
-
-    let new_w = button_w(ui, ico::PLUS, "New project", false);
-    let photo_w = button_w(ui, ico::CAMERA, "Open a photo", false);
-    let list_w = button_w(ui, ico::FOLDER, "Projects", false);
-    let undo_w = 2.0 * 30.0 + 4.0;
-    let max_tabs_right = inner.right() - new_w - photo_w - list_w - undo_w - 24.0;
-
-    for i in 0..count {
-        let proj = &s.suite.projects[i];
-        let is_active = i == active;
-        let close_w = if count > 1 { 18.0 } else { 0.0 };
-        let label_w = text_w(ui, &proj.name, sb(12.0));
-        let tab_w = (label_w + 22.0 + close_w).clamp(76.0, 160.0);
-        if x + tab_w > max_tabs_right && i > 0 {
-            break;
-        }
-        let tab_r = Rect::from_min_size(pos2(x, inner.top()), vec2(tab_w, inner.height()));
-        let tab_resp = ui.interact(tab_r, ui.scope_id().with(("proj-tab", proj.id)), Sense::click());
-        let bg = if is_active {
-            RAISED
-        } else if tab_resp.hovered() {
-            LIFTED
-        } else {
-            INSET
-        };
-        ui.painter().rect_filled(tab_r, R - 3.0, bg);
-        if is_active {
-            ui.painter().hline((tab_r.left() + 4.0)..=(tab_r.right() - 4.0), tab_r.bottom() - 1.0, Stroke::new(2.0, LIT));
-        }
-        let text_max = tab_w - 14.0 - close_w;
-        if s.suite.renaming == Some(i) {
-            let field = Rect::from_min_max(pos2(tab_r.left() + 6.0, tab_r.top() + 2.0), pos2(tab_r.right() - 6.0 - close_w, tab_r.bottom() - 2.0));
-            let mut edit = ui.new_child(UiBuilder::new().max_rect(field).layout(Layout::left_to_right(Align::Center)));
-            let name = &mut s.suite.projects[i].name;
-            let resp = edit.add(TextEdit::singleline(name).frame(Frame::NONE).desired_width(field.width()).font(sb(12.0)).text_color(TEXT));
-            if !resp.has_focus() && !resp.lost_focus() {
-                resp.request_focus();
-            }
-            if resp.lost_focus() || ui.input(|i| i.key_pressed(Key::Enter)) {
-                rename_done = true;
-            }
-        } else {
-            ui.painter().text(
-                pos2(tab_r.left() + 8.0, tab_r.center().y),
-                Align2::LEFT_CENTER,
-                elide(ui, &proj.name, sb(12.0), text_max),
-                sb(12.0),
-                if is_active { TEXT } else { DIM },
-            );
-        }
-
-        let mut close_clicked = false;
-        if count > 1 {
-            let cr = Rect::from_min_size(pos2(tab_r.right() - 20.0, tab_r.center().y - 8.0), vec2(16.0, 16.0));
-            let c_resp = ui.interact(cr, ui.scope_id().with(("proj-close", s.suite.projects[i].id)), Sense::click());
-            ui.painter().text(cr.center(), Align2::CENTER_CENTER, ico::CLOSE, icon(9.0), if c_resp.hovered() { TEXT } else { FAINT });
-            if c_resp.clicked() {
-                close_idx = Some(i);
-                close_clicked = true;
-            }
-        }
-        if tab_resp.double_clicked() {
-            s.suite.renaming = Some(i);
-        } else if tab_resp.clicked() && !close_clicked && !is_active {
-            switch_to = Some(i);
-        }
-        x = tab_r.right() + 4.0;
-    }
-    if rename_done {
-        if let Some(i) = s.suite.renaming.take() {
-            let proj = &mut s.suite.projects[i];
-            let name = proj.name.trim().to_owned();
-            proj.name = if name.is_empty() { proj.export.timeline_name.clone() } else { name };
-            if proj.export.name == proj.export.timeline_name {
-                proj.export.name = proj.name.clone();
-            }
-            proj.export.timeline_name = proj.name.clone();
-        }
-    }
-
-    let new_r = Rect::from_min_size(pos2(x.min(max_tabs_right + 4.0), inner.top()), vec2(new_w, inner.height()));
-    if button(ui, new_r, "suite-new-proj", ico::PLUS, "New project", false, Kind::Ghost).on_hover_text("Start a new project in a tab of its own").clicked() {
-        want_new = true;
-    }
-    let photo_r = Rect::from_min_size(pos2(new_r.right() + 4.0, inner.top()), vec2(photo_w, inner.height()));
-    if button(ui, photo_r, "suite-open-photo", ico::CAMERA, "Open a photo", false, Kind::Ghost).on_hover_text("Work on a photo in a project of its own, on the Focus page").clicked() {
-        s.actions.push(Action::OpenPhoto);
-    }
-    let mut row = Row(inner);
-    let can_redo = s.suite.project().can_redo();
-    let can_undo = s.suite.project().can_undo();
-    let redo_r = row.right(30.0);
-    let undo_r = row.right(30.0);
-    if icon_button(ui, redo_r, "suite-redo", ico::REDO).on_hover_text("Redo (Ctrl+Shift+Z)").clicked() && can_redo {
-        redo(s);
-    }
-    if icon_button(ui, undo_r, "suite-undo", ico::UNDO).on_hover_text("Undo (Ctrl+Z)").clicked() && can_undo {
-        undo(s);
-    }
-    if icon_button(ui, row.right(30.0), "suite-shortcuts", ico::KEYBOARD).on_hover_text("Shortcuts: see them and set your own").clicked() {
-        s.shortcuts_open = true;
-    }
-    let list_r = row.right(list_w);
-    if button(ui, list_r, "suite-projects", ico::FOLDER, "Projects", false, Kind::Ghost).on_hover_text("Open a saved project").clicked() {
-        s.suite.projects_list = Some(saved_projects(&s.projects_folder));
-    }
-    if !s.suite.jobs.is_empty() {
-        let running = s.suite.jobs.iter().find_map(|j| if let JobState::Running(p) = j.state { Some(p) } else { None });
-        let waiting = s.suite.jobs.iter().filter(|j| !j.finished()).count();
-        let label = match running {
-            Some(p) if waiting > 1 => format!("Exporting {:.0}% · {} more", p * 100.0, waiting - 1),
-            Some(p) => format!("Exporting {:.0}%", p * 100.0),
-            None => "Exports".to_owned(),
-        };
-        let jobs_r = row.right(button_w(ui, ico::SAVE, &label, false));
-        if button(ui, jobs_r, "suite-jobs", ico::SAVE, &label, false, Kind::Ghost).on_hover_text("The exports of this session").clicked() {
-            s.suite.jobs_open ^= true;
-        }
-        s.suite.jobs_anchor = jobs_r.right_bottom();
-    }
-
-    if let Some(idx) = close_idx {
-        stop_playing(s);
-        s.suite.settle(false);
-        let folder = s.projects_folder.clone();
-        let project = &mut s.suite.projects[idx];
-        match project.save(&folder) {
-            Ok(_) => {
-                s.suite.close_project(idx);
-            }
-            Err(why) => {
-                let why = format!("Could not save {}, so it stays open: {why}", project.name);
-                s.say(why, true);
-            }
-        }
-    } else if let Some(idx) = switch_to {
-        stop_playing(s);
-        s.suite.switch_project(idx);
-    } else if want_new {
-        stop_playing(s);
-        let taken: Vec<String> = saved_projects(&s.projects_folder).into_iter().map(|p| p.name).collect();
-        s.suite.new_project(&taken);
-    }
-}
-
 /// J and L: play backwards or forwards, faster with each press the same way (1, 2, 4,
 /// 8 times). Only forward at normal speed is heard.
 fn shuttle(s: &mut State, way: i8) {
@@ -1822,13 +1681,6 @@ fn preview_panel(ui: &mut Ui, r: Rect, s: &mut State) {
         ui.painter().text(row.left(40.0).left_center(), Align2::LEFT_CENTER, format!("{}×", s.suite.shuttle), f(12.0), DIM);
     }
 
-    let export_w = button_w(ui, ico::SAVE, "Export", false);
-    if button(ui, row.right(export_w), "suite-export-btn", ico::SAVE, "Export", false, Kind::Plain).clicked() {
-        stop_playing(s);
-        let src = s.suite.canvas_size();
-        s.suite.project_mut().export.sync_preset_bitrate(src);
-        s.suite.export_open = true;
-    }
     if s.page != Page::Spectrum && row.0.width() >= 34.0 && icon_button(ui, row.right(34.0), "suite-scopes", ico::SCOPES).on_hover_text("Scopes: waveform, vectorscope and histogram").clicked() {
         s.suite.scopes_open ^= true;
         s.suite.mixer_open = false;
@@ -2542,7 +2394,7 @@ fn inspector_panel(ui: &mut Ui, r: Rect, s: &mut State, tabs: &[InspectorTab], s
         Page::Spectrum => Some("Colour"),
         Page::Fx => Some("Effects"),
         Page::Focus => Some("Focus"),
-        Page::Studio => None,
+        Page::Studio | Page::Home | Page::Media => None,
     };
     let title = match sel {
         _ if !studio && page_title.is_some() => page_title.unwrap_or_default(),

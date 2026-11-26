@@ -11,13 +11,14 @@ Library, which gains an "Open in Kaleido Suite" button in its next release.
 
 ## Features
 
-- **Projects.** Several at once, one tab each, each with its own media bin, timeline,
-  playhead and export settings. Projects save themselves within a second of a change,
-  the tabs open at closing come back at the next start, and the Projects window opens
-  the others. Undo and redo (Ctrl+Z, Ctrl+Shift+Z) go back 200 steps.
-- **Pages.** Spectrum for colour, FX for effects and compositing, Focus for
-  sharpening, noise reduction and clean-up, and Studio for the whole edit, all on
-  the same project, switched from the bar at the bottom or with Shift+1 to 4.
+- **Projects.** Several at once, each with its own media bin, timeline, playhead and
+  export settings, switched from the project menu in the top bar. Projects save
+  themselves within a second of a change, the ones open at closing come back at the
+  next start, and Home lists the others. Undo and redo (Ctrl+Z, Ctrl+Shift+Z) go back 200 steps.
+- **Pages.** Home, Media, Studio for the whole edit, Spectrum for colour, FX for
+  effects and compositing, and Focus for clean-up, all on the same project, centred
+  in the top bar and switched with Shift+1 to 6. Home draws the program as a
+  blueprint and keeps the projects, what is new, the exports and the settings.
   Spectrum copies grades between clips and wipes between the picture and a still
   or the frame before its grade. FX has a library of every effect to click or drag
   onto clips, effect presets, and the node board as wide as the timeline. Focus
