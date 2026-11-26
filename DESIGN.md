@@ -71,6 +71,7 @@ beside it.
 | VST3 | `vst3.rs` | A VST3 host written against the SDK's COM-style interfaces: the module loaded once (`InitDll`, `GetPluginFactory`, `ExitDll`), its audio effect classes listed, a component made with its processor and its controller (the same object, or a separate one connected to it), stereo buses set up, parameter changes handed over in each block as queues the host owns. Tested with a gain plugin built into the tests whose controller is separate. |
 | OpenFX | `ofx.rs` | An OpenFX host written against the 1.4 C API: the property, image effect, parameter, memory, multithread and message suites; bundles loaded once, an effect described and described again as a filter, an instance made for each picture size with its clips and parameters, and each frame handed over bottom row first, as 8-bit or float RGBA, around begin and end sequence render. Tested with an inverting effect built into the tests, written the way plugins are. |
 | Video plugins | `filters.rs`, `frei0r.rs` | A clip's plugin effects (`FilterSlot`) and the `Filter` every format provides: a frei0r host that loads a filter once, makes an instance for each picture size, sets bools, numbers, colours and positions, and runs it in the colour order the filter asks for. Tested with an inverting filter built into the tests. |
+| FFmpeg | `ffmpeg.rs` | FFmpeg's own `ffmpeg.exe` and `ffprobe.exe` (an LGPL build) run as hidden child processes: a file's shape from `ffprobe`'s JSON, its sound as 48 kHz stereo, its pictures as RGBA from one process kept running while frames follow one another, and ProRes or DNxHR masters written from piped pictures and staged sound. Tested by writing and reading back a ProRes file. |
 | Sync | `sync.rs` | How much later the same sound comes in one recording than another: the lag at which their loudness envelopes, each less its mean, agree the most. Tested on claps. |
 | Loudness | `loudness.rs` | ITU-R BS.1770 / EBU R128: K-weighting (two biquads at 48 kHz), 400 ms blocks a quarter apart, the absolute gate at -70 LUFS and the relative gate 10 LU down; the peak; and the gain that brings a mix to a target without passing -1 dBFS. Tested on a 1 kHz tone. |
 | Scopes | `scopes.rs` | A luma waveform (256 × 128), a vectorscope (Rec. 709 Cb and Cr, 128 × 128) and an RGB histogram, drawn from the preview picture on the worker when the scopes are open. |
@@ -406,7 +407,14 @@ every codec.
    base64, and the chains are made again with it. A VST3 window's edits reach its
    copy through a component handler and a zero-length process call. Windows cannot
    be tested here, since nothing a test does may show on the screen.
-37. **The installer has no `AppMutex`.** The updater runs the setup with
+37. **FFmpeg is a program Suite runs, not a library it links.** Its tools from an LGPL
+   build sit in an `ffmpeg` folder beside the app and are started with no window;
+   pictures and sound come back through pipes. That keeps Suite free of FFmpeg's
+   structures, which change with every major release, keeps the LGPL's terms simple
+   (separate programs, their licence and source alongside), and lets the app run
+   without them. Windows' own decoders stay first: FFmpeg reads a file only when they
+   cannot open it or give no picture.
+38. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

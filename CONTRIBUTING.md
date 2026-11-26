@@ -16,6 +16,11 @@ cargo build --release -p kaleido-suite     # target\release\kaleido-suite.exe
 Debug builds compile the dependencies, the engine and `kaleido-suite-media` with
 optimisations (see `Cargo.toml`): unoptimised, the preview cannot keep up.
 
+FFmpeg's LGPL build is fetched into `third_party\ffmpeg` (ignored by git) by
+`powershell -ExecutionPolicy Bypass -File tools\fetch-ffmpeg.ps1`; the release script
+does it too. Without it the app still runs and reads what Windows reads, and the
+FFmpeg tests skip themselves.
+
 The installer needs Inno Setup 6: after a release build, run
 `tools\third-party-notices.ps1` and then `ISCC.exe installer\kaleido-suite.iss`. You
 only need it to test the installer itself.

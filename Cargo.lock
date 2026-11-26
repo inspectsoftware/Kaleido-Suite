@@ -1702,6 +1702,7 @@ version = "2.8.0"
 dependencies = [
  "kaleido-engine",
  "serde",
+ "serde_json",
  "windows",
 ]
 

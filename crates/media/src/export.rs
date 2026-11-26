@@ -2,6 +2,7 @@
 //! Composites video/photo clips, color grades, effects, text overlays, and mixed
 //! audio tracks into MP4, MOV, PNG, JPG, or WAV.
 use crate::{
+    ffmpeg::{Intermediate, Writer},
     filters::{Filter, FilterSlot, open as open_filter},
     fx::{Background, ColorGrade, Effects, Keyer, Lut, MAX_NODES, Node, SourceColour, TextOverlay, Tone, Transform, Window, composite_text, load_photo, steady},
     gpu::{Compositor, Layer, Look, NodeLook},
@@ -32,16 +33,27 @@ pub enum ExportFormat {
     Png,
     Jpg,
     Wav,
+    ProRes,
+    Dnxhr,
 }
 
 impl ExportFormat {
     pub fn extension(self) -> &'static str {
         match self {
             ExportFormat::Mp4 => "mp4",
-            ExportFormat::Mov => "mov",
+            ExportFormat::Mov | ExportFormat::ProRes | ExportFormat::Dnxhr => "mov",
             ExportFormat::Png => "png",
             ExportFormat::Jpg => "jpg",
             ExportFormat::Wav => "wav",
+        }
+    }
+
+    /// The intermediate codec FFmpeg writes this format in, for ProRes and DNxHR.
+    pub fn intermediate(self) -> Option<Intermediate> {
+        match self {
+            ExportFormat::ProRes => Some(Intermediate::ProRes),
+            ExportFormat::Dnxhr => Some(Intermediate::Dnxhr),
+            _ => None,
         }
     }
 
@@ -286,7 +298,8 @@ pub fn mix_timeline_audio(timeline: &TimelineSpec) -> std::result::Result<Vec<[f
         return Err(problems.join("; "));
     }
     for ((path, _), sound) in &cache {
-        if sound.is_empty() && kaleido_engine::probe(path).is_none_or(|info| info.audio_tracks > 0) {
+        let has_sound = kaleido_engine::probe(path).map(|info| info.audio_tracks > 0).or_else(|| crate::ffmpeg::probe(path).map(|p| p.audio_tracks > 0)).unwrap_or(true);
+        if sound.is_empty() && has_sound {
             return Err(format!("Could not decode the sound of {}", file_name(path)));
         }
     }
@@ -322,7 +335,28 @@ pub fn mix_with_inserts(timeline: &TimelineSpec, cache: &mut SoundCache) -> (Vec
 
 /// The picture of `viewer`'s file at `at` seconds: its frame there, or for a moment
 /// between two of its `fps` frames, the two made into one as `retime` says.
-fn between_frames(viewer: &mut Viewer, at: f32, fps: f32, retime: Retime, exact: bool) -> Option<(usize, usize, Vec<u8>)> {
+/// Where a video clip's pictures come from: Windows' own decoders, or FFmpeg for the
+/// files Windows cannot read.
+pub enum Pictures {
+    Windows(Viewer),
+    Ffmpeg(crate::ffmpeg::Reader),
+}
+
+impl Pictures {
+    /// Windows' decoders for `file` within `most`, or FFmpeg's when Windows cannot open it.
+    pub fn open(file: &Path, most: (u32, u32)) -> Option<Pictures> {
+        Viewer::open_within(file, most).map(Pictures::Windows).or_else(|| crate::ffmpeg::Reader::open(file, most).map(Pictures::Ffmpeg))
+    }
+
+    pub fn frame_mode(&mut self, at: Duration, exact: bool) -> Option<(usize, usize, Vec<u8>)> {
+        match self {
+            Pictures::Windows(viewer) => viewer.frame_mode(at, exact),
+            Pictures::Ffmpeg(reader) => reader.frame(at),
+        }
+    }
+}
+
+fn between_frames(viewer: &mut Pictures, at: f32, fps: f32, retime: Retime, exact: bool) -> Option<(usize, usize, Vec<u8>)> {
     let place = at * fps;
     let toward = place - place.floor();
     if retime == Retime::Nearest || fps <= 0.0 || !(0.02..=0.98).contains(&toward) {
@@ -343,7 +377,7 @@ fn between_frames(viewer: &mut Viewer, at: f32, fps: f32, retime: Retime, exact:
 /// one picture to the next.
 #[derive(Default)]
 pub struct Renderer {
-    viewers: HashMap<PathBuf, Option<Viewer>>,
+    viewers: HashMap<PathBuf, Option<Pictures>>,
     photos: HashMap<PathBuf, Option<(usize, usize, Vec<u8>)>>,
     luts: HashMap<PathBuf, Option<Lut>>,
     toned: HashMap<u64, (PathBuf, Lut)>,
@@ -404,11 +438,16 @@ impl Renderer {
             } else {
                 let file = clip.proxy.as_ref().unwrap_or(&clip.path);
                 let at = (clip.source_start + clip.speed.offset(local_t, clip.duration)).max(0.0);
-                self.viewers
-                    .entry(file.clone())
-                    .or_insert_with(|| Viewer::open_within(file, (width as u32, height as u32)))
-                    .as_mut()
-                    .and_then(|v| between_frames(v, at, clip.fps, if exact { clip.retime } else { Retime::Nearest }, exact))
+                let most = (width as u32, height as u32);
+                let retime = if exact { clip.retime } else { Retime::Nearest };
+                let source = self.viewers.entry(file.clone()).or_insert_with(|| Pictures::open(file, most));
+                let found = source.as_mut().and_then(|v| between_frames(v, at, clip.fps, retime, exact));
+                if found.is_none() && matches!(source, Some(Pictures::Windows(_))) {
+                    *source = crate::ffmpeg::Reader::open(file, most).map(Pictures::Ffmpeg);
+                    source.as_mut().and_then(|v| between_frames(v, at, clip.fps, retime, exact))
+                } else {
+                    found
+                }
             };
             let Some((w, h, mut rgba)) = raw else {
                 undecodable = Some(clip.path.clone());
@@ -538,6 +577,29 @@ pub fn export_timeline(
 
     let fps = config.fps.clamp(1, 240);
     let total_frames = ((duration as f64) * fps as f64).ceil().max(1.0) as u64;
+    if let Some(kind) = config.format.intermediate() {
+        if config.output_path.exists() {
+            return Err(format!("{} already exists", file_name(&config.output_path)));
+        }
+        let mut writer = Writer::create(&config.output_path, kind, (width, height), fps, &mixed_for(timeline, config)?)?;
+        let mut renderer = Renderer::default();
+        for frame_idx in 0..total_frames {
+            if cancel.load(Relaxed) {
+                drop(writer);
+                let _ = std::fs::remove_file(&config.output_path);
+                return Err("Export cancelled.".to_owned());
+            }
+            let (rgba, undecodable) = renderer.render(timeline, frame_idx as f32 / fps as f32, width as usize, height as usize, true)?;
+            if let Some(path) = undecodable {
+                return Err(format!("Could not decode {}", file_name(&path)));
+            }
+            writer.push(&rgba)?;
+            progress(((frame_idx + 1) as f32 / total_frames as f32) * 0.95);
+        }
+        writer.finish()?;
+        progress(1.0);
+        return Ok(config.output_path.clone());
+    }
     let container = if config.format == ExportFormat::Mov { Container::Mov } else { Container::Mp4 };
     if config.output_path.exists() {
         return Err(format!("{} already exists", file_name(&config.output_path)));
@@ -653,6 +715,32 @@ mod tests {
         assert_ne!(timeline.audio_fingerprint(), before);
         let mut cache = SoundCache::new();
         assert_eq!(mix_with_inserts(&timeline, &mut cache), (Vec::new(), Vec::new()), "nothing to mix, nothing loaded");
+    }
+
+    #[test]
+    fn a_prores_master_is_written_and_read_back_through_ffmpeg() {
+        if !crate::ffmpeg::available() {
+            return;
+        }
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/prores-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let photo = dir.join("green.png");
+        save_picture(&photo, 64, 36, &[0, 200, 0, 255].repeat(64 * 36), false).unwrap();
+        let still = VideoClipSpec { path: photo, is_photo: true, timeline_start: 0.0, source_start: 0.0, duration: 0.5, audio_linked: false, volume: 1.0, muted: false, grade: ColorGrade::default(), effects: Effects::default(), transform: Transform::default(), track: 0, keys: Vec::new(), transition: None, lut: None, lut_strength: 1.0, tone: Tone::default(), nodes: Vec::new(), show_mask: None, source_colour: SourceColour::Rec709, keyer: None, matte: None, show_matte: false, retime: Retime::Nearest, filters: Vec::new(), fps: 0.0, route: None, audio_streams: 1, speed: Speed::default(), proxy: None, nested: None };
+        let timeline = TimelineSpec { video_clips: vec![still.clone()], background: Background::Black, ..TimelineSpec::default() };
+        let out = dir.join("master.mov");
+        let config = ExportConfig { output_path: out.clone(), include_video: true, width: 128, height: 72, bitrate_kbps: 0, rate_control: RateControl::Vbr, codec: Codec::H264, format: ExportFormat::ProRes, fps: 25, loudness_target: None };
+        export_timeline(&timeline, &config, 0.0, |_| {}, Arc::new(AtomicBool::new(false))).unwrap();
+        let probe = crate::ffmpeg::probe(&out).unwrap();
+        assert_eq!(probe.size, (128, 72));
+        let from_master = TimelineSpec { video_clips: vec![VideoClipSpec { path: out.clone(), is_photo: false, fps: 25.0, ..still }], background: Background::Black, ..TimelineSpec::default() };
+        let (rgba, missing) = Renderer::default().render(&from_master, 0.2, 128, 72, true).unwrap();
+        assert_eq!(missing, None, "the master is read, through FFmpeg if Windows cannot");
+        let px = &rgba[(36 * 128 + 64) * 4..][..3];
+        assert!(px[1] > 170 && px[0] < 40 && px[2] < 40, "green comes back: {px:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -774,7 +862,7 @@ mod tests {
             let path = crate::track::track_window(&out, 0.0, 0.5, 1.0, 30.0, [0.5, 0.5], [0.1, 0.1]).expect("Windows decodes its own H.264, so the export can be tracked");
             assert!(path.len() >= 25, "a frame each thirtieth of a second: {}", path.len());
             assert!(path.iter().all(|p| p[1].abs() < 0.02 && p[2].abs() < 0.02), "still text stays put: {path:?}");
-            let mut viewer = Viewer::open_within(&out, (320, 180)).unwrap();
+            let mut viewer = Pictures::open(&out, (320, 180)).unwrap();
             let (w, h, made) = between_frames(&mut viewer, 0.5 + 1.0 / 60.0, 30.0, Retime::Flow, true).expect("a frame made between two");
             assert_eq!(made.len(), w * h * 4);
         }

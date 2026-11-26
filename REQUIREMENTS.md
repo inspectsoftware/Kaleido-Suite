@@ -118,7 +118,7 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       each audio track with a level meter, fader and mute, sent to the master or a bus
       (Dialogue, Music, Effects or one of one's own) with a fader and mute of its own,
       and a master fader; the export hears them
-- [ ] ProRes and DNxHR (need FFmpeg)
+- [x] ProRes 422 HQ and DNxHR HQ masters, with 24-bit sound, written by FFmpeg
 - [x] EDL (CMX 3600, the main track and the first audio track) and OpenTimelineIO
       (every video and audio track, with gaps and markers), for other editors
 - [x] Multicam: selected video clips become the angles of one clip, lined up by their
@@ -135,8 +135,10 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       blurred background (the bottom picture, stretched and blurred)
 - [x] Drawn on the graphics card through Direct3D 11, the same for the preview and the
       export: three full-HD layers with a blurred background take about 7 ms a frame
-- [ ] Decoding through FFmpeg (separate LGPL DLLs); files are still read by Windows'
-      decoders
+- [x] Files Windows cannot read (MKV, WebM, MXF, ProRes, DNxHR, HEVC or AV1 without
+      Windows' extensions, Opus, AIFF and more) read through FFmpeg's LGPL tools,
+      bundled beside the app: their length, size and rate, a thumbnail, their
+      pictures and their sound
 - [x] Playing with sound (Space), the pictures following the sound's clock
 - [x] The sound is mixed as it plays: a change of volume, a mute, a fade or a trim is
       heard at once, without stopping

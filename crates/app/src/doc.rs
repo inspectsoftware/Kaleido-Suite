@@ -106,7 +106,7 @@ impl MediaKind {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         matches!(
             ext.as_str(),
-            "mp4" | "mov" | "mkv" | "avi" | "wmv" | "m4v" | "mts" | "webm" | "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "wav" | "mp3" | "m4a" | "aac" | "flac" | "ogg" | "wma"
+            "mp4" | "mov" | "mkv" | "avi" | "wmv" | "m4v" | "mts" | "m2ts" | "ts" | "mxf" | "webm" | "flv" | "mpg" | "mpeg" | "ogv" | "3gp" | "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "wav" | "mp3" | "m4a" | "aac" | "flac" | "ogg" | "opus" | "aif" | "aiff" | "wma"
         )
     }
 
@@ -114,7 +114,7 @@ impl MediaKind {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         match ext.as_str() {
             "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" => MediaKind::Photo,
-            "wav" | "mp3" | "m4a" | "aac" | "flac" | "ogg" | "wma" => MediaKind::Audio,
+            "wav" | "mp3" | "m4a" | "aac" | "flac" | "ogg" | "opus" | "aif" | "aiff" | "wma" => MediaKind::Audio,
             _ => MediaKind::Video,
         }
     }

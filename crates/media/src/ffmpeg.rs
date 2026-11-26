@@ -1,0 +1,279 @@
+//! The files Windows cannot read, and ProRes and DNxHR exports, through FFmpeg's own
+//! tools from its LGPL build, run as hidden child processes. Every function here says
+//! nothing (returns `None` or an error) when those tools are not found.
+use std::{
+    io::{Read, Write},
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    time::Duration,
+};
+
+const NO_WINDOW: u32 = 0x0800_0000;
+const RATE: u32 = 48_000;
+
+/// Where `ffmpeg.exe` and `ffprobe.exe` are: the folder `KALEIDO_FFMPEG` names, an
+/// `ffmpeg` folder beside the running program (or its `bin`), or the build's own
+/// `third_party\ffmpeg\bin`.
+pub fn tools_dir() -> Option<PathBuf> {
+    let mut places: Vec<PathBuf> = std::env::var_os("KALEIDO_FFMPEG").map(PathBuf::from).into_iter().collect();
+    if let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf)) {
+        places.push(dir.join("ffmpeg"));
+        places.push(dir.join("ffmpeg").join("bin"));
+    }
+    places.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("third_party").join("ffmpeg").join("bin"));
+    places.into_iter().find(|dir| dir.join("ffmpeg.exe").is_file() && dir.join("ffprobe.exe").is_file())
+}
+
+pub fn available() -> bool {
+    tools_dir().is_some()
+}
+
+fn tool(name: &str) -> Option<Command> {
+    let mut command = Command::new(tools_dir()?.join(name));
+    command.creation_flags(NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    Some(command)
+}
+
+/// What `ffprobe` tells of a file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Probe {
+    pub duration: f32,
+    pub size: (u32, u32),
+    pub fps: f32,
+    pub audio_tracks: u32,
+    pub has_video: bool,
+}
+
+fn rate(text: &str) -> f32 {
+    match text.split_once('/') {
+        Some((n, d)) => n.parse::<f32>().unwrap_or(0.0) / d.parse::<f32>().unwrap_or(1.0).max(1e-6),
+        None => text.parse().unwrap_or(0.0),
+    }
+}
+
+/// Reads `ffprobe`'s JSON for a file: its length, its first picture stream's size and
+/// rate, and how many sound streams it has.
+pub fn parse_probe(json: &str) -> Option<Probe> {
+    let all: serde_json::Value = serde_json::from_str(json).ok()?;
+    let streams = all.get("streams")?.as_array()?;
+    let kind = |s: &serde_json::Value| s.get("codec_type").and_then(|t| t.as_str()).unwrap_or("").to_owned();
+    let picture = streams.iter().find(|s| kind(s) == "video" && s.get("disposition").and_then(|d| d.get("attached_pic")).and_then(|a| a.as_i64()) != Some(1));
+    let audio_tracks = streams.iter().filter(|s| kind(s) == "audio").count() as u32;
+    let text = |v: Option<&serde_json::Value>, key: &str| v.and_then(|v| v.get(key)).and_then(|t| t.as_str()).map(str::to_owned);
+    let duration = text(all.get("format"), "duration").and_then(|d| d.parse().ok()).unwrap_or(0.0);
+    let number = |key: &str| picture.and_then(|p| p.get(key)).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let fps = text(picture, "avg_frame_rate").map(|r| rate(&r)).filter(|r| *r > 0.0).or_else(|| text(picture, "r_frame_rate").map(|r| rate(&r))).unwrap_or(0.0);
+    (picture.is_some() || audio_tracks > 0).then_some(Probe { duration, size: (number("width"), number("height")), fps, audio_tracks, has_video: picture.is_some() })
+}
+
+pub fn probe(file: &Path) -> Option<Probe> {
+    let out = tool("ffprobe.exe")?.args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"]).arg(file).output().ok()?;
+    parse_probe(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Sound stream `stream` of `file`, as 48 kHz stereo.
+pub fn decode_audio(file: &Path, stream: usize) -> Option<Vec<[f32; 2]>> {
+    let out = tool("ffmpeg.exe")?.args(["-v", "error", "-i"]).arg(file).args(["-map", &format!("0:a:{stream}"), "-vn", "-f", "f32le", "-ac", "2", "-ar", &RATE.to_string(), "-"]).output().ok()?;
+    let samples: Vec<[f32; 2]> = out.stdout.chunks_exact(8).map(|c| [f32::from_le_bytes([c[0], c[1], c[2], c[3]]), f32::from_le_bytes([c[4], c[5], c[6], c[7]])]).collect();
+    (!samples.is_empty()).then_some(samples)
+}
+
+/// The size a `size` picture is drawn at to fit within `most`, even on both sides.
+fn fitted(size: (u32, u32), most: (u32, u32)) -> (usize, usize) {
+    let scale = (f64::from(most.0) / f64::from(size.0.max(1))).min(f64::from(most.1) / f64::from(size.1.max(1))).min(1.0);
+    let even = |v: f64| ((v.round() as usize) & !1).max(2);
+    (even(f64::from(size.0) * scale), even(f64::from(size.1) * scale))
+}
+
+/// Reads a file's pictures through `ffmpeg`, keeping one process going while the
+/// pictures asked for follow one another, and starting another after a jump.
+pub struct Reader {
+    file: PathBuf,
+    size: (usize, usize),
+    fps: f32,
+    running: Option<(Child, ChildStdout, f32)>,
+}
+
+impl Reader {
+    /// A reader of `file` drawing its pictures within `most`, when it has pictures.
+    pub fn open(file: &Path, most: (u32, u32)) -> Option<Reader> {
+        let probe = probe(file).filter(|p| p.has_video && p.size.0 > 0)?;
+        Some(Reader { file: file.to_path_buf(), size: fitted(probe.size, most), fps: if probe.fps > 0.0 { probe.fps } else { 30.0 }, running: None })
+    }
+
+    fn start(&mut self, at: f32) -> Option<()> {
+        self.stop();
+        let (w, h) = self.size;
+        let mut child = tool("ffmpeg.exe")?
+            .args(["-v", "error", "-ss", &format!("{:.4}", at.max(0.0)), "-i"])
+            .arg(&self.file)
+            .args(["-an", "-vf", &format!("scale={w}:{h}"), "-pix_fmt", "rgba", "-f", "rawvideo", "-"])
+            .spawn()
+            .ok()?;
+        let out = child.stdout.take()?;
+        self.running = Some((child, out, at.max(0.0)));
+        Some(())
+    }
+
+    fn stop(&mut self) {
+        if let Some((mut child, _, _)) = self.running.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// The picture at `at`, read on from the one before when it follows it.
+    pub fn frame(&mut self, at: Duration) -> Option<(usize, usize, Vec<u8>)> {
+        let at = at.as_secs_f32();
+        let step = 1.0 / self.fps;
+        let follows = self.running.as_ref().is_some_and(|(_, _, next)| at >= *next - 1.5 * step && at <= *next + 2.0);
+        if !follows {
+            self.start(at)?;
+        }
+        let (w, h) = self.size;
+        let mut picture = vec![0u8; w * h * 4];
+        loop {
+            let (_, out, next) = self.running.as_mut()?;
+            if out.read_exact(&mut picture).is_err() {
+                self.stop();
+                return None;
+            }
+            let shown = *next;
+            *next += step;
+            if shown + 0.5 * step >= at {
+                return Some((w, h, picture));
+            }
+        }
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// A small picture of `file` a second in (or at its start), within `most`.
+pub fn thumbnail(file: &Path, most: (u32, u32)) -> Option<(usize, usize, Vec<u8>)> {
+    let mut reader = Reader::open(file, most)?;
+    reader.frame(Duration::from_secs(1)).or_else(|| reader.frame(Duration::ZERO))
+}
+
+/// What an FFmpeg export is written as.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Intermediate {
+    /// Apple ProRes 422 HQ, 10-bit, in a QuickTime file.
+    ProRes,
+    /// Avid DNxHR HQ, in a QuickTime file.
+    Dnxhr,
+}
+
+/// Writes pictures and the sound under them into a file through `ffmpeg`.
+pub struct Writer {
+    child: Child,
+    input: Option<ChildStdin>,
+    sound: PathBuf,
+}
+
+impl Writer {
+    /// Starts writing `output` as `kind`, `size` at `fps`, with `sound` (48 kHz stereo)
+    /// under it.
+    pub fn create(output: &Path, kind: Intermediate, size: (u32, u32), fps: u32, sound: &[[f32; 2]]) -> Result<Writer, String> {
+        let mut command = tool("ffmpeg.exe").ok_or("FFmpeg was not found beside Kaleido Suite")?;
+        let sound_file = std::env::temp_dir().join(format!("kaleido-suite-sound-{}-{}.f32", std::process::id(), output.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned())));
+        let bytes: Vec<u8> = sound.iter().flat_map(|s| s[0].to_le_bytes().into_iter().chain(s[1].to_le_bytes())).collect();
+        std::fs::write(&sound_file, bytes).map_err(|e| format!("Could not stage the sound: {e}"))?;
+        let video: [&str; 6] = match kind {
+            Intermediate::ProRes => ["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le"],
+            Intermediate::Dnxhr => ["-c:v", "dnxhd", "-profile:v", "dnxhr_hq", "-pix_fmt", "yuv422p"],
+        };
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .args(["-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{}x{}", size.0, size.1), "-r", &fps.to_string(), "-i", "-"])
+            .args(["-f", "f32le", "-ar", &RATE.to_string(), "-ac", "2", "-i"])
+            .arg(&sound_file)
+            .args(video)
+            .args(["-c:a", "pcm_s24le", "-shortest", "-n"])
+            .arg(output);
+        let mut child = command.spawn().map_err(|e| format!("FFmpeg would not start: {e}"))?;
+        let input = child.stdin.take();
+        Ok(Writer { child, input, sound: sound_file })
+    }
+
+    pub fn push(&mut self, rgba: &[u8]) -> Result<(), String> {
+        self.input.as_mut().ok_or("FFmpeg stopped")?.write_all(rgba).map_err(|_| "FFmpeg stopped taking pictures".to_owned())
+    }
+
+    /// Ends the file, and says whether FFmpeg wrote it.
+    pub fn finish(mut self) -> Result<(), String> {
+        drop(self.input.take());
+        let done = self.child.wait().map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(&self.sound);
+        if done.success() { Ok(()) } else { Err("FFmpeg could not write the file".to_owned()) }
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        if self.input.take().is_some() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        let _ = std::fs::remove_file(&self.sound);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ffprobe_s_words_are_read_into_a_file_s_shape() {
+        let json = r#"{"streams":[{"codec_type":"video","width":3840,"height":2160,"avg_frame_rate":"24000/1001","disposition":{"attached_pic":0}},{"codec_type":"audio"},{"codec_type":"audio"}],"format":{"duration":"12.5"}}"#;
+        let p = parse_probe(json).unwrap();
+        assert_eq!((p.size, p.audio_tracks, p.has_video, p.duration), ((3840, 2160), 2, true, 12.5));
+        assert!((p.fps - 23.976).abs() < 1e-3);
+        let sound = parse_probe(r#"{"streams":[{"codec_type":"audio"}],"format":{"duration":"3"}}"#).unwrap();
+        assert!(!sound.has_video && sound.audio_tracks == 1);
+        assert_eq!(parse_probe(r#"{"streams":[]}"#), None);
+        assert_eq!(fitted((3840, 2160), (800, 800)), (800, 450));
+        assert_eq!(fitted((101, 51), (4000, 4000)), (100, 50));
+    }
+
+    #[test]
+    fn a_file_windows_cannot_read_goes_through_ffmpeg_and_back() {
+        if !available() {
+            return;
+        }
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/ffmpeg-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("bars.mov");
+        let sound: Vec<[f32; 2]> = (0..RATE as usize).map(|i| [((i as f32) * 0.05).sin() * 0.5; 2]).collect();
+        let mut writer = Writer::create(&out, Intermediate::ProRes, (64, 36), 25, &sound).unwrap();
+        for i in 0..25u8 {
+            let colour = [i * 10, 128, 255 - i * 10, 255];
+            writer.push(&colour.repeat(64 * 36)).unwrap();
+        }
+        writer.finish().unwrap();
+        let p = probe(&out).unwrap();
+        assert_eq!((p.size, p.audio_tracks), ((64, 36), 1));
+        assert!((p.duration - 1.0).abs() < 0.1, "{p:?}");
+        let mut reader = Reader::open(&out, (64, 36)).unwrap();
+        let (w, h, first) = reader.frame(Duration::ZERO).unwrap();
+        assert_eq!((w, h), (64, 36));
+        assert!(first[2] > 230 && first[0] < 20, "the first frame's colour: {:?}", &first[..4]);
+        let (_, _, later) = reader.frame(Duration::from_millis(800)).unwrap();
+        assert!(later[0] > 180, "read on to the frame at 0.8 s: {:?}", &later[..4]);
+        let heard = decode_audio(&out, 0).unwrap();
+        assert!((heard.len() as i64 - RATE as i64).abs() < 2000 && heard.iter().any(|s| s[0].abs() > 0.4));
+        let dnx = dir.join("dnx.mov");
+        let mut writer = Writer::create(&dnx, Intermediate::Dnxhr, (1280, 720), 25, &sound[..4800]).unwrap();
+        writer.push(&[50u8, 60, 70, 255].repeat(1280 * 720)).unwrap();
+        writer.finish().unwrap();
+        assert!(probe(&dnx).is_some_and(|p| p.size == (1280, 720)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

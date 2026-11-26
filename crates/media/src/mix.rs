@@ -19,7 +19,10 @@ pub type SoundCache = HashMap<(PathBuf, usize), Sound>;
 
 /// The sound of sound track `stream` of `file`, decoded once.
 pub fn sound(cache: &mut SoundCache, file: &Path, stream: usize) -> Sound {
-    cache.entry((file.to_path_buf(), stream)).or_insert_with(|| decode_full(file, stream).unwrap_or_default().into()).clone()
+    cache
+        .entry((file.to_path_buf(), stream))
+        .or_insert_with(|| decode_full(file, stream).ok().filter(|s| !s.is_empty()).or_else(|| crate::ffmpeg::decode_audio(file, stream)).unwrap_or_default().into())
+        .clone()
 }
 
 /// How loud the sound is, a hundred times a second: the largest sample in each step.

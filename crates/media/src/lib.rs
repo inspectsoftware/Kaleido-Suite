@@ -1,6 +1,7 @@
 pub mod beats;
 pub mod editor;
 pub mod export;
+pub mod ffmpeg;
 pub mod filters;
 pub mod frei0r;
 pub mod fx;

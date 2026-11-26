@@ -236,7 +236,7 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                                 (full_size.is_some(), Some(5.0), full_size.unwrap_or((0, 0)), 0.0, 0, loaded)
                             }
                             MediaKind::Audio => {
-                                let samples = kaleido_engine::decode_full(&path, 0).unwrap_or_default();
+                                let samples = kaleido_engine::decode_full(&path, 0).ok().filter(|s| !s.is_empty()).or_else(|| kaleido_suite_media::ffmpeg::decode_audio(&path, 0)).unwrap_or_default();
                                 let dur = if samples.is_empty() {
                                     None
                                 } else {
@@ -246,23 +246,15 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                                 (dur.is_some(), dur, (0, 0), 0.0, 1, None)
                             }
                             MediaKind::Video => {
-                                let info = kaleido_engine::probe(&path);
-                                let thumb = win::thumbnail(&path, 320, 180);
-                                let tracks = info.as_ref().map_or(1, |i| i.audio_tracks) as usize;
+                                let info = kaleido_engine::probe(&path).map(|i| (i.length.as_secs_f32(), i.size, i.fps as f32, i.audio_tracks)).or_else(|| kaleido_suite_media::ffmpeg::probe(&path).map(|p| (p.duration, p.size, p.fps, p.audio_tracks)));
+                                let thumb = win::thumbnail(&path, 320, 180).or_else(|| kaleido_suite_media::ffmpeg::thumbnail(&path, (320, 180)));
+                                let tracks = info.map_or(1, |i| i.3) as usize;
                                 if tracks > 0 {
                                     let _ = audio_tx_bg.send(AudioAsk::Predecode(path.clone(), tracks));
                                 }
-                                if let Some(info) = info {
-                                    (
-                                        true,
-                                        Some(info.length.as_secs_f32().max(0.5)),
-                                        info.size,
-                                        info.fps as f32,
-                                        info.audio_tracks,
-                                        thumb,
-                                    )
-                                } else {
-                                    (false, None, (0, 0), 0.0, 1, thumb)
+                                match info {
+                                    Some((length, size, fps, audio_tracks)) => (true, Some(length.max(0.5)), size, fps, audio_tracks, thumb),
+                                    None => (false, None, (0, 0), 0.0, 1, thumb),
                                 }
                             }
                         };

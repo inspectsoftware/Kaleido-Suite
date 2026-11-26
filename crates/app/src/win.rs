@@ -120,10 +120,10 @@ pub fn pick_media_files() -> Vec<PathBuf> {
             let _ = dialog.SetOptions(opts | FOS_ALLOWMULTISELECT);
         }
         let kinds = [
-            COMDLG_FILTERSPEC { pszName: w!("Media (Video, Photo, Audio)"), pszSpec: w!("*.mp4;*.mov;*.mkv;*.avi;*.wmv;*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp;*.wav;*.mp3;*.m4a;*.aac;*.flac;*.ogg;*.wma") },
+            COMDLG_FILTERSPEC { pszName: w!("Media (Video, Photo, Audio)"), pszSpec: w!("*.mp4;*.mov;*.mkv;*.avi;*.wmv;*.m4v;*.mts;*.m2ts;*.ts;*.mxf;*.webm;*.flv;*.mpg;*.mpeg;*.ogv;*.3gp;*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp;*.wav;*.mp3;*.m4a;*.aac;*.flac;*.ogg;*.opus;*.aif;*.aiff;*.wma") },
             COMDLG_FILTERSPEC { pszName: w!("Videos"), pszSpec: w!("*.mp4;*.mov;*.mkv;*.avi;*.wmv") },
             COMDLG_FILTERSPEC { pszName: w!("Photos"), pszSpec: w!("*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp") },
-            COMDLG_FILTERSPEC { pszName: w!("Audio"), pszSpec: w!("*.wav;*.mp3;*.m4a;*.aac;*.flac;*.ogg;*.wma") },
+            COMDLG_FILTERSPEC { pszName: w!("Audio"), pszSpec: w!("*.wav;*.mp3;*.m4a;*.aac;*.flac;*.ogg;*.opus;*.aif;*.aiff;*.wma") },
         ];
         let _ = dialog.SetFileTypes(&kinds);
         if dialog.Show(None).is_err() {

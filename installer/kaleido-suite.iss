@@ -25,6 +25,10 @@ UninstallDisplayIcon={app}\KaleidoSuite.exe
 [Files]
 Source: "..\target\release\kaleido-suite.exe"; DestDir: "{app}"; DestName: "KaleidoSuite.exe"; Flags: ignoreversion
 Source: "third-party\THIRD_PARTY_NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\third_party\ffmpeg\bin\ffmpeg.exe"; DestDir: "{app}\ffmpeg"; Flags: ignoreversion
+Source: "..\third_party\ffmpeg\bin\ffprobe.exe"; DestDir: "{app}\ffmpeg"; Flags: ignoreversion
+Source: "..\third_party\ffmpeg\bin\*.dll"; DestDir: "{app}\ffmpeg"; Flags: ignoreversion
+Source: "..\third_party\ffmpeg\LICENSE.txt"; DestDir: "{app}\ffmpeg"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Kaleido Suite"; Filename: "{app}\KaleidoSuite.exe"

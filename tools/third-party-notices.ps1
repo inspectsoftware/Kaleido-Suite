@@ -103,6 +103,15 @@ $text = [regex]::Replace($out.ToString(), '@@STD@@(.*?)@@', {
     }
     else { 'The package ships no licence file; see its repository.' }
 })
+$ffmpeg = Join-Path $root 'third_party\ffmpeg'
+if (Test-Path (Join-Path $ffmpeg 'LICENSE.txt')) {
+    $source = (Get-Content (Join-Path $ffmpeg 'SOURCE.txt') -ErrorAction SilentlyContinue | Select-Object -First 1)
+    $commit = if ($source -match '-g([0-9a-f]+)-') { $Matches[1] } else { 'master' }
+    $text += "`n== FFmpeg (in the ffmpeg folder) ==`n"
+    $text += "FFmpeg $source, an LGPL build made by https://github.com/BtbN/FFmpeg-Builds, runs as separate programs and libraries.`n"
+    $text += "Its source is at https://github.com/FFmpeg/FFmpeg/commit/$commit and https://ffmpeg.org; it is licensed under the GNU Lesser General Public License version 3 or later:`n`n"
+    $text += [IO.File]::ReadAllText((Join-Path $ffmpeg 'LICENSE.txt'))
+}
 $dest = Join-Path $root 'installer\third-party\THIRD_PARTY_NOTICES.txt'
 New-Item -ItemType Directory -Force (Split-Path -Parent $dest) | Out-Null
 [System.IO.File]::WriteAllText($dest, $text.Replace("`r`n", "`n"), (New-Object System.Text.UTF8Encoding $false))
