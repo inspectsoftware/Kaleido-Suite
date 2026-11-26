@@ -95,13 +95,15 @@ pub const FRAME_RATES: [(&str, u32); 6] = [
     ("120fps", 120),
 ];
 
-pub const FORMATS: [(&str, ExportFormat); 6] = [
+pub const FORMATS: [(&str, ExportFormat); 8] = [
     ("mp4", ExportFormat::Mp4),
     ("mov", ExportFormat::Mov),
     ("png", ExportFormat::Png),
     ("jpg", ExportFormat::Jpg),
     ("ProRes", ExportFormat::ProRes),
     ("DNxHR", ExportFormat::Dnxhr),
+    ("HDR PQ", ExportFormat::HdrPq),
+    ("HDR HLG", ExportFormat::HdrHlg),
 ];
 
 mod rate_control {
@@ -275,7 +277,7 @@ pub struct Preset {
     pub aspect: Option<Aspect>,
 }
 
-pub const PRESETS: [Preset; 8] = [
+pub const PRESETS: [Preset; 9] = [
     Preset { name: "YouTube 1080p", format: ExportFormat::Mp4, codec: Codec::H264, resolution: 3, fps: None, bitrate: BitratePreset::Recommended, aspect: None },
     Preset { name: "YouTube 4K", format: ExportFormat::Mp4, codec: Codec::Hevc, resolution: 1, fps: None, bitrate: BitratePreset::Recommended, aspect: None },
     Preset { name: "TikTok, Reels, Shorts", format: ExportFormat::Mp4, codec: Codec::H264, resolution: 3, fps: Some(30), bitrate: BitratePreset::Recommended, aspect: Some(Aspect::Tall) },
@@ -283,6 +285,7 @@ pub const PRESETS: [Preset; 8] = [
     Preset { name: "Small file (720p)", format: ExportFormat::Mp4, codec: Codec::H264, resolution: 4, fps: None, bitrate: BitratePreset::Lower, aspect: None },
     Preset { name: "Master (ProRes 422 HQ)", format: ExportFormat::ProRes, codec: Codec::H264, resolution: 0, fps: None, bitrate: BitratePreset::Recommended, aspect: None },
     Preset { name: "Master (DNxHR HQ)", format: ExportFormat::Dnxhr, codec: Codec::H264, resolution: 0, fps: None, bitrate: BitratePreset::Recommended, aspect: None },
+    Preset { name: "HDR master (ProRes, PQ)", format: ExportFormat::HdrPq, codec: Codec::H264, resolution: 0, fps: None, bitrate: BitratePreset::Recommended, aspect: None },
     Preset { name: "HEVC master", format: ExportFormat::Mov, codec: Codec::Hevc, resolution: 0, fps: None, bitrate: BitratePreset::Higher, aspect: None },
 ];
 

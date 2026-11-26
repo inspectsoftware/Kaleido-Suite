@@ -166,8 +166,10 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       stopping it at any time
 - [x] Source colour: Sony S-Log3, Panasonic V-Log, ARRI LogC3, HDR PQ and HLG
       clips turned into Rec.709 before the grade, highlights rolled off
-- [ ] HDR delivery (Rec.2100 PQ or HLG in 10 bits): needs a 10-bit encoder in the
-      engine
+- [x] HDR delivery: Rec.2100 PQ or HLG ProRes 422 HQ masters in 10 bits, tagged
+      Rec.2020, written by FFmpeg; the picture keeps its SDR range with white at 203
+      nits, since the grade works in 8 bits
+- [ ] HDR highlights above diffuse white: needs a floating-point picture pipeline
 - [ ] ACES or OCIO configurations
 - [x] Keying: green or blue screen, any other colour, or the dark (or bright) parts,
       with tolerance, softness and spill removal; what is kept can be shown in grey

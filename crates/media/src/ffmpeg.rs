@@ -167,6 +167,56 @@ pub enum Intermediate {
     ProRes,
     /// Avid DNxHR HQ, in a QuickTime file.
     Dnxhr,
+    /// ProRes 422 HQ, 10-bit, as Rec.2100 HDR: Rec.2020 colours, PQ or HLG.
+    ProResHdr(Hdr),
+}
+
+/// How an HDR file carries light.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hdr {
+    Pq,
+    Hlg,
+}
+
+const REC709_TO_REC2020: [[f32; 3]; 3] = [[0.627_404, 0.329_283, 0.043_313], [0.069_097, 0.919_540, 0.011_362], [0.016_391, 0.088_013, 0.895_595]];
+
+/// The code value `hdr` gives light `light` (1 for diffuse white, 203 nits).
+fn encode_hdr(hdr: Hdr, light: f32) -> f32 {
+    let light = light.max(0.0);
+    match hdr {
+        Hdr::Pq => {
+            let (m1, m2, c1, c2, c3) = (0.159_301_76f32, 78.843_75f32, 0.835_937_5f32, 18.851_563f32, 18.6875f32);
+            let y = (light * 203.0 / 10_000.0).powf(m1);
+            ((c1 + c2 * y) / (1.0 + c3 * y)).powf(m2)
+        }
+        Hdr::Hlg => {
+            let (a, b, c) = (0.178_832_77f32, 0.284_668_92f32, 0.559_910_7f32);
+            let scene = (light * 203.0 / 1000.0).powf(1.0 / 1.2);
+            if scene <= 1.0 / 12.0 { (3.0 * scene).sqrt() } else { a * (12.0 * scene - b).ln() + c }
+        }
+    }
+}
+
+/// An 8-bit Rec.709 RGBA picture as 16-bit Rec.2020 RGB carrying it as HDR: its
+/// colours taken to the wider gamut and its white put at 203 nits.
+pub fn to_hdr(rgba: &[u8], hdr: Hdr) -> Vec<u8> {
+    let linear: Vec<f32> = (0..256).map(|v| (v as f32 / 255.0).powf(2.4)).collect();
+    let steps = 4096;
+    let encoded: Vec<f32> = (0..=steps).map(|i| encode_hdr(hdr, i as f32 / steps as f32)).collect();
+    let encode = |v: f32| {
+        let at = v.clamp(0.0, 1.0) * steps as f32;
+        let i = (at as usize).min(steps - 1);
+        encoded[i] + (encoded[i + 1] - encoded[i]) * (at - i as f32)
+    };
+    let mut out = Vec::with_capacity(rgba.len() / 4 * 6);
+    for p in rgba.chunks_exact(4) {
+        let c = [linear[p[0] as usize], linear[p[1] as usize], linear[p[2] as usize]];
+        for row in REC709_TO_REC2020 {
+            let v = (encode(row[0] * c[0] + row[1] * c[1] + row[2] * c[2]) * 65535.0).round() as u16;
+            out.extend(v.to_le_bytes());
+        }
+    }
+    out
 }
 
 /// Writes pictures and the sound under them into a file through `ffmpeg`.
@@ -174,6 +224,7 @@ pub struct Writer {
     child: Child,
     input: Option<ChildStdin>,
     sound: PathBuf,
+    hdr: Option<Hdr>,
 }
 
 impl Writer {
@@ -184,26 +235,39 @@ impl Writer {
         let sound_file = std::env::temp_dir().join(format!("kaleido-suite-sound-{}-{}.f32", std::process::id(), output.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned())));
         let bytes: Vec<u8> = sound.iter().flat_map(|s| s[0].to_le_bytes().into_iter().chain(s[1].to_le_bytes())).collect();
         std::fs::write(&sound_file, bytes).map_err(|e| format!("Could not stage the sound: {e}"))?;
-        let video: [&str; 6] = match kind {
-            Intermediate::ProRes => ["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le"],
-            Intermediate::Dnxhr => ["-c:v", "dnxhd", "-profile:v", "dnxhr_hq", "-pix_fmt", "yuv422p"],
+        let hdr = match kind {
+            Intermediate::ProResHdr(hdr) => Some(hdr),
+            _ => None,
         };
+        let codec: [&str; 6] = match kind {
+            Intermediate::Dnxhr => ["-c:v", "dnxhd", "-profile:v", "dnxhr_hq", "-pix_fmt", "yuv422p"],
+            _ => ["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le"],
+        };
+        let colour: [&str; 2] = match hdr {
+            None => ["-vf", "scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"],
+            Some(Hdr::Pq) => ["-vf", "scale=out_color_matrix=bt2020:out_range=tv,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv"],
+            Some(Hdr::Hlg) => ["-vf", "scale=out_color_matrix=bt2020:out_range=tv,setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc:range=tv"],
+        };
+        let input = if hdr.is_some() { "rgb48le" } else { "rgba" };
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .args(["-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{}x{}", size.0, size.1), "-r", &fps.to_string(), "-i", "-"])
+            .args(["-v", "error", "-f", "rawvideo", "-pix_fmt", input, "-s", &format!("{}x{}", size.0, size.1), "-r", &fps.to_string(), "-i", "-"])
             .args(["-f", "f32le", "-ar", &RATE.to_string(), "-ac", "2", "-i"])
             .arg(&sound_file)
-            .args(video)
+            .args(codec)
+            .args(colour)
             .args(["-c:a", "pcm_s24le", "-shortest", "-n"])
             .arg(output);
         let mut child = command.spawn().map_err(|e| format!("FFmpeg would not start: {e}"))?;
         let input = child.stdin.take();
-        Ok(Writer { child, input, sound: sound_file })
+        Ok(Writer { child, input, sound: sound_file, hdr })
     }
 
     pub fn push(&mut self, rgba: &[u8]) -> Result<(), String> {
-        self.input.as_mut().ok_or("FFmpeg stopped")?.write_all(rgba).map_err(|_| "FFmpeg stopped taking pictures".to_owned())
+        let pixels = self.hdr.map(|hdr| to_hdr(rgba, hdr));
+        let bytes = pixels.as_deref().unwrap_or(rgba);
+        self.input.as_mut().ok_or("FFmpeg stopped")?.write_all(bytes).map_err(|_| "FFmpeg stopped taking pictures".to_owned())
     }
 
     /// Ends the file, and says whether FFmpeg wrote it.
@@ -228,6 +292,19 @@ impl Drop for Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn white_lands_at_203_nits_in_both_hdr_carriers() {
+        let white = to_hdr(&[255, 255, 255, 255], Hdr::Pq);
+        let code = u16::from_le_bytes([white[0], white[1]]) as f32 / 65535.0;
+        assert!((code - 0.5807).abs() < 0.002, "PQ code of 203 nits: {code}");
+        let hlg = to_hdr(&[255, 255, 255, 255], Hdr::Hlg);
+        let code = u16::from_le_bytes([hlg[0], hlg[1]]) as f32 / 65535.0;
+        assert!((code - 0.75).abs() < 0.01, "HLG code of 203 nits: {code}");
+        let red = to_hdr(&[255, 0, 0, 255], Hdr::Pq);
+        let channels: Vec<u16> = red.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        assert!(channels[0] > channels[1] && channels[1] > channels[2] && channels[2] > 0, "Rec.709 red sits inside Rec.2020: {channels:?}");
+    }
 
     #[test]
     fn ffprobe_s_words_are_read_into_a_file_s_shape() {
@@ -269,6 +346,12 @@ mod tests {
         assert!(later[0] > 180, "read on to the frame at 0.8 s: {:?}", &later[..4]);
         let heard = decode_audio(&out, 0).unwrap();
         assert!((heard.len() as i64 - RATE as i64).abs() < 2000 && heard.iter().any(|s| s[0].abs() > 0.4));
+        let hdr = dir.join("hdr.mov");
+        let mut writer = Writer::create(&hdr, Intermediate::ProResHdr(Hdr::Pq), (64, 36), 25, &sound[..4800]).unwrap();
+        writer.push(&[255u8, 255, 255, 255].repeat(64 * 36)).unwrap();
+        writer.finish().unwrap();
+        let json = String::from_utf8_lossy(&tool("ffprobe.exe").unwrap().args(["-v", "error", "-print_format", "json", "-show_streams"]).arg(&hdr).output().unwrap().stdout).into_owned();
+        assert!(json.contains("smpte2084") && json.contains("bt2020"), "tagged as PQ in Rec.2020: {json}");
         let dnx = dir.join("dnx.mov");
         let mut writer = Writer::create(&dnx, Intermediate::Dnxhr, (1280, 720), 25, &sound[..4800]).unwrap();
         writer.push(&[50u8, 60, 70, 255].repeat(1280 * 720)).unwrap();

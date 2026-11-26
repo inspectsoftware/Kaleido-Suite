@@ -421,7 +421,14 @@ every codec.
    10, which today's models have outgrown. ONNX Runtime's own DLL is bundled instead
    and reached through its C API, whose table only ever grows, so the places of its
    functions hold for later versions too.
-39. **The installer has no `AppMutex`.** The updater runs the setup with
+39. **HDR masters carry the SDR picture at reference white.** The compositor and
+   the grade work in 8-bit Rec.709, so an HDR master takes that picture to linear
+   light, to the Rec.2020 gamut, and encodes it as PQ or HLG with diffuse white at
+   203 nits (BT.2408), into 16-bit RGB that FFmpeg turns into 10-bit ProRes with
+   the right tags and matrix. The file is a correct HDR file whose highlights stop
+   at white; going above it needs a float pipeline. SDR masters now say BT.709 and
+   are converted with its matrix too.
+40. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

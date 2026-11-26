@@ -3,7 +3,7 @@
 //! audio tracks into MP4, MOV, PNG, JPG, or WAV.
 use crate::{
     cutout::Cutout,
-    ffmpeg::{Intermediate, Writer},
+    ffmpeg::{Hdr, Intermediate, Writer},
     filters::{Filter, FilterSlot, open as open_filter},
     fx::{Background, ColorGrade, Effects, Keyer, Lut, MAX_NODES, Node, SourceColour, TextOverlay, Tone, Transform, Window, composite_text, load_photo, steady},
     gpu::{Compositor, Layer, Look, NodeLook},
@@ -36,13 +36,15 @@ pub enum ExportFormat {
     Wav,
     ProRes,
     Dnxhr,
+    HdrPq,
+    HdrHlg,
 }
 
 impl ExportFormat {
     pub fn extension(self) -> &'static str {
         match self {
             ExportFormat::Mp4 => "mp4",
-            ExportFormat::Mov | ExportFormat::ProRes | ExportFormat::Dnxhr => "mov",
+            ExportFormat::Mov | ExportFormat::ProRes | ExportFormat::Dnxhr | ExportFormat::HdrPq | ExportFormat::HdrHlg => "mov",
             ExportFormat::Png => "png",
             ExportFormat::Jpg => "jpg",
             ExportFormat::Wav => "wav",
@@ -54,6 +56,8 @@ impl ExportFormat {
         match self {
             ExportFormat::ProRes => Some(Intermediate::ProRes),
             ExportFormat::Dnxhr => Some(Intermediate::Dnxhr),
+            ExportFormat::HdrPq => Some(Intermediate::ProResHdr(Hdr::Pq)),
+            ExportFormat::HdrHlg => Some(Intermediate::ProResHdr(Hdr::Hlg)),
             _ => None,
         }
     }
