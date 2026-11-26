@@ -180,7 +180,7 @@ pub struct VideoClip {
     pub transition: Option<Transition>,
     #[serde(default)]
     pub pace: Pace,
-    /// A `.cube` look-up table for its colour, mixed in at `lut_strength`.
+    /// A look-up table file for its colour, mixed in at `lut_strength`.
     #[serde(default)]
     pub lut: Option<PathBuf>,
     #[serde(default = "full")]

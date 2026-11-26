@@ -514,33 +514,199 @@ impl Lut {
         out
     }
 
-    pub fn read_cube(file: &Path) -> std::result::Result<Lut, String> {
-        Self::parse_cube(&std::fs::read_to_string(file).map_err(|e| format!("Could not read {}: {e}", file.display()))?)
+    /// The file extensions `read` understands.
+    pub const EXTENSIONS: [&'static str; 5] = ["cube", "3dl", "csp", "spi3d", "spi1d"];
+
+    /// Reads a look-up table file of any kind `EXTENSIONS` lists, by its extension.
+    pub fn read(file: &Path) -> std::result::Result<Lut, String> {
+        let text = std::fs::read_to_string(file).map_err(|e| format!("Could not read {}: {e}", file.display()))?;
+        let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        match ext.as_str() {
+            "3dl" => Self::parse_3dl(&text),
+            "csp" => Self::parse_csp(&text),
+            "spi3d" => Self::parse_spi3d(&text),
+            "spi1d" => Self::parse_spi1d(&text),
+            _ => Self::parse_cube(&text),
+        }
     }
 
-    /// Reads the text of a `.cube` file holding a 3D table, the kind Resolve and most
-    /// colour tools write. Its domain is taken as 0 to 1.
+    /// A 3D table that applies one curve to each channel, each sampled evenly over 0
+    /// to 1.
+    pub fn from_curves(curves: [&[f32]; 3]) -> Lut {
+        let read = |table: &[f32], x: f32| match table.len() {
+            0 => x,
+            1 => table[0],
+            n => {
+                let at = x.clamp(0.0, 1.0) * (n - 1) as f32;
+                let i = (at as usize).min(n - 2);
+                table[i] + (table[i + 1] - table[i]) * (at - i as f32)
+            }
+        };
+        let size = 33;
+        let rgb = (0..size * size * size).map(|i| {
+            let c = [i % size, i / size % size, i / (size * size)].map(|v| v as f32 / (size - 1) as f32);
+            std::array::from_fn(|k| read(curves[k], c[k]))
+        });
+        Lut { size, rgb: rgb.collect() }
+    }
+
+    fn numbers(line: &str) -> Option<Vec<f32>> {
+        line.split_whitespace().map(|v| v.parse().ok()).collect()
+    }
+
+    /// Reads the text of a `.cube` file, the kind Resolve and most colour tools write:
+    /// a 3D table, or a 1D one per channel. Its domain is taken as 0 to 1.
     pub fn parse_cube(text: &str) -> std::result::Result<Lut, String> {
-        let mut size = 0;
+        let (mut size, mut size_1d) = (0, 0);
         let mut rgb = Vec::new();
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
             if let Some(n) = line.strip_prefix("LUT_3D_SIZE") {
                 size = n.trim().parse().map_err(|_| format!("{line} is not a table size"))?;
-            } else if line.starts_with(|c: char| c.is_ascii_alphabetic()) {
-                if line.starts_with("LUT_1D") {
-                    return Err("A 1D table cannot be used; Suite reads 3D .cube tables".to_owned());
-                }
-            } else {
-                let values: Vec<f32> = line.split_whitespace().map(str::parse).collect::<std::result::Result<_, _>>().map_err(|_| format!("{line} is not a colour"))?;
+            } else if let Some(n) = line.strip_prefix("LUT_1D_SIZE") {
+                size_1d = n.trim().parse().map_err(|_| format!("{line} is not a table size"))?;
+            } else if !line.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                let values = Self::numbers(line).ok_or_else(|| format!("{line} is not a colour"))?;
                 if let [r, g, b] = values[..] {
                     rgb.push([r, g, b]);
                 }
             }
         }
+        if size == 0 && size_1d >= 2 && rgb.len() == size_1d {
+            let channel = |k: usize| rgb.iter().map(|c| c[k]).collect::<Vec<f32>>();
+            let (r, g, b) = (channel(0), channel(1), channel(2));
+            return Ok(Self::from_curves([&r, &g, &b]));
+        }
         if !(2..=256).contains(&size) || rgb.len() != size * size * size {
-            return Err("This is not a 3D .cube table".to_owned());
+            return Err("This is not a .cube table".to_owned());
         }
         Ok(Lut { size, rgb })
+    }
+
+    /// Reads a `.3dl` table (Autodesk, Lustre, Nuke): a line of input steps that gives
+    /// its size, then integer colours with blue changing fastest, scaled by the largest
+    /// value's bit depth.
+    pub fn parse_3dl(text: &str) -> std::result::Result<Lut, String> {
+        let rows: Vec<Vec<f32>> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with(|c: char| c.is_ascii_alphabetic())).filter_map(Self::numbers).collect();
+        let steps = rows.iter().find(|r| r.len() > 3).map_or(0, Vec::len);
+        let colours: Vec<[f32; 3]> = rows.iter().filter(|r| r.len() == 3).map(|r| [r[0], r[1], r[2]]).collect();
+        let size = if steps > 0 { steps } else { (colours.len() as f64).cbrt().round() as usize };
+        if !(2..=256).contains(&size) || colours.len() != size * size * size {
+            return Err("This is not a 3D .3dl table".to_owned());
+        }
+        let most = colours.iter().flatten().fold(0f32, |a, b| a.max(*b));
+        let depth = [1.0, 1023.0, 4095.0, 65535.0].into_iter().find(|d| most <= *d).unwrap_or(most);
+        let rgb = (0..size * size * size)
+            .map(|i| {
+                let (r, g, b) = (i % size, i / size % size, i / (size * size));
+                colours[(r * size + g) * size + b].map(|v| v / depth)
+            })
+            .collect();
+        Ok(Lut { size, rgb })
+    }
+
+    /// Reads a Cinespace `.csp` table: a shaper curve for each channel, then a 3D table
+    /// with red changing fastest, made into one table.
+    pub fn parse_csp(text: &str) -> std::result::Result<Lut, String> {
+        let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        if lines.first().is_none_or(|l| !l.starts_with("CSPLUTV100")) || lines.get(1) != Some(&"3D") {
+            return Err("This is not a 3D .csp table".to_owned());
+        }
+        let mut at = 2;
+        if lines.get(at) == Some(&"BEGIN METADATA") {
+            at = lines.iter().position(|l| *l == "END METADATA").ok_or("The table's metadata never ends")? + 1;
+        }
+        let mut shapers: Vec<(Vec<f32>, Vec<f32>)> = Vec::new();
+        for _ in 0..3 {
+            let input = lines.get(at + 1).and_then(|l| Self::numbers(l)).ok_or("A shaper is cut short")?;
+            let output = lines.get(at + 2).and_then(|l| Self::numbers(l)).ok_or("A shaper is cut short")?;
+            shapers.push((input, output));
+            at += 3;
+        }
+        let size = lines.get(at).and_then(|l| Self::numbers(l)).and_then(|n| n.first().copied()).ok_or("The table has no size")? as usize;
+        let colours: Vec<[f32; 3]> = lines[at + 1..].iter().filter_map(|l| Self::numbers(l)).filter(|n| n.len() == 3).map(|n| [n[0], n[1], n[2]]).collect();
+        if !(2..=256).contains(&size) || colours.len() != size * size * size {
+            return Err("This is not a 3D .csp table".to_owned());
+        }
+        let cube = Lut { size, rgb: colours };
+        let shape = |(input, output): &(Vec<f32>, Vec<f32>), x: f32| {
+            let n = input.len().min(output.len());
+            if n < 2 {
+                return x;
+            }
+            let i = input[..n].windows(2).position(|w| x <= w[1]).unwrap_or(n - 2);
+            let t = ((x - input[i]) / (input[i + 1] - input[i]).max(1e-9)).clamp(0.0, 1.0);
+            output[i] + (output[i + 1] - output[i]) * t
+        };
+        let out = 33;
+        let rgb = (0..out * out * out)
+            .map(|i| {
+                let c = [i % out, i / out % out, i / (out * out)].map(|v| v as f32 / (out - 1) as f32);
+                cube.sample(std::array::from_fn(|k| shape(&shapers[k], c[k])))
+            })
+            .collect();
+        Ok(Lut { size: out, rgb })
+    }
+
+    /// Reads a Sony Imageworks `.spi3d` table: its size, then each point's place and
+    /// colour.
+    pub fn parse_spi3d(text: &str) -> std::result::Result<Lut, String> {
+        let rows: Vec<Vec<f32>> = text.lines().skip(2).filter_map(|l| Self::numbers(l.trim())).filter(|r| !r.is_empty()).collect();
+        let size = rows.first().filter(|r| r.len() == 3).map_or(0, |r| r[0] as usize);
+        if !(2..=256).contains(&size) {
+            return Err("This is not a .spi3d table".to_owned());
+        }
+        let mut rgb = vec![[0.0; 3]; size * size * size];
+        let mut filled = 0;
+        for row in rows[1..].iter().filter(|r| r.len() == 6) {
+            let [r, g, b] = [row[0], row[1], row[2]].map(|v| v as usize);
+            if r < size && g < size && b < size {
+                rgb[r + g * size + b * size * size] = [row[3], row[4], row[5]];
+                filled += 1;
+            }
+        }
+        if filled != rgb.len() {
+            return Err("The .spi3d table is missing points".to_owned());
+        }
+        Ok(Lut { size, rgb })
+    }
+
+    /// Reads a Sony Imageworks `.spi1d` table: one curve for all channels or one each,
+    /// over the range its `From` line gives.
+    pub fn parse_spi1d(text: &str) -> std::result::Result<Lut, String> {
+        let mut from = (0.0f32, 1.0f32);
+        let mut values: Vec<Vec<f32>> = Vec::new();
+        let mut inside = false;
+        for line in text.lines().map(str::trim) {
+            if let Some(range) = line.strip_prefix("From") {
+                if let Some([a, b]) = Self::numbers(range).as_deref().and_then(|n| <[f32; 2]>::try_from(n).ok()).map(|v| [v[0], v[1]]) {
+                    from = (a, b);
+                }
+            } else if line == "{" {
+                inside = true;
+            } else if line == "}" {
+                inside = false;
+            } else if inside && let Some(n) = Self::numbers(line).filter(|n| !n.is_empty()) {
+                values.push(n);
+            }
+        }
+        if values.len() < 2 || from.1 <= from.0 {
+            return Err("This is not a .spi1d table".to_owned());
+        }
+        let channel = |k: usize| -> Vec<f32> {
+            let span = from.1 - from.0;
+            let n = 65;
+            (0..n)
+                .map(|i| {
+                    let x = (i as f32 / (n - 1) as f32 - from.0) / span * (values.len() - 1) as f32;
+                    let j = (x.max(0.0) as usize).min(values.len() - 2);
+                    let t = (x - j as f32).clamp(0.0, 1.0);
+                    let pick = |row: &Vec<f32>| row.get(k).or(row.first()).copied().unwrap_or(0.0);
+                    pick(&values[j]) + (pick(&values[j + 1]) - pick(&values[j])) * t
+                })
+                .collect()
+        };
+        let (r, g, b) = (channel(0), channel(1), channel(2));
+        Ok(Self::from_curves([&r, &g, &b]))
     }
 }
 
@@ -1090,8 +1256,40 @@ mod tests {
         let cube = "TITLE \"half\"\n# a comment\nLUT_3D_SIZE 2\nDOMAIN_MIN 0 0 0\n0 0 0\n0.5 0 0\n0 0.5 0\n0.5 0.5 0\n0 0 0.5\n0.5 0 0.5\n0 0.5 0.5\n0.5 0.5 0.5\n";
         let lut = Lut::parse_cube(cube).unwrap();
         assert_eq!((lut.size, lut.rgb[1], lut.rgb[7]), (2, [0.5, 0.0, 0.0], [0.5, 0.5, 0.5]));
-        assert!(Lut::parse_cube("LUT_1D_SIZE 2\n0 0 0\n1 1 1\n").is_err());
+        let ramp = Lut::parse_cube("LUT_1D_SIZE 2\n0 0 0\n0.5 1 1\n").unwrap();
+        assert!(ramp.sample([1.0, 0.5, 0.0]).iter().zip([0.5, 0.5, 0.0]).all(|(a, b)| (a - b).abs() < 1e-5), "a 1D table, a curve per channel");
         assert!(Lut::parse_cube("LUT_3D_SIZE 2\n0 0 0\n").is_err());
+    }
+
+    #[test]
+    fn other_table_formats_read_to_the_same_colours() {
+        let mut three_dl = String::from("0 1023\n");
+        for r in 0..2 {
+            for g in 0..2 {
+                for b in 0..2 {
+                    three_dl += &format!("{} {} {}\n", 4095 * r, 4095 * g / 2, 4095 * b);
+                }
+            }
+        }
+        let lut = Lut::parse_3dl(&three_dl).unwrap();
+        assert_eq!(lut.size, 2);
+        assert!(lut.sample([1.0, 1.0, 0.0]).iter().zip([1.0, 0.5, 0.0]).all(|(a, b)| (a - b).abs() < 1e-3), "blue fastest, 12 bits: {:?}", lut.sample([1.0, 1.0, 0.0]));
+
+        let mut spi = String::from("SPILUT 1.0\n3 3\n2 2 2\n");
+        for i in 0..8 {
+            let (r, g, b) = (i & 1, i >> 1 & 1, i >> 2 & 1);
+            spi += &format!("{r} {g} {b} {} {} {}\n", 1 - r, 1 - g, 1 - b);
+        }
+        assert_eq!(Lut::parse_spi3d(&spi).unwrap().sample([1.0, 0.0, 0.0]), [0.0, 1.0, 1.0]);
+
+        let csp = "CSPLUTV100\n3D\n\n2\n0 1\n0 1\n2\n0 1\n0 1\n2\n0 1\n0 1\n\n2 2 2\n0 0 0\n0.5 0 0\n0 1 0\n0.5 1 0\n0 0 1\n0.5 0 1\n0 1 1\n0.5 1 1\n";
+        let lut = Lut::parse_csp(csp).unwrap();
+        assert!(lut.sample([1.0, 1.0, 1.0]).iter().zip([0.5, 1.0, 1.0]).all(|(a, b)| (a - b).abs() < 1e-3));
+
+        let spi1d = "Version 1\nFrom 0.0 1.0\nLength 3\nComponents 1\n{\n0.0\n0.25\n1.0\n}\n";
+        let curve = Lut::parse_spi1d(spi1d).unwrap();
+        assert!((curve.sample([0.5, 0.5, 0.5])[1] - 0.25).abs() < 1e-3);
+        assert!(Lut::parse_3dl("hello").is_err() && Lut::parse_csp("3D").is_err());
     }
 
     #[test]

@@ -215,7 +215,7 @@ impl App {
                 },
                 Action::PickLut(clip) => {
                     if let Some(table) = win::pick_lut() {
-                        match kaleido_suite_media::fx::Lut::read_cube(&table) {
+                        match kaleido_suite_media::fx::Lut::read(&table) {
                             Ok(_) => {
                                 if let Some(video) = self.state.suite.project_mut().doc.video_clip_mut(clip) {
                                     video.lut = Some(table);

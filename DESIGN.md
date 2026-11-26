@@ -396,7 +396,8 @@ every codec.
 
 - The blur and sharpen work in the layer's own pixels, so they look slightly
   different at the preview's size and the export's.
-- A look-up table's domain is taken as 0 to 1, and only 3D tables are read.
+- A look-up table's domain is taken as 0 to 1. Every kind is turned into one 3D table
+  the shader samples: 1D tables and `.csp` shapers are baked into a 33-point cube.
 - A file's sound is decoded whole into memory the first time it is needed.
 - A reversed clip plays backwards by seeking to each frame, so its preview is slow;
   its export is right. Sound at another speed changes pitch.

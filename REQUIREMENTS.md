@@ -147,8 +147,8 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [x] Colour: brightness, contrast, saturation, temperature, exposure, and reset,
       worked out on the graphics card with the effects
 - [x] Filters: Vivid, Warm, Cool, Faded, Mono, Noir and Vintage
-- [x] Look-up tables: a 3D `.cube` file on any video or photo clip, at a strength of
-      its own
+- [x] Look-up tables on any video or photo clip, at a strength of their own: `.cube`
+      (3D or 1D), `.3dl`, Cinespace `.csp` with its shapers, `.spi3d` and `.spi1d`
 - [x] Colour wheels: lift, gamma and gain, each a wheel to push the colour (a
       double-click centres it) and a slider for all three channels
 - [x] Curves: master, red, green and blue, each shaped by points (a click adds one,

@@ -2267,9 +2267,9 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
             let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
             ui.painter().text(row.left_center(), Align2::LEFT_CENTER, "Look-up table", f(12.0), DIM);
             let name = clip.lut.as_ref().and_then(|file| file.file_name()).map(|n| n.to_string_lossy().into_owned());
-            let label = name.as_deref().unwrap_or("Load .cube");
+            let label = name.as_deref().unwrap_or("Load a table");
             let pick_r = Rect::from_min_max(pos2(row.right() - 170.0, row.top() + 1.0), pos2(row.right() - if name.is_some() { 32.0 } else { 0.0 }, row.bottom() - 1.0));
-            if button(ui, pick_r, "cc-lut", "", &elide(ui, label, f(13.5), pick_r.width() - 24.0), false, Kind::Plain).on_hover_text("A 3D .cube table, as Resolve and most colour tools write").clicked() {
+            if button(ui, pick_r, "cc-lut", "", &elide(ui, label, f(13.5), pick_r.width() - 24.0), false, Kind::Plain).on_hover_text("A .cube (3D or 1D), .3dl, .csp, .spi3d or .spi1d table, as Resolve, Nuke and most colour tools write").clicked() {
                 want_lut = true;
             }
             if name.is_some() {

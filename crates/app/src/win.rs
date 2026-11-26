@@ -135,11 +135,11 @@ pub fn pick_media_files() -> Vec<PathBuf> {
     }
 }
 
-/// Asks for a `.cube` colour look-up table.
+/// Asks for a colour look-up table file.
 pub fn pick_lut() -> Option<PathBuf> {
     unsafe {
         let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
-        let _ = dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("Look-up tables (.cube)"), pszSpec: w!("*.cube") }]);
+        let _ = dialog.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("Look-up tables (.cube, .3dl, .csp, .spi3d, .spi1d)"), pszSpec: w!("*.cube;*.3dl;*.csp;*.spi3d;*.spi1d") }]);
         dialog.Show(None).ok()?;
         let path = dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
         owned(path).map(PathBuf::from)

@@ -95,7 +95,7 @@ pub struct VideoClipSpec {
     /// How the clip before it on its track gives way to it, and over how many seconds,
     /// centred on the cut.
     pub transition: Option<(TransitionKind, f32)>,
-    /// A `.cube` look-up table, mixed in at `lut_strength`.
+    /// A look-up table file, mixed in at `lut_strength`.
     pub lut: Option<PathBuf>,
     pub lut_strength: f32,
     /// The wheels and curves, after the table.
@@ -440,7 +440,7 @@ impl Renderer {
                 self.settled.insert(clip.path.clone(), (at, rgba.clone()));
             }
             if let Some(file) = &clip.lut {
-                self.luts.entry(file.clone()).or_insert_with(|| Lut::read_cube(file).ok());
+                self.luts.entry(file.clone()).or_insert_with(|| Lut::read(file).ok());
             }
             let primary = (!clip.tone.is_neutral()).then(|| self.bake(clip.lut.as_ref(), clip.lut_strength, &clip.tone));
             let nodes: Vec<(usize, u64)> = clip.nodes.iter().enumerate().filter(|(_, n)| n.enabled).take(MAX_NODES).map(|(i, n)| (i, self.bake(None, 1.0, &n.tone))).collect();
