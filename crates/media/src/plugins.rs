@@ -181,12 +181,40 @@ pub struct Param {
     pub value: f64,
 }
 
-/// A plugin in a chain: its file, which of the file's plugins it is, its name, and
-/// the parameters set on it.
+/// The kind of plugin a file holds.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum PluginFormat {
+    #[default]
+    Clap,
+    Vst3,
+}
+
+impl PluginFormat {
+    /// The format of the plugin file (or VST3 bundle) at `path`, by its extension.
+    pub fn of(path: &Path) -> Option<PluginFormat> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        match ext.as_str() {
+            "clap" => Some(PluginFormat::Clap),
+            "vst3" => Some(PluginFormat::Vst3),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            PluginFormat::Clap => "CLAP",
+            PluginFormat::Vst3 => "VST3",
+        }
+    }
+}
+
+/// A plugin in a chain: its file and format, which of the file's plugins it is, its
+/// name, and the parameters set on it.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct PluginSlot {
     pub path: PathBuf,
+    pub format: PluginFormat,
     pub id: String,
     pub name: String,
     pub enabled: bool,
@@ -195,29 +223,53 @@ pub struct PluginSlot {
 
 impl Default for PluginSlot {
     fn default() -> Self {
-        Self { path: PathBuf::new(), id: String::new(), name: String::new(), enabled: true, params: Vec::new() }
+        Self { path: PathBuf::new(), format: PluginFormat::Clap, id: String::new(), name: String::new(), enabled: true, params: Vec::new() }
     }
 }
 
-/// Where Windows keeps CLAP plugins for everyone and for the user.
+/// An audio effect from a plugin of any format, processing stereo sound at the rate it
+/// was made at.
+pub trait Effect {
+    /// Its parameters a user may set, at their values now.
+    fn params(&self) -> Vec<Param>;
+    /// Sets parameter `id` to `value` from the next block on.
+    fn set(&mut self, id: u32, value: f64);
+    /// Runs it over `sound`, in place, a block at a time.
+    fn process(&mut self, sound: &mut [[f32; 2]]);
+    /// Forgets the sound it was given before, as after a jump.
+    fn reset(&mut self);
+}
+
+/// Makes the effect `id` of the `format` file at `path`.
+pub fn open(format: PluginFormat, path: &Path, id: &str, rate: f64) -> Result<Box<dyn Effect>, String> {
+    Ok(match format {
+        PluginFormat::Clap => Box::new(Plugin::open(path, id, rate)?),
+        PluginFormat::Vst3 => Box::new(crate::vst3::Vst3::open(path, id, rate)?),
+    })
+}
+
+/// Where Windows keeps CLAP and VST3 plugins for everyone and for the user.
 pub fn folders() -> Vec<PathBuf> {
     let mut found = Vec::new();
-    for base in ["CommonProgramFiles", "LOCALAPPDATA"] {
-        if let Some(root) = std::env::var_os(base) {
-            let dir = PathBuf::from(root);
-            found.push(if base == "LOCALAPPDATA" { dir.join("Programs").join("Common").join("CLAP") } else { dir.join("CLAP") });
+    for kind in ["CLAP", "VST3"] {
+        if let Some(root) = std::env::var_os("CommonProgramFiles") {
+            found.push(PathBuf::from(root).join(kind));
+        }
+        if let Some(root) = std::env::var_os("LOCALAPPDATA") {
+            found.push(PathBuf::from(root).join("Programs").join("Common").join(kind));
         }
     }
     found
 }
 
-/// Every `.clap` file in `folders`, a few levels down, by name.
+/// Every `.clap` file and `.vst3` file or bundle in `folders`, a few levels down, by
+/// name.
 pub fn installed(folders: &[PathBuf]) -> Vec<PathBuf> {
     fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("clap")) {
+            if PluginFormat::of(&path).is_some() {
                 out.push(path);
             } else if path.is_dir() && depth < 3 {
                 walk(&path, depth + 1, out);
@@ -302,8 +354,16 @@ fn factory(entry: *const ClapPluginEntry) -> Option<*const ClapPluginFactory> {
     (!found.is_null()).then_some(found)
 }
 
-/// The plugins in the file at `path`: each one's id and name.
-pub fn describe(path: &Path) -> Result<Vec<(String, String)>, String> {
+/// The effects in the plugin file at `path`: its format, and each one's id and name.
+pub fn describe(path: &Path) -> Result<(PluginFormat, Vec<(String, String)>), String> {
+    match PluginFormat::of(path) {
+        Some(PluginFormat::Clap) => Ok((PluginFormat::Clap, describe_clap(path)?)),
+        Some(PluginFormat::Vst3) => Ok((PluginFormat::Vst3, crate::vst3::describe(path)?)),
+        None => Err("This is not a CLAP or VST3 plugin".to_owned()),
+    }
+}
+
+fn describe_clap(path: &Path) -> Result<Vec<(String, String)>, String> {
     let entry = entry_of(path)?;
     let listed = factory(entry).map(|f| unsafe {
         (0..((*f).get_plugin_count)(f))
@@ -400,9 +460,10 @@ impl Plugin {
             Ok(Plugin { path: path.to_path_buf(), plugin, params, _host: host, processing, pending: Vec::new(), steady: 0 })
         }
     }
+}
 
-    /// Its parameters a user may set, at their values now.
-    pub fn params(&self) -> Vec<Param> {
+impl Effect for Plugin {
+    fn params(&self) -> Vec<Param> {
         if self.params.is_null() {
             return Vec::new();
         }
@@ -422,14 +483,12 @@ impl Plugin {
         }
     }
 
-    /// Sets parameter `id` to `value` from the next block on.
-    pub fn set(&mut self, id: u32, value: f64) {
+    fn set(&mut self, id: u32, value: f64) {
         self.pending.retain(|(p, _)| *p != id);
         self.pending.push((id, value));
     }
 
-    /// Runs the plugin over `sound`, in place, a block at a time.
-    pub fn process(&mut self, sound: &mut [[f32; 2]]) {
+    fn process(&mut self, sound: &mut [[f32; 2]]) {
         if !self.processing {
             return;
         }
@@ -483,8 +542,7 @@ impl Plugin {
         }
     }
 
-    /// Forgets the sound it was given before, as after a jump.
-    pub fn reset(&mut self) {
+    fn reset(&mut self) {
         unsafe { ((*self.plugin).reset)(self.plugin) };
     }
 }
@@ -505,7 +563,7 @@ impl Drop for Plugin {
 /// The plugins of a chain, made and set as their slots say; the ones switched off are
 /// left out.
 pub struct Chain {
-    plugins: Vec<Plugin>,
+    plugins: Vec<Box<dyn Effect>>,
     pub problems: Vec<String>,
 }
 
@@ -515,7 +573,7 @@ impl Chain {
         let plugins = slots
             .iter()
             .filter(|s| s.enabled)
-            .filter_map(|slot| match Plugin::open(&slot.path, &slot.id, rate) {
+            .filter_map(|slot| match open(slot.format, &slot.path, &slot.id, rate) {
                 Ok(mut plugin) => {
                     for param in &slot.params {
                         plugin.set(param.id, param.value);
@@ -542,7 +600,7 @@ impl Chain {
     }
 
     pub fn reset(&mut self) {
-        self.plugins.iter_mut().for_each(Plugin::reset);
+        self.plugins.iter_mut().for_each(|plugin| plugin.reset());
     }
 }
 
@@ -718,7 +776,7 @@ mod tests {
     fn a_plugin_is_listed_set_and_run_over_the_sound() {
         let file = Path::new("built-in/test-gain.clap");
         gain::install(file);
-        assert_eq!(describe(file).unwrap(), [("test.gain".to_owned(), "Test Gain".to_owned())]);
+        assert_eq!(describe(file).unwrap(), (PluginFormat::Clap, vec![("test.gain".to_owned(), "Test Gain".to_owned())]));
         let mut plugin = Plugin::open(file, "test.gain", 48_000.0).unwrap();
         assert_eq!(plugin.params(), [Param { id: 7, name: "Gain".to_owned(), min: 0.0, max: 2.0, value: 1.0 }]);
         plugin.set(7, 0.5);
@@ -729,14 +787,17 @@ mod tests {
         assert!(Plugin::open(file, "other.id", 48_000.0).is_err());
 
         let slots = [
-            PluginSlot { path: file.to_path_buf(), id: "test.gain".to_owned(), name: "Test Gain".to_owned(), enabled: true, params: vec![Param { id: 7, name: "Gain".to_owned(), min: 0.0, max: 2.0, value: 1.5 }] },
+            PluginSlot { path: file.to_path_buf(), id: "test.gain".to_owned(), name: "Test Gain".to_owned(), params: vec![Param { id: 7, name: "Gain".to_owned(), min: 0.0, max: 2.0, value: 1.5 }], ..PluginSlot::default() },
+            PluginSlot { path: PathBuf::from("built-in/chain-gain.vst3"), format: PluginFormat::Vst3, id: crate::vst3::cid_text(&crate::vst3::gain::CLASS), name: "Test Gain".to_owned(), params: vec![Param { id: 3, name: "Gain".to_owned(), min: 0.0, max: 1.0, value: 0.25 }], ..PluginSlot::default() },
             PluginSlot { path: PathBuf::from("missing.clap"), name: "Gone".to_owned(), ..PluginSlot::default() },
         ];
+        crate::vst3::gain::install(Path::new("built-in/chain-gain.vst3"));
         let mut chain = Chain::build(&slots, 48_000.0);
         assert_eq!(chain.problems.len(), 1, "{:?}", chain.problems);
         let mut sound = vec![[0.2f32, 0.2]; 10];
         chain.process(&mut sound);
-        assert!((sound[0][0] - 0.3).abs() < 1e-6);
+        assert!((sound[0][0] - 0.15).abs() < 1e-6, "a CLAP and a VST3 effect, one after the other: {:?}", sound[0]);
         assert!(installed(&[PathBuf::from("no/such/folder")]).is_empty());
+        assert_eq!((PluginFormat::of(Path::new("a/Pro-Q 4.VST3")), PluginFormat::of(Path::new("b.dll"))), (Some(PluginFormat::Vst3), None));
     }
 }

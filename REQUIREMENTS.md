@@ -207,13 +207,14 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 
 ## Plugins
 
-- [x] CLAP audio effects on the master: found in the usual CLAP folders, added from
+- [x] CLAP audio effects: found in the usual CLAP folders, added from
       the mixer, switched off or taken out, every setting a slider; heard while
       playing, measured for loudness, and in every export
 - [ ] A plugin's own window
 - [x] Effects on single tracks and buses: a track's plugins, then its bus's, then the
       master's; every chain hears every block, so echoes and reverbs ring out
-- [ ] VST3 audio effects
+- [x] VST3 audio effects, beside CLAP in the same chains: found in the usual VST3
+      folders (files and bundles), each parameter a slider from 0 to 1
 - [ ] OpenFX video effects
 
 ## Export

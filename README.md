@@ -37,8 +37,8 @@ Library, which gains an "Open in Kaleido Suite" button in its next release.
   brought into Rec.709, all on the graphics card.
 - **Smooth slow motion.** Frames blended, or made by optical flow, between a slowed
   clip's own.
-- **CLAP effects.** Run your CLAP plugins on a track, a bus or the whole mix, live and
-  in exports.
+- **Audio plugins.** Run your CLAP and VST3 effects on a track, a bus or the whole mix,
+  live and in exports.
 - **Compositing.** Green and blue screen keys with spill removal, luma keys, and
   shape masks on any layer, over the tracks under it.
 - **Effects.** Grayscale, sepia, vignette, blur, sharpen, noise reduction in space

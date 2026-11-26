@@ -272,8 +272,8 @@ mod tests {
             path: file.to_path_buf(),
             id: "test.gain".to_owned(),
             name: "Test Gain".to_owned(),
-            enabled: true,
             params: vec![crate::plugins::Param { id: 7, name: "Gain".to_owned(), min: 0.0, max: 2.0, value }],
+            ..PluginSlot::default()
         };
         let one: Sound = vec![[1.0, 1.0]; 2000].into();
         let voice = |route: Option<u16>| Voice { sound: one.clone(), at: 0, from: 0, frames: 2000, gain: 0.25, fade_in: 0, fade_out: 0, speed: Speed::default(), route };

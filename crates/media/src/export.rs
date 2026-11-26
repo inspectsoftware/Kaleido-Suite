@@ -627,7 +627,7 @@ mod tests {
 
     #[test]
     fn a_changed_plugin_setting_or_route_is_heard_at_once() {
-        let slot = |value: f64| PluginSlot { path: PathBuf::from("a.clap"), id: "a".to_owned(), name: "A".to_owned(), enabled: true, params: vec![crate::plugins::Param { id: 7, name: "Gain".to_owned(), min: 0.0, max: 2.0, value }] };
+        let slot = |value: f64| PluginSlot { path: PathBuf::from("a.clap"), id: "a".to_owned(), name: "A".to_owned(), params: vec![crate::plugins::Param { id: 7, name: "Gain".to_owned(), min: 0.0, max: 2.0, value }], ..PluginSlot::default() };
         let mut timeline = TimelineSpec { effects: vec![slot(0.25)], ..TimelineSpec::default() };
         let before = timeline.audio_fingerprint();
         timeline.effects[0].params[0].value = 0.5;

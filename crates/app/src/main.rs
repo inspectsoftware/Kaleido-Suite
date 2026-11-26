@@ -605,7 +605,7 @@ mod shots {
             let music = doc.add_bus("Music");
             doc.add_bus("Dialogue");
             doc.audio[1].bus = Some(music);
-            doc.effects.push(kaleido_suite_media::plugins::PluginSlot { path: PathBuf::from(r"C:\Program Files\Common Files\CLAP\Limiter.clap"), id: "limiter".to_owned(), name: "Limiter".to_owned(), enabled: true, params: Vec::new() });
+            doc.effects.push(kaleido_suite_media::plugins::PluginSlot { path: PathBuf::from(r"C:\Program Files\Common Files\CLAP\Limiter.clap"), id: "limiter".to_owned(), name: "Limiter".to_owned(), ..Default::default() });
             suite.installed_plugins = Some(vec![PathBuf::from(r"C:\Program Files\Common Files\CLAP\Limiter.clap")]);
         }
         shot_at(vec2(1280.0, 1000.0), 1.5, "suite-mixer.png");

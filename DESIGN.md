@@ -68,6 +68,7 @@ beside it.
 | Tracking | `track.rs` | Follows a window's patch through a clip: the file decoded small and in grey, around the playhead up to thirty seconds each way, each frame's patch found in the next by the least sum of differences within ten pixels. Tested on a moving square, and on a real file in the hardware test. |
 | Retiming | `retime.rs` | The picture between two frames: blended, or by optical flow — block motion on a quarter-size grey picture (8 × 8 blocks, six steps each way, a nudge toward no motion, a 3 × 3 median after), interpolated per pixel, both frames sampled along it to the moment and mixed. Tested on a moving square. |
 | Plugins | `plugins.rs` | A CLAP host written against the C ABI: finding `.clap` files, loading each once (its entry kept until its last plugin goes), listing its plugins, making one at 48 kHz, reading and setting its parameters (as events with the next block), and running it over stereo sound in blocks of 512. A chain is the slots of a timeline made into plugins. Tested with a gain plugin built into the tests. |
+| VST3 | `vst3.rs` | A VST3 host written against the SDK's COM-style interfaces: the module loaded once (`InitDll`, `GetPluginFactory`, `ExitDll`), its audio effect classes listed, a component made with its processor and its controller (the same object, or a separate one connected to it), stereo buses set up, parameter changes handed over in each block as queues the host owns. Tested with a gain plugin built into the tests whose controller is separate. |
 | Sync | `sync.rs` | How much later the same sound comes in one recording than another: the lag at which their loudness envelopes, each less its mean, agree the most. Tested on claps. |
 | Loudness | `loudness.rs` | ITU-R BS.1770 / EBU R128: K-weighting (two biquads at 48 kHz), 400 ms blocks a quarter apart, the absolute gate at -70 LUFS and the relative gate 10 LU down; the peak; and the gain that brings a mix to a target without passing -1 dBFS. Tested on a 1 kHz tone. |
 | Scopes | `scopes.rs` | A luma waveform (256 × 128), a vectorscope (Rec. 709 Cb and Cr, 128 × 128) and an RGB histogram, drawn from the preview picture on the worker when the scopes are open. |
@@ -376,7 +377,12 @@ every codec.
    one it feeds, and runs the master last. Volumes are applied before the plugins
    (post-fader), and chains with nothing switched on are left out, so a mix without
    plugins is mixed in one pass as before.
-33. **The installer has no `AppMutex`.** The updater runs the setup with
+33. **Plugin formats share one `Effect`.** A chain holds boxed effects, CLAP or VST3,
+   made from slots that name their format, so routing, playback and export do not
+   know which is which. VST3 interface ids were checked against the plugins on the
+   development PC by reading their files, never by loading them; VST3 parameters
+   are shown normalised (0 to 1), as the format hands them over.
+34. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

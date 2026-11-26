@@ -12,7 +12,7 @@ use crate::{
 use eframe::egui::*;
 use kaleido_engine::{Codec, RateControl};
 use kaleido_suite_media::{
-    plugins::{Plugin, PluginSlot, describe, folders as plugin_folders, installed},
+    plugins::{PluginFormat, PluginSlot, describe, folders as plugin_folders, installed, open as open_plugin},
     retime::Retime,
     export::{
         ExportConfig, TimelineSpec, Renderer, export_still_frame, export_timeline, mix_timeline_audio_cached,
@@ -288,10 +288,10 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                         let tx_plugin = tx_out.clone();
                         let wake_plugin = wake.clone();
                         let _ = std::thread::Builder::new().name("suite-plugin".into()).spawn(move || {
-                            let loaded = describe(&path).and_then(|listed| {
+                            let loaded = describe(&path).and_then(|(format, listed)| {
                                 let (id, name) = listed.into_iter().next().ok_or_else(|| "The file holds no plugins".to_owned())?;
-                                let params = Plugin::open(&path, &id, 48_000.0)?.params();
-                                Ok(PluginSlot { path, id, name, enabled: true, params })
+                                let params = open_plugin(format, &path, &id, 48_000.0)?.params();
+                                Ok(PluginSlot { path, format, id, name, enabled: true, params })
                             });
                             let _ = tx_plugin.send(SuiteFound::PluginLoaded(place, loaded));
                             wake_plugin();
@@ -1614,7 +1614,7 @@ fn effects_rows(ui: &mut Ui, place: PluginTarget, effects: &mut Vec<PluginSlot>,
             gone = Some(i);
         }
         let name_r = parts.left(parts.0.width());
-        let label = format!("{}  ·  {} settings", slot.name, slot.params.len());
+        let label = format!("{}  ·  {}  ·  {} settings", slot.name, slot.format.name(), slot.params.len());
         if ui.interact(name_r, ui.scope_id().with(("fx-name", place, i)), Sense::click()).on_hover_text("Show or hide its settings").clicked() {
             ui.data_mut(|d| d.insert_temp(open_id, !open));
         }
@@ -1635,7 +1635,10 @@ fn effects_rows(ui: &mut Ui, place: PluginTarget, effects: &mut Vec<PluginSlot>,
     }
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
     let add = button(ui, row, ("fx-add", place), ico::PLUS, "Add an effect", true, Kind::Ghost);
-    let names: Vec<String> = installed.iter().map(|p| p.file_stem().map_or_else(String::new, |n| n.to_string_lossy().into_owned())).collect();
+    let names: Vec<String> = installed
+        .iter()
+        .map(|p| format!("{}  ·  {}", p.file_stem().map_or_else(String::new, |n| n.to_string_lossy().into_owned()), PluginFormat::of(p).map_or("", PluginFormat::name)))
+        .collect();
     let options: Vec<&str> = if names.is_empty() { vec!["No plugins found"] } else { names.iter().map(String::as_str).collect() };
     let picked = popup(ui, &add, row, &options, usize::MAX).and_then(|pick| installed.get(pick).cloned());
     (changed, picked)
