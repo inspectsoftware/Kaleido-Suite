@@ -3,7 +3,7 @@ use crate::{
     doc::{MediaKind, secs},
     kit::*,
     state::{Action, Page, State},
-    suite::{export_now, open_saved, redo, stop_playing, undo},
+    suite::{export_now, open_saved, recycle_project, redo, stop_playing, undo},
     suite_state::{JobState, ProjectKind, SavedProject, saved_projects},
 };
 use eframe::egui::*;
@@ -285,7 +285,7 @@ fn cover_texture(s: &mut State, cover: &Option<PathBuf>) -> Option<TextureHandle
     None
 }
 
-fn tile(ui: &mut Ui, r: Rect, s: &mut State, t: &Tile, salt: &str, big: bool) -> bool {
+fn tile(ui: &mut Ui, r: Rect, s: &mut State, t: &Tile, salt: &str, big: bool) -> Response {
     let picture_h = if big { r.height() - 64.0 } else { r.height() - 50.0 };
     let pic = Rect::from_min_size(r.min, vec2(r.width(), picture_h.max(40.0)));
     let resp = ui.interact(r, ui.scope_id().with(("home-tile", salt)), Sense::click());
@@ -316,7 +316,7 @@ fn tile(ui: &mut Ui, r: Rect, s: &mut State, t: &Tile, salt: &str, big: bool) ->
     if !big {
         p.text(pos2(r.right() - 4.0, name_y + 10.0), Align2::RIGHT_CENTER, &t.when, f(12.0), FAINT);
     }
-    resp.clicked()
+    resp
 }
 
 fn current_tile(s: &State) -> Tile {
@@ -363,8 +363,29 @@ pub fn home_page(ui: &mut Ui, work: Rect, s: &mut State) {
     let big_w = (projects.height() - 64.0) * 16.0 / 9.0;
     let big_w = big_w.min(projects.width() * 0.34);
     let big = Rect::from_min_size(projects.min, vec2(big_w, projects.height()));
-    if tile(ui, big, s, &current, "current", true) {
+    let mut rename = false;
+    let resp = tile(ui, big, s, &current, "current", true);
+    resp.context_menu(|ui| {
+        if ui.button("Continue").clicked() {
+            continue_in(s, current.photo);
+            ui.close();
+        }
+        if ui.button("Rename").clicked() {
+            rename = true;
+            ui.close();
+        }
+        if let Some(folder) = current.file.as_ref().and_then(|f| f.parent())
+            && ui.button("Show its folder").clicked()
+        {
+            s.actions.push(Action::Open(folder.to_path_buf()));
+            ui.close();
+        }
+    });
+    if resp.clicked() {
         continue_in(s, current.photo);
+    }
+    if rename {
+        s.suite.renaming = Some(s.suite.active_project);
     }
     let go = Rect::from_min_size(pos2(big.right() - 104.0, big.bottom() - 52.0), vec2(100.0, 34.0));
     let go_resp = ui.interact(go, ui.scope_id().with("home-continue"), Sense::click());
@@ -405,11 +426,32 @@ pub fn home_page(ui: &mut Ui, work: Rect, s: &mut State) {
         ui.painter().text(grid.left_top() + vec2(0.0, 14.0), Align2::LEFT_TOP, "Your other projects will show here. Projects save themselves as you edit.", f(13.0), FAINT);
     }
     let mut pick = None;
+    let mut recycle = None;
     for (i, t) in others.iter().enumerate() {
         let cell = Rect::from_min_size(pos2(grid.left() + i as f32 * (cell_w + gap), grid.top()), vec2(cell_w, cell_h));
-        if tile(ui, cell, s, t, &t.name, false) {
+        let resp = tile(ui, cell, s, t, &t.name, false);
+        if resp.clicked() {
             pick = Some((t.file.clone(), t.photo));
         }
+        resp.context_menu(|ui| {
+            if ui.button("Open").clicked() {
+                pick = Some((t.file.clone(), t.photo));
+                ui.close();
+            }
+            if let Some(folder) = t.file.as_ref().and_then(|f| f.parent())
+                && ui.button("Show its folder").clicked()
+            {
+                s.actions.push(Action::Open(folder.to_path_buf()));
+                ui.close();
+            }
+            if ui.button("Move to the Recycle Bin").clicked() {
+                recycle = t.file.clone();
+                ui.close();
+            }
+        });
+    }
+    if let Some(file) = recycle {
+        recycle_project(s, &file);
     }
     if let Some((Some(file), photo)) = pick
         && open_saved(s, &file)

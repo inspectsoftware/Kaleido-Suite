@@ -335,6 +335,7 @@ pub fn segmented(ui: &Ui, r: Rect, salt: impl Salt, opts: &[&str], sel: usize) -
         }
         if i == sel {
             ui.painter().rect_filled(cell, R - 3.0, RAISED);
+            outline(ui.painter(), cell, R - 3.0, 1.5, LIT);
         }
         let fg = if i == sel || resp.hovered() { TEXT } else { DIM };
         ui.painter().text(cell.center() - vec2(0.0, 1.0), Align2::CENTER_CENTER, o, f(13.0), fg);

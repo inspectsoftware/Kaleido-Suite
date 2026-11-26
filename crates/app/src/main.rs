@@ -685,6 +685,11 @@ mod shots {
         let proj = harness.state().suite.project();
         let placed = proj.doc.video_clips().find(|c| c.asset_id == three).map(|c| c.id).expect("sent onto the timeline");
         assert_eq!((harness.state().page, proj.selected()), (state::Page::Fx, Some(doc::Selection::Video(placed))), "Send to FX puts the file on the timeline, chooses it and opens FX");
+        harness.get_by_label("three.mp4").click_secondary();
+        harness.run_steps(2);
+        harness.get_by_label("Open in Focus").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().page, state::Page::Focus, "a clip's right-click menu opens it in another page");
     }
 
     #[test]

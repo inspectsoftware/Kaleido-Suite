@@ -950,6 +950,7 @@ fn clip_strip(ui: &mut Ui, r: Rect, s: &mut State) {
     let mut pick = None;
     let mut compare = None;
     let mut forget = None;
+    let mut strip_menu: Option<(u64, StripMenu)> = None;
     let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
     ScrollArea::horizontal().id_salt("suite-clip-strip").auto_shrink(false).show(&mut child, |ui| {
         ui.horizontal(|ui| {
@@ -970,7 +971,7 @@ fn clip_strip(ui: &mut Ui, r: Rect, s: &mut State) {
                     ui.painter().circle_filled(thumb.right_top() + vec2(-8.0, 8.0), 4.0, LIT);
                 }
                 if chosen {
-                    outline(ui.painter(), cell, R, 1.5, ACCENT);
+                    outline(ui.painter(), cell, R, 1.5, LIT);
                 }
                 let label = format!("{}  {}", n + 1, name);
                 resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
@@ -978,6 +979,14 @@ fn clip_strip(ui: &mut Ui, r: Rect, s: &mut State) {
                 if resp.clicked() {
                     pick = Some((*id, *start));
                 }
+                resp.context_menu(|ui| {
+                    for (label, choice) in [("Copy grade", StripMenu::Copy), ("Paste grade", StripMenu::Paste), ("Open in Studio", StripMenu::Page(Page::Studio)), ("Open in FX", StripMenu::Page(Page::Fx)), ("Open in Focus", StripMenu::Page(Page::Focus)), ("Show in Media", StripMenu::Media)] {
+                        if ui.button(label).clicked() {
+                            strip_menu = Some((*id, choice));
+                            ui.close();
+                        }
+                    }
+                });
             }
             if clips.is_empty() {
                 ui.label(eframe::egui::RichText::new("The timeline has no video or photo clips yet").color(FAINT));
@@ -1019,10 +1028,38 @@ fn clip_strip(ui: &mut Ui, r: Rect, s: &mut State) {
     if let Some(n) = compare {
         s.suite.compare = if s.suite.compare == Compare::Still(n) { Compare::Off } else { Compare::Still(n) };
     }
+    if let Some((id, choice)) = strip_menu {
+        s.suite.project_mut().select(Selection::Video(id));
+        match choice {
+            StripMenu::Copy => {
+                s.suite.copy_grade();
+                s.say("Grade copied", false);
+            }
+            StripMenu::Paste => {
+                let n = s.suite.paste_grade(false);
+                s.say(if n > 0 { "Grade pasted" } else { "Copy a grade first" }, n == 0);
+            }
+            StripMenu::Page(page) => s.page = page,
+            StripMenu::Media => {
+                let asset = s.suite.project().doc.video_clips().find(|c| c.id == id).map(|c| c.asset_id);
+                s.suite.media_chosen = asset.into_iter().collect();
+                s.page = Page::Media;
+            }
+        }
+        s.suite.mark_dirty();
+    }
     if let Some(n) = forget {
         s.suite.project_mut().remove_still(n);
         s.suite.compare = Compare::Off;
     }
+}
+
+#[derive(Clone, Copy)]
+enum StripMenu {
+    Copy,
+    Paste,
+    Page(Page),
+    Media,
 }
 
 /// Copying the selected clip's grade, and pasting it onto the chosen clips or all.
@@ -1112,6 +1149,18 @@ fn effects_library(ui: &mut Ui, r: Rect, s: &mut State) {
                 if resp.drag_started() {
                     dragged = Some(item.clone());
                 }
+                resp.context_menu(|ui| {
+                    if ui.button("Give it to the chosen clips").clicked() {
+                        picked = Some(item.clone());
+                        ui.close();
+                    }
+                    if let Treatment::Preset(i) = item
+                        && ui.button("Forget this preset").clicked()
+                    {
+                        forget = Some(*i);
+                        ui.close();
+                    }
+                });
             }
             if items.is_empty() {
                 let none = if *heading == "Presets" { "None yet" } else { "None found on this PC" };
@@ -1352,6 +1401,28 @@ pub(crate) fn open_saved(s: &mut State, file: &std::path::Path) -> bool {
     }
 }
 
+/// Moves a saved project and its stills to the Recycle Bin, closing it first when open.
+pub(crate) fn recycle_project(s: &mut State, file: &std::path::Path) {
+    if let Some(idx) = s.suite.projects.iter().position(|p| p.file.as_deref() == Some(file)) {
+        stop_playing(s);
+        if s.suite.projects.len() == 1 {
+            let taken: Vec<String> = saved_projects(&s.projects_folder).into_iter().map(|p| p.name).collect();
+            s.suite.new_project(&taken);
+        }
+        s.suite.close_project(idx);
+    }
+    if win::recycle(file) {
+        let stills = file.with_extension("stills");
+        if stills.is_dir() {
+            win::recycle(&stills);
+        }
+        s.suite.saved = None;
+        s.say("Project moved to the Recycle Bin", false);
+    } else {
+        s.say("Could not move the project to the Recycle Bin", true);
+    }
+}
+
 pub(crate) fn ago(modified: std::time::SystemTime) -> String {
     let minutes = modified.elapsed().map_or(0, |d| d.as_secs() / 60);
     match minutes {
@@ -1411,23 +1482,7 @@ fn projects_modal(ui: &mut Ui, full: Rect, s: &mut State) {
         close = true;
     }
     if let Some(file) = recycle {
-        if let Some(idx) = s.suite.projects.iter().position(|p| p.file.as_deref() == Some(file.as_path())) {
-            stop_playing(s);
-            if s.suite.projects.len() == 1 {
-                let taken: Vec<String> = saved_projects(&s.projects_folder).into_iter().map(|p| p.name).collect();
-                s.suite.new_project(&taken);
-            }
-            s.suite.close_project(idx);
-        }
-        if win::recycle(&file) {
-            let stills = file.with_extension("stills");
-            if stills.is_dir() {
-                win::recycle(&stills);
-            }
-            s.say("Project moved to the Recycle Bin", false);
-        } else {
-            s.say("Could not move the project to the Recycle Bin", true);
-        }
+        recycle_project(s, &file);
         s.suite.projects_list = Some(saved_projects(&s.projects_folder));
     }
     if close {
@@ -1680,7 +1735,39 @@ fn preview_panel(ui: &mut Ui, r: Rect, s: &mut State) {
         p.text(view.center(), Align2::CENTER_CENTER, "Audio-only timeline", f(13.5), DIM);
     } else if let Some(tex) = &s.suite.preview {
         let shown = picture(ui, view.shrink(2.0), tex, 0.0);
-        let drag = ui.interact(shown, ui.scope_id().with("suite-preview-drag"), Sense::drag());
+        let drag = ui.interact(shown, ui.scope_id().with("suite-preview-drag"), Sense::click_and_drag());
+        let mut viewer_pick = None;
+        drag.context_menu(|ui| {
+            let mut items = vec![("Save this frame as a PNG", 0u8)];
+            if s.page == Page::Spectrum {
+                items.push(("Keep it as a still", 1));
+            }
+            if s.page == Page::Studio {
+                items.push((if s.suite.scopes_open { "Hide the scopes" } else { "Show the scopes" }, 2));
+            }
+            items.push(("Export…", 3));
+            for (label, n) in items {
+                if ui.button(label).clicked() {
+                    viewer_pick = Some(n);
+                    ui.close();
+                }
+            }
+        });
+        match viewer_pick {
+            Some(0) => s.actions.push(Action::ExportFrame),
+            Some(1) => {
+                if let Some(picture) = s.suite.shown.clone() {
+                    s.suite.project_mut().grab_still(picture);
+                    s.say("Still kept", false);
+                }
+            }
+            Some(2) => {
+                s.suite.scopes_open ^= true;
+                s.suite.mark_dirty();
+            }
+            Some(3) => export_now(s),
+            _ => {}
+        }
         let mend_on = match s.suite.project().selected() {
             Some(Selection::Video(vid)) if s.page == Page::Focus => Some(vid),
             _ => None,
@@ -2143,6 +2230,7 @@ fn graph_rows(ui: &mut Ui, clip: u64, graph: &mut Option<Graph>, board_h: Option
     let picked_id = Id::unique(("gr-picked", clip));
     let wire_id = Id::unique(("gr-wire", clip));
     let mut picked = ui.data(|d| d.get_temp::<u32>(picked_id)).unwrap_or(g.output);
+    let mut node_menu: Option<(u32, bool)> = None;
     if let Some(board_h) = board_h {
         let (board, _) = ui.allocate_exact_size(vec2(ui.available_width(), board_h), Sense::hover());
         card(ui, board, SUNK);
@@ -2169,13 +2257,23 @@ fn graph_rows(ui: &mut Ui, clip: u64, graph: &mut Option<Graph>, board_h: Option
             if body.clicked() || body.drag_started() {
                 picked = node.id;
             }
+            body.context_menu(|ui| {
+                if node.id != g.output && ui.button("Make it the output").clicked() {
+                    node_menu = Some((node.id, true));
+                    ui.close();
+                }
+                if node.id != 0 && ui.button("Take this node away").clicked() {
+                    node_menu = Some((node.id, false));
+                    ui.close();
+                }
+            });
             if body.dragged() {
                 moved = Some((node.id, body.drag_delta()));
             }
             let fill = if node.id == picked { LIFTED } else { RAISED };
             card(ui, rect, fill);
             if node.id == g.output {
-                outline(ui.painter(), rect, R, 1.5, ACCENT);
+                outline(ui.painter(), rect, R, 1.5, LIT);
             }
             ui.painter().text(rect.center(), Align2::CENTER_CENTER, node.kind.name(), sb(11.5), TEXT);
             let (inputs, out) = node_ports(node, origin);
@@ -2252,11 +2350,18 @@ fn graph_rows(ui: &mut Ui, clip: u64, graph: &mut Option<Graph>, board_h: Option
             None => want_media = true,
         }
     }
-    if picked != g.output && button(ui, buttons.left(button_w(ui, "", "Make it the output", false)), ("gr-output", clip), "", "Make it the output", false, Kind::Ghost).clicked() {
+    let (menu_output, menu_remove) = match node_menu {
+        Some((id, output)) => {
+            picked = id;
+            (output, !output)
+        }
+        None => (false, false),
+    };
+    if menu_output || (picked != g.output && button(ui, buttons.left(button_w(ui, "", "Make it the output", false)), ("gr-output", clip), "", "Make it the output", false, Kind::Ghost).clicked()) {
         g.output = picked;
         changed = true;
     }
-    if picked != 0 && icon_button(ui, buttons.right(28.0), ("gr-remove", clip), ico::CLOSE).on_hover_text("Take this node away").clicked() {
+    if picked != 0 && (menu_remove || icon_button(ui, buttons.right(28.0), ("gr-remove", clip), ico::CLOSE).on_hover_text("Take this node away").clicked()) {
         g.nodes.retain(|n| n.id != picked);
         g.nodes.iter_mut().flat_map(|n| n.inputs.iter_mut()).filter(|i| **i == Some(picked)).for_each(|i| *i = None);
         if g.output == picked {

@@ -76,6 +76,11 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [x] A right-click menu on every clip: split, delete, ripple delete, detach its
       sound, hold a frame, copy and paste its grade, open it in Spectrum, FX or Focus,
       and show its file in Media
+- [x] Right-click menus on the rest too: projects on Home (continue, open, rename,
+      show the folder, move to the Recycle Bin), the viewer (save the frame, keep a
+      still, scopes, export), the clip strip (copy and paste a grade, open in a page,
+      show in Media), the library (give to the chosen clips, forget a preset) and
+      graph nodes (make it the output, take it away)
 - [ ] An audio page
 
 ## Projects
