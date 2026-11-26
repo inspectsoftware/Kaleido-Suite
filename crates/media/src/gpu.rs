@@ -1,7 +1,7 @@
 //! The compositor: a timeline's layers drawn on the GPU through Direct3D 11, each placed,
 //! scaled, turned, faded and blended onto a canvas, over a black, white or blurred
 //! background, and read back as RGBA. The preview and the export both draw with it.
-use crate::fx::{Background, Blend, ColorGrade, Effects, Lut, Transform};
+use crate::fx::{Background, Blend, ColorGrade, Effects, Lut, MAX_NODES, Qualifier, Transform, Window, WindowShape};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -21,7 +21,7 @@ use windows::{
 };
 
 const SHADERS: &str = r"
-cbuffer Layer : register(b0) { float4 m; float4 o; float4 p; float4 g0; float4 g1; float4 g2; float4 g3; };
+cbuffer Layer : register(b0) { float4 m; float4 o; float4 p; float4 g0; float4 g1; float4 g2; float4 g3; float4 nodes[12]; };
 struct Vertex { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 Vertex vs(uint id : SV_VertexID) {
     float2 c = float2((id & 1) ? 1.0 : -1.0, (id & 2) ? -1.0 : 1.0);
@@ -32,8 +32,55 @@ Vertex vs(uint id : SV_VertexID) {
 }
 Texture2D picture : register(t0);
 Texture3D look_up : register(t1);
+Texture3D node_a : register(t2);
+Texture3D node_b : register(t3);
+Texture3D node_c : register(t4);
 SamplerState linear_clamp : register(s0);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+float node_mask(int k, float3 c, float2 uv) {
+    float4 a = nodes[k * 4], b = nodes[k * 4 + 1], w = nodes[k * 4 + 2], r = nodes[k * 4 + 3];
+    uint flags = (uint)b.w;
+    float mask = 1.0;
+    if (flags & 2) {
+        float most = max(c.r, max(c.g, c.b)), least = min(c.r, min(c.g, c.b));
+        float spread = most - least;
+        float hue = 0.0;
+        if (spread > 1e-5) {
+            if (most == c.r) { hue = frac((c.g - c.b) / spread / 6.0 + 1.0); }
+            else if (most == c.g) { hue = (2.0 + (c.b - c.r) / spread) / 6.0; }
+            else { hue = (4.0 + (c.r - c.g) / spread) / 6.0; }
+        }
+        float sat = most > 1e-5 ? spread / most : 0.0;
+        float luma = dot(c, LUMA);
+        float soft = max(b.z, 1e-3);
+        float off = abs(frac(hue - a.x + 0.5) - 0.5);
+        float by_hue = a.y >= 0.5 ? 1.0 : 1.0 - smoothstep(a.y, a.y + soft, off);
+        float by_sat = smoothstep(a.z - soft, a.z, sat) * (1.0 - smoothstep(a.w, a.w + soft, sat));
+        float by_luma = smoothstep(b.x - soft, b.x, luma) * (1.0 - smoothstep(b.y, b.y + soft, luma));
+        mask = by_hue * by_sat * by_luma;
+    }
+    if (flags & 4) {
+        float2 q = uv - w.xy;
+        float s = sin(r.x), co = cos(r.x);
+        q = float2(q.x * co + q.y * s, -q.x * s + q.y * co) / max(w.zw, 1e-3);
+        float d = (flags & 64) ? max(abs(q.x), abs(q.y)) : length(q);
+        float inside = 1.0 - smoothstep(1.0 - r.y, 1.0 + 1e-3, d);
+        mask *= (flags & 16) ? 1.0 - inside : inside;
+    }
+    return mask;
+}
+void run_node(int k, Texture3D table, float2 uv, inout float3 c, inout float3 given, inout float group, inout float shown) {
+    uint flags = (uint)nodes[k * 4 + 1].w;
+    if ((flags & 1) == 0) { return; }
+    bool parallel = (flags & 8) != 0;
+    float3 source = parallel ? given : c;
+    float mask = node_mask(k, source, uv);
+    if (flags & 32) { shown = mask; }
+    float4 r = nodes[k * 4 + 3];
+    float3 result = lerp(source, table.SampleLevel(linear_clamp, source * r.z + r.w, 0).rgb, mask);
+    if (parallel) { group += 1.0; c = lerp(c, result, 1.0 / group); }
+    else { given = c; group = 1.0; c = result; }
+}
 float4 sharpened(float2 uv) {
     float4 c = picture.Sample(linear_clamp, uv);
     if (g2.y >= 0.5) {
@@ -60,6 +107,12 @@ float3 graded(float3 c, float2 uv) {
     if (g1.w > 0.5) { c = min(float3(dot(c, float3(0.393, 0.769, 0.189)), dot(c, float3(0.349, 0.686, 0.168)), dot(c, float3(0.272, 0.534, 0.131))), 1.0); }
     c = saturate(c);
     if (g2.w > 0.0) { c = lerp(c, look_up.SampleLevel(linear_clamp, c * g3.z + g3.w, 0).rgb, g2.w); }
+    float3 given = c;
+    float group = 1.0, shown = -1.0;
+    run_node(0, node_a, uv, c, given, group, shown);
+    run_node(1, node_b, uv, c, given, group, shown);
+    run_node(2, node_c, uv, c, given, group, shown);
+    if (shown >= 0.0) { return shown; }
     if (g2.x > 0.0) {
         float2 d = uv * 2.0 - 1.0;
         c *= saturate(1.0 - dot(d, d) * 0.5 * g2.x * 1.15);
@@ -95,17 +148,46 @@ pub struct Layer<'a> {
     pub look: Look<'a>,
 }
 
-/// How a layer's own pixels are changed before it is placed: colour, effects, and a
-/// look-up table mixed in at `lut_strength`.
+/// How a layer's own pixels are changed before it is placed: colour, effects, a
+/// look-up table mixed in at `lut_strength`, and the nodes after it.
 #[derive(Clone, Copy, Default)]
 pub struct Look<'a> {
     pub grade: ColorGrade,
     pub effects: Effects,
     pub lut: Option<(&'a Path, &'a Lut)>,
     pub lut_strength: f32,
+    pub nodes: [Option<NodeLook<'a>>; MAX_NODES],
 }
 
-fn constants(matrix: [f32; 4], offset: [f32; 2], opacity: f32, step: [f32; 2], look: &Look, texel: [f32; 2], lut_size: usize) -> [f32; 28] {
+/// A node as the compositor applies it: its wheels and curves as a table, where its
+/// qualifier and window let them; `show_mask` draws where that is, in grey, instead.
+#[derive(Clone, Copy)]
+pub struct NodeLook<'a> {
+    pub lut: (&'a Path, &'a Lut),
+    pub qualifier: Option<Qualifier>,
+    pub window: Option<Window>,
+    pub parallel: bool,
+    pub show_mask: bool,
+}
+
+const CONSTANTS: usize = 76;
+
+fn node_constants(node: &NodeLook) -> [f32; 16] {
+    let q = node.qualifier.unwrap_or_default();
+    let w = node.window.unwrap_or_default();
+    let n = node.lut.1.size.max(2) as f32;
+    let flags = 1 | (node.qualifier.is_some() as u32) << 1 | (node.window.is_some() as u32) << 2 | (node.parallel as u32) << 3 | (w.invert as u32) << 4 | (node.show_mask as u32) << 5 | ((w.shape == WindowShape::Rectangle) as u32) << 6;
+    #[rustfmt::skip]
+    let all = [
+        q.hue, q.hue_width, q.saturation[0], q.saturation[1],
+        q.luma[0], q.luma[1], q.soft, flags as f32,
+        w.x, w.y, w.width, w.height,
+        w.rotation.to_radians(), w.soft.clamp(0.0, 1.0), (n - 1.0) / n, 0.5 / n,
+    ];
+    all
+}
+
+fn constants(matrix: [f32; 4], offset: [f32; 2], opacity: f32, step: [f32; 2], look: &Look, texel: [f32; 2], lut_size: usize) -> [f32; CONSTANTS] {
     let (g, fx) = (&look.grade, &look.effects);
     let n = lut_size.max(2) as f32;
     let blur = if fx.blur >= 0.5 { fx.blur.round().clamp(1.0, 12.0) } else { 0.0 };
@@ -119,7 +201,14 @@ fn constants(matrix: [f32; 4], offset: [f32; 2], opacity: f32, step: [f32; 2], l
         fx.vignette, blur, fx.sharpen, if look.lut.is_some() { look.lut_strength } else { 0.0 },
         texel[0], texel[1], (n - 1.0) / n, 0.5 / n,
     ];
-    all
+    let mut out = [0.0; CONSTANTS];
+    out[..28].copy_from_slice(&all);
+    for (k, node) in look.nodes.iter().enumerate() {
+        if let Some(node) = node {
+            out[28 + k * 16..][..16].copy_from_slice(&node_constants(node));
+        }
+    }
+    out
 }
 
 struct Surface {
@@ -234,7 +323,7 @@ impl Compositor {
             device.CreateSamplerState(&sampling, Some(&mut sampler))?;
             let raster = D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, DepthClipEnable: true.into(), ScissorEnable: true.into(), ..Default::default() };
             device.CreateRasterizerState(&raster, Some(&mut rasterizer))?;
-            let buffer = D3D11_BUFFER_DESC { ByteWidth: 112, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() };
+            let buffer = D3D11_BUFFER_DESC { ByteWidth: (CONSTANTS * 4) as u32, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() };
             device.CreateBuffer(&buffer, None, Some(&mut constants))?;
         }
         let blends = [
@@ -304,19 +393,20 @@ impl Compositor {
         texture.ok_or_else(windows::core::Error::empty)
     }
 
-    fn draw(&self, target: &Surface, source: &ID3D11ShaderResourceView, lut: &ID3D11ShaderResourceView, shader: &ID3D11PixelShader, blend: &ID3D11BlendState, constants: [f32; 28], crop: [f32; 4]) {
+    fn draw(&self, target: &Surface, source: &ID3D11ShaderResourceView, luts: [&ID3D11ShaderResourceView; 1 + MAX_NODES], shader: &ID3D11PixelShader, blend: &ID3D11BlendState, constants: [f32; CONSTANTS], crop: [f32; 4]) {
         let (w, h) = (target.size.0 as f32, target.size.1 as f32);
         let scissor = windows::Win32::Foundation::RECT { left: (crop[0] * w).round() as i32, top: (crop[1] * h).round() as i32, right: (crop[2] * w).round() as i32, bottom: (crop[3] * h).round() as i32 };
         unsafe {
             let context = &self.context;
-            context.PSSetShaderResources(0, Some(&[None, None]));
+            context.PSSetShaderResources(0, Some(&[None, None, None, None, None]));
             context.OMSetRenderTargets(Some(&[target.target.clone()]), None);
             context.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: w, Height: h, MaxDepth: 1.0, ..Default::default() }]));
             context.RSSetScissorRects(Some(&[scissor]));
             context.UpdateSubresource(&self.constants, 0, None, constants.as_ptr().cast(), 0, 0);
             context.PSSetShader(shader, None);
             context.OMSetBlendState(blend, None, u32::MAX);
-            context.PSSetShaderResources(0, Some(&[Some(source.clone()), Some(lut.clone())]));
+            let [lut, a, b, c] = luts.map(|view| Some(view.clone()));
+            context.PSSetShaderResources(0, Some(&[Some(source.clone()), lut, a, b, c]));
             context.Draw(4, 0);
         }
     }
@@ -341,13 +431,14 @@ impl Compositor {
                     self.sources.push(surface);
                 }
             }
-            if let Some((path, lut)) = layer.look.lut
-                && !self.luts.contains_key(path)
-            {
-                if self.luts.len() >= 32 {
-                    self.luts.clear();
+            let tables = layer.look.lut.into_iter().chain(layer.look.nodes.iter().flatten().map(|node| node.lut));
+            for (path, lut) in tables {
+                if !self.luts.contains_key(path) {
+                    if self.luts.len() >= 48 {
+                        self.luts.clear();
+                    }
+                    self.luts.insert(path.to_path_buf(), (lut.size, lut_view(&self.device, lut)?));
                 }
-                self.luts.insert(path.to_path_buf(), (lut.size, lut_view(&self.device, lut)?));
             }
             if layer.rgba.len() >= wanted.0 * wanted.1 * 4 {
                 unsafe { self.context.UpdateSubresource(&self.sources[i].texture, 0, None, layer.rgba.as_ptr().cast(), (wanted.0 * 4) as u32, 0) };
@@ -372,12 +463,12 @@ impl Compositor {
         {
             unsafe { self.context.ClearRenderTargetView(a.target.as_ref(), &[0.0, 0.0, 0.0, 1.0]) };
             let (matrix, offset) = placement(bottom.width, bottom.height, a.size, &Transform::default(), true);
-            self.draw(a, &self.sources[0].view, identity, &self.layer, &self.blends[0], constants(matrix, offset, 1.0, [0.0, 0.0], &plain, [0.0, 0.0], 2), WHOLE);
+            self.draw(a, &self.sources[0].view, [identity; 1 + MAX_NODES], &self.layer, &self.blends[0], constants(matrix, offset, 1.0, [0.0, 0.0], &plain, [0.0, 0.0], 2), WHOLE);
             for _ in 0..2 {
-                self.draw(b, &a.view, identity, &self.blur, &self.blends[0], whole([1.0 / a.size.0 as f32, 0.0]), WHOLE);
-                self.draw(a, &b.view, identity, &self.blur, &self.blends[0], whole([0.0, 1.0 / a.size.1 as f32]), WHOLE);
+                self.draw(b, &a.view, [identity; 1 + MAX_NODES], &self.blur, &self.blends[0], whole([1.0 / a.size.0 as f32, 0.0]), WHOLE);
+                self.draw(a, &b.view, [identity; 1 + MAX_NODES], &self.blur, &self.blends[0], whole([0.0, 1.0 / a.size.1 as f32]), WHOLE);
             }
-            self.draw(canvas, &a.view, identity, &self.layer, &self.blends[0], whole([0.0, 0.0]), WHOLE);
+            self.draw(canvas, &a.view, [identity; 1 + MAX_NODES], &self.layer, &self.blends[0], whole([0.0, 0.0]), WHOLE);
         }
         for (i, layer) in layers.iter().enumerate() {
             let (matrix, offset) = placement(layer.width, layer.height, size, &layer.transform, false);
@@ -388,12 +479,13 @@ impl Compositor {
                 Blend::Multiply => 3,
             }];
             let (lut_size, lut) = layer.look.lut.and_then(|(path, _)| self.luts.get(path)).map_or((2, identity), |(size, view)| (*size, view));
+            let node_view = |k: usize| layer.look.nodes[k].and_then(|node| self.luts.get(node.lut.0)).map_or(identity, |(_, view)| view);
             let texel = [1.0 / layer.width.max(1) as f32, 1.0 / layer.height.max(1) as f32];
-            self.draw(canvas, &self.sources[i].view, lut, &self.layer, blend, constants(matrix, offset, layer.opacity.clamp(0.0, 1.0), [0.0, 0.0], &layer.look, texel, lut_size), layer.crop);
+            self.draw(canvas, &self.sources[i].view, [lut, node_view(0), node_view(1), node_view(2)], &self.layer, blend, constants(matrix, offset, layer.opacity.clamp(0.0, 1.0), [0.0, 0.0], &layer.look, texel, lut_size), layer.crop);
         }
         let mut out = vec![0u8; size.0 * size.1 * 4];
         unsafe {
-            self.context.PSSetShaderResources(0, Some(&[None, None]));
+            self.context.PSSetShaderResources(0, Some(&[None, None, None, None, None]));
             self.context.CopyResource(staging, &canvas.texture);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
@@ -493,6 +585,39 @@ mod tests {
         assert!(near(inverted, [55, 155, 205]), "{inverted:?}");
         let half = with(Look { lut: Some((Path::new("invert.cube"), &invert)), lut_strength: 0.5, ..Look::default() });
         assert!(near(half, [128, 128, 128]), "{half:?}");
+    }
+
+    #[test]
+    fn a_node_changes_only_what_its_window_and_qualifier_take() {
+        let invert = Lut { size: 2, rgb: Lut::identity().rgb.iter().map(|c| [1.0 - c[0], 1.0 - c[1], 1.0 - c[2]]).collect() };
+        let mut halves = solid(16, 9, [200, 100, 50, 255]);
+        for y in 0..9 {
+            halves[(y * 16 + 15) * 4..][..3].copy_from_slice(&[50, 100, 200]);
+        }
+        let mut gpu = Compositor::software().unwrap();
+        let mut with = |nodes: [Option<NodeLook>; MAX_NODES]| {
+            let layer = Layer { rgba: &halves, width: 16, height: 9, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look: Look { nodes, ..Look::default() } };
+            let pixels = gpu.compose(std::slice::from_ref(&layer), (160, 90), Background::Black).unwrap();
+            (at(&pixels, 160, 80, 45), at(&pixels, 160, 5, 45), at(&pixels, 160, 157, 45))
+        };
+        let node = NodeLook { lut: (Path::new("invert"), &invert), qualifier: None, window: None, parallel: false, show_mask: false };
+        let circle = Window { shape: WindowShape::Circle, width: 0.2, height: 0.2, soft: 0.0, ..Window::default() };
+        let (middle, left, _) = with([Some(NodeLook { window: Some(circle), ..node }), None, None]);
+        assert!(near(middle, [55, 155, 205]) && near(left, [200, 100, 50]), "inside the circle only: {middle:?} {left:?}");
+        let (_, left, _) = with([Some(NodeLook { window: Some(Window { invert: true, ..circle }), ..node }), None, None]);
+        assert!(near(left, [55, 155, 205]), "an inverted window takes the outside");
+
+        let blues = Qualifier { hue: 0.611, hue_width: 0.08, soft: 0.02, ..Qualifier::default() };
+        let (middle, _, right) = with([Some(NodeLook { qualifier: Some(blues), ..node }), None, None]);
+        assert!(near(middle, [200, 100, 50]) && near(right, [205, 155, 55]), "only the blue is qualified: {middle:?} {right:?}");
+        assert!(blues.amount([50.0 / 255.0, 100.0 / 255.0, 200.0 / 255.0]) > 0.99 && blues.amount([200.0 / 255.0, 100.0 / 255.0, 50.0 / 255.0]) < 0.01);
+
+        let (middle, _, _) = with([Some(node), Some(NodeLook { parallel: true, ..node }), None]);
+        assert!(near(middle, [55, 155, 205]), "two inverting nodes side by side average to one: {middle:?}");
+        let (middle, _, _) = with([Some(node), Some(node), None]);
+        assert!(near(middle, [200, 100, 50]), "one after the other they undo each other: {middle:?}");
+        let (middle, left, _) = with([Some(NodeLook { window: Some(circle), show_mask: true, ..node }), None, None]);
+        assert!(near(middle, [255, 255, 255]) && near(left, [0, 0, 0]), "the mask in grey");
     }
 
     #[test]

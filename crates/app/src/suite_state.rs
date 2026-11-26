@@ -312,7 +312,7 @@ pub struct History {
 
 const UNDO_STEPS: usize = 200;
 const PROJECT_FORMAT: &str = "kaleido-suite-project";
-const PROJECT_VERSION: u64 = 13;
+const PROJECT_VERSION: u64 = 14;
 
 /// One project: its media bin, timeline, playhead and export settings, in a tab of its
 /// own and kept in a file of its own.
@@ -828,6 +828,18 @@ impl SuiteProject {
         spec
     }
 
+    /// The preview's timeline, with the mask of node `mask.1` of clip `mask.0` drawn in
+    /// place of its picture.
+    pub fn preview_spec_showing(&self, mask: Option<(u64, usize)>) -> TimelineSpec {
+        let mut spec = self.preview_spec();
+        if let Some((id, node)) = mask
+            && let Some(i) = self.doc.video.iter().filter(|t| !t.hidden).flat_map(|t| &t.clips).position(|c| c.id == id)
+        {
+            spec.video_clips[i].show_mask = Some(node);
+        }
+        spec
+    }
+
     /// Cheap content fingerprint of all audible clip settings so live playback
     /// immediately reflects volume, mute, fade, trim, or track changes.
     pub fn audio_fingerprint(&self) -> u64 {
@@ -961,6 +973,7 @@ impl SuiteProject {
             sequence: Some(child_id),
             angle: None,
             tone: Tone::default(),
+            nodes: Vec::new(),
         };
         match lowest {
             Some(0) => self.doc.place_video(0, nested, start, true),
@@ -1041,6 +1054,7 @@ impl SuiteProject {
             sequence: Some(child_id),
             angle: Some(1),
             tone: Tone::default(),
+            nodes: Vec::new(),
         };
         self.doc.place_video(at.index, multicam, first.timeline_start, at.index == 0);
         self.select(Selection::Video(id));
@@ -1105,6 +1119,8 @@ impl SuiteProject {
                 muted: c.muted || on.muted,
                 grade: c.grade,
                 tone: c.tone.clone(),
+                nodes: c.nodes.clone(),
+                show_mask: None,
                 effects: c.effects,
                 transform: c.transform,
                 track,
@@ -1180,6 +1196,7 @@ fn picture_of(asset: &MediaAsset, id: u64, source: Ticks, len: Ticks) -> VideoCl
         sequence: None,
         angle: None,
         tone: Tone::default(),
+        nodes: Vec::new(),
     }
 }
 
@@ -1291,6 +1308,10 @@ pub struct SuiteState {
     pub missing: HashSet<PathBuf>,
     /// How loud each file's sound tracks are, a hundred times a second.
     pub waveforms: HashMap<(PathBuf, usize), std::sync::Arc<[f32]>>,
+    /// The colour node whose mask the preview shows, by clip and node.
+    pub mask_shown: Option<(u64, usize)>,
+    /// The colour node the inspector shows: 0 for the clip's own grade, then its nodes.
+    pub grade_node: usize,
     pub renaming: Option<usize>,
     pub projects_list: Option<Vec<SavedProject>>,
     /// Export modal open state.
@@ -1339,6 +1360,8 @@ impl SuiteState {
             source: None,
             missing: HashSet::new(),
             waveforms: HashMap::new(),
+            mask_shown: None,
+            grade_node: 0,
             renaming: None,
             projects_list: None,
             export_open: false,
@@ -1584,6 +1607,8 @@ impl SuiteState {
                 lut: None,
                 lut_strength: 1.0,
                 tone: Tone::default(),
+                nodes: Vec::new(),
+                show_mask: None,
                 audio_streams: 0,
                 speed: Speed::default(),
                 proxy: None,
@@ -1698,6 +1723,8 @@ impl SuiteState {
             lut: None,
             lut_strength: 1.0,
             tone: Tone::default(),
+            nodes: Vec::new(),
+            show_mask: None,
             audio_streams: 1,
             speed: Speed::default(),
             proxy: None,
@@ -2056,6 +2083,22 @@ mod tests {
     }
 
     #[test]
+    fn colour_nodes_reach_the_renderer_and_the_preview_can_show_a_mask() {
+        let mut st = state();
+        let a = st.add_media(PathBuf::from("a.mp4"), Some(4.0), (1920, 1080), 30.0, true);
+        let b = st.add_media(PathBuf::from("b.mp4"), Some(4.0), (1920, 1080), 30.0, true);
+        st.add_asset_to_timeline(a, None);
+        st.add_asset_to_timeline(b, None);
+        let second = st.project().doc.video[0].clips[1].id;
+        st.project_mut().doc.video_clip_mut(second).unwrap().nodes = vec![kaleido_suite_media::fx::Node { window: Some(Default::default()), ..Default::default() }];
+        let spec = st.to_timeline_spec();
+        assert_eq!(spec.video_clips[1].nodes.len(), 1);
+        assert_eq!(spec.video_clips[1].show_mask, None, "an export never shows a mask");
+        let shown = st.project().preview_spec_showing(Some((second, 0)));
+        assert_eq!(shown.video_clips.iter().map(|c| c.show_mask).collect::<Vec<_>>(), [None, Some(0)]);
+    }
+
+    #[test]
     fn a_track_s_meter_reads_its_clip_s_waveform_through_its_levels() {
         let mut st = state();
         let song = st.add_media(PathBuf::from("song.wav"), Some(10.0), (0, 0), 0.0, true);
@@ -2324,7 +2367,7 @@ mod tests {
         assert_eq!(project.doc.video[0].clips[0].id, 2);
         assert_eq!(project.doc.audio.iter().map(|t| t.clips.len()).collect::<Vec<_>>(), [1, 1], "overlapping sounds get a track each");
         assert!(project.save(&folder).unwrap(), "it is written again in the new form");
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 13"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 14"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

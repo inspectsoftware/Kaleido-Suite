@@ -318,7 +318,15 @@ every codec.
    a baked table is kept by a hash of what made it until sixteen others replace it.
    Curves are monotone cubic (Fritsch and Carlson), so a curve never bulges past the
    points the user set.
-25. **The installer has no `AppMutex`.** The updater runs the setup with
+25. **Colour nodes are a fixed chain in the shader.** A clip has its own grade and up
+   to three nodes after it. Each node's wheels and curves bake into a table of its
+   own, and the layer shader runs the three in turn with their masks (qualifier
+   times window), so a node costs one more table lookup per pixel and the chain is
+   still one draw. A parallel node reads what the node before it was given, and the
+   group is averaged. The fixed number keeps the shader one program without loops
+   over textures; three nodes past the primary covers the usual secondary, vignette
+   and skin-tone work.
+26. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

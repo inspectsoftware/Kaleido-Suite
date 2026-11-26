@@ -15,7 +15,7 @@ use kaleido_suite_media::{
     export::{
         ExportConfig, TimelineSpec, Renderer, export_still_frame, export_timeline, mix_timeline_audio_cached,
     },
-    fx::{Background, Blend, ColorGrade, Curve, Effects, FILTERS, FONTS, TextAlign, TextMotion, Tone, Transform, load_photo},
+    fx::{Background, Blend, ColorGrade, Curve, Effects, FILTERS, FONTS, MAX_NODES, Node, Qualifier, TextAlign, TextMotion, Tone, Transform, Window, WindowShape, load_photo},
     motion::{Ease, SpeedCurve, TransitionKind},
     beats::beats,
     loudness::{Loudness, measure},
@@ -470,7 +470,9 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
         let source = s.suite.source.and_then(|view| s.suite.project().doc.media.iter().find(|m| m.id == view.asset)).map(|m| m.size).filter(|size| size.0 > 1 && size.1 > 1);
         let (w, h) = source.unwrap_or_else(|| s.suite.canvas_size());
         let fit = 800.0 / w.max(h) as f32;
-        let (timeline, t) = s.suite.source_spec().unwrap_or_else(|| (s.suite.project().preview_spec(), secs(s.suite.project().playhead)));
+        let selected = s.suite.project().selected();
+        let mask = s.suite.mask_shown.filter(|(id, _)| selected == Some(Selection::Video(*id)));
+        let (timeline, t) = s.suite.source_spec().unwrap_or_else(|| (s.suite.project().preview_spec_showing(mask), secs(s.suite.project().playhead)));
         let _ = worker.tx.send(SuiteAsk::RenderPreview {
             t,
             exact: s.suite.preview_exact,
@@ -1664,6 +1666,83 @@ fn curve_editor(ui: &Ui, r: Rect, salt: &str, curve: &mut Curve, color: Color32)
     changed
 }
 
+/// The clip's colour nodes: a strip to pick one (the clip's own grade first), add one or
+/// take the picked one away, and the picked one's settings.
+fn node_rows(ui: &mut Ui, clip: &mut crate::doc::VideoClip, picked: &mut usize, mask_shown: &mut Option<(u64, usize)>) -> bool {
+    let mut dirty = false;
+    ui.add_space(6.0);
+    let current = (*picked).min(clip.nodes.len());
+    let names: Vec<String> = std::iter::once("Clip".to_owned()).chain((0..clip.nodes.len()).map(|i| format!("Node {}", i + 2))).collect();
+    let options: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+    let mut strip = Row(row);
+    if current > 0 && icon_button(ui, strip.right(28.0), "cc-node-remove", ico::CLOSE).on_hover_text("Remove this node").clicked() {
+        clip.nodes.remove(current - 1);
+        *picked = current - 1;
+        *mask_shown = None;
+        return true;
+    }
+    if clip.nodes.len() < MAX_NODES && icon_button(ui, strip.right(28.0), "cc-node-add", ico::PLUS).on_hover_text("Add a node after the others: its own wheels and curves, limited by a qualifier or a window").clicked() {
+        clip.nodes.push(Node::default());
+        *picked = clip.nodes.len();
+        return true;
+    }
+    let width = strip.0.width();
+    if let Some(pick) = segmented(ui, Rect::from_min_size(strip.0.min, vec2(width, 28.0)), "cc-node-strip", &options, current) {
+        *picked = pick;
+        if mask_shown.is_some() {
+            *mask_shown = (pick > 0).then_some((clip.id, pick - 1));
+        }
+    }
+    if current == 0 {
+        return tone_rows(ui, &mut clip.tone);
+    }
+    let index = current - 1;
+    let id = clip.id;
+    let node = &mut clip.nodes[index];
+    dirty |= toggle_row(ui, "nd-on", "On", &mut node.enabled);
+    dirty |= toggle_row(ui, "nd-parallel", "Parallel to the node before", &mut node.parallel);
+    let mut showing = *mask_shown == Some((id, index));
+    if toggle_row(ui, "nd-mask", "Show its mask in the viewer", &mut showing) {
+        *mask_shown = showing.then_some((id, index));
+    }
+    let mut qualified = node.qualifier.is_some();
+    if toggle_row(ui, "nd-qualify", "Qualifier: only some colours", &mut qualified) {
+        node.qualifier = qualified.then(Qualifier::default);
+        dirty = true;
+    }
+    if let Some(q) = &mut node.qualifier {
+        dirty |= slider_row(ui, "nd-hue", "Hue", &mut q.hue, 0.0, 1.0, |v| format!("{:.0}°", v * 360.0));
+        dirty |= slider_row(ui, "nd-hue-width", "Hue width", &mut q.hue_width, 0.0, 0.5, |v| if v >= 0.5 { "all".to_owned() } else { format!("±{:.0}°", v * 360.0) });
+        dirty |= slider_row(ui, "nd-sat-lo", "Saturation from", &mut q.saturation[0], 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
+        dirty |= slider_row(ui, "nd-sat-hi", "Saturation to", &mut q.saturation[1], 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
+        dirty |= slider_row(ui, "nd-luma-lo", "Luma from", &mut q.luma[0], 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
+        dirty |= slider_row(ui, "nd-luma-hi", "Luma to", &mut q.luma[1], 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
+        dirty |= slider_row(ui, "nd-soft", "Softness", &mut q.soft, 0.0, 0.3, |v| format!("{:.0}%", v * 100.0));
+    }
+    let mut windowed = node.window.is_some();
+    if toggle_row(ui, "nd-window", "Window: only part of the picture", &mut windowed) {
+        node.window = windowed.then(Window::default);
+        dirty = true;
+    }
+    if let Some(w) = &mut node.window {
+        let shapes = [WindowShape::Circle, WindowShape::Rectangle];
+        let at = shapes.iter().position(|s| *s == w.shape).unwrap_or(0);
+        if let Some(pick) = choice_row(ui, "nd-shape", "Shape", &["Circle", "Rectangle"], at) {
+            w.shape = shapes[pick];
+            dirty = true;
+        }
+        dirty |= slider_row(ui, "nd-x", "Across", &mut w.x, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
+        dirty |= slider_row(ui, "nd-y", "Down", &mut w.y, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
+        dirty |= slider_row(ui, "nd-w", "Width", &mut w.width, 0.02, 1.0, |v| format!("{:.0}%", v * 200.0));
+        dirty |= slider_row(ui, "nd-h", "Height", &mut w.height, 0.02, 1.0, |v| format!("{:.0}%", v * 200.0));
+        dirty |= slider_row(ui, "nd-turn", "Rotation", &mut w.rotation, -180.0, 180.0, |v| format!("{v:+.0}°"));
+        dirty |= slider_row(ui, "nd-edge", "Soft edge", &mut w.soft, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
+        dirty |= toggle_row(ui, "nd-invert", "Outside it instead", &mut w.invert);
+    }
+    dirty | tone_rows(ui, &mut node.tone)
+}
+
 /// The wheels and the curves of a clip's grade, with a reset for both.
 fn tone_rows(ui: &mut Ui, tone: &mut Tone) -> bool {
     let mut dirty = false;
@@ -1720,6 +1799,8 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     let mut want_angle = None;
     let mut paced = None;
     let angles = s.suite.project().angles(id);
+    let mut mask_shown = s.suite.mask_shown;
+    let mut grade_node = s.suite.grade_node;
 
     let tab = s.suite.project().inspector_tab;
     let playhead = s.suite.project().playhead;
@@ -1865,7 +1946,7 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
                 }
                 dirty |= slider_row(ui, "cc-lut-strength", "Table strength", &mut clip.lut_strength, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
             }
-            dirty |= tone_rows(ui, &mut clip.tone);
+            dirty |= node_rows(ui, clip, &mut grade_node, &mut mask_shown);
         }
 
         if !clip.is_photo {
@@ -1900,6 +1981,11 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
     }
     if let Some(pace) = paced {
         s.suite.set_pace(Selection::Video(id), pace);
+    }
+    s.suite.grade_node = grade_node;
+    if mask_shown != s.suite.mask_shown {
+        s.suite.mask_shown = mask_shown;
+        s.suite.mark_dirty();
     }
     if let Some(angle) = want_angle
         && !s.suite.switch_angle(angle)

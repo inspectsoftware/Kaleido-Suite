@@ -199,6 +199,105 @@ impl Tone {
     }
 }
 
+/// Which colours a node changes: those near `hue` (from 0 to 1, red at 0; a
+/// `hue_width` of a half or more takes every hue) whose saturation and luma fall in
+/// their ranges, fading out over `soft`.
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Qualifier {
+    pub hue: f32,
+    pub hue_width: f32,
+    pub saturation: [f32; 2],
+    pub luma: [f32; 2],
+    pub soft: f32,
+}
+
+impl Default for Qualifier {
+    fn default() -> Self {
+        Self { hue: 0.0, hue_width: 0.5, saturation: [0.0, 1.0], luma: [0.0, 1.0], soft: 0.05 }
+    }
+}
+
+impl Qualifier {
+    /// How much of `c` it takes, as the shader works it out.
+    pub fn amount(&self, c: [f32; 3]) -> f32 {
+        let smooth = |lo: f32, hi: f32, x: f32| {
+            let t = ((x - lo) / (hi - lo).max(1e-6)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let (most, least) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
+        let spread = most - least;
+        let hue = if spread < 1e-5 {
+            0.0
+        } else if most == c[0] {
+            ((c[1] - c[2]) / spread / 6.0).rem_euclid(1.0)
+        } else if most == c[1] {
+            (2.0 + (c[2] - c[0]) / spread) / 6.0
+        } else {
+            (4.0 + (c[0] - c[1]) / spread) / 6.0
+        };
+        let saturation = if most > 1e-5 { spread / most } else { 0.0 };
+        let luma = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        let soft = self.soft.max(1e-3);
+        let off = ((hue - self.hue + 0.5).rem_euclid(1.0) - 0.5).abs();
+        let by_hue = if self.hue_width >= 0.5 { 1.0 } else { 1.0 - smooth(self.hue_width, self.hue_width + soft, off) };
+        let within = |range: [f32; 2], x: f32| smooth(range[0] - soft, range[0], x) * (1.0 - smooth(range[1], range[1] + soft, x));
+        by_hue * within(self.saturation, saturation) * within(self.luma, luma)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub enum WindowShape {
+    #[default]
+    Circle,
+    Rectangle,
+}
+
+/// Where on the picture a node changes it: a circle or a rectangle centred at `x`,
+/// `y`, `width` and `height` across from its middle, all as parts of the picture,
+/// turned by `rotation` degrees, its edge fading over `soft` of it; with `invert`,
+/// everything outside it instead.
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Window {
+    pub shape: WindowShape,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub rotation: f32,
+    pub soft: f32,
+    pub invert: bool,
+}
+
+impl Default for Window {
+    fn default() -> Self {
+        Self { shape: WindowShape::Circle, x: 0.5, y: 0.5, width: 0.25, height: 0.4, rotation: 0.0, soft: 0.3, invert: false }
+    }
+}
+
+/// A correction after a clip's own grade: its wheels and curves, where its qualifier
+/// and its window let it. A `parallel` node works on what the node before it was
+/// given, and the two are averaged, as Resolve's parallel nodes are.
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Node {
+    pub tone: Tone,
+    pub qualifier: Option<Qualifier>,
+    pub window: Option<Window>,
+    pub parallel: bool,
+    pub enabled: bool,
+}
+
+impl Default for Node {
+    fn default() -> Self {
+        Self { tone: Tone::default(), qualifier: None, window: None, parallel: false, enabled: true }
+    }
+}
+
+/// How many nodes a clip can have after its own grade.
+pub const MAX_NODES: usize = 3;
+
 /// A 3D colour look-up table: `size`³ colours, red changing fastest, then green, then
 /// blue, each from 0 to 1.
 #[derive(Clone, Debug, PartialEq)]

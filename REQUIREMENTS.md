@@ -152,8 +152,13 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       double-click centres it) and a slider for all three channels
 - [x] Curves: master, red, green and blue, each shaped by points (a click adds one,
       a drag moves it, a double-click takes it away), smooth without overshooting
-- [ ] Qualifiers, power windows and tracking
-- [ ] Colour nodes in series and in parallel
+- [x] Colour nodes: up to three after the clip's own grade, each with its own wheels
+      and curves, in series or parallel to the one before, each to switch off
+- [x] Qualifiers: a node takes only the colours in a hue, saturation and luma range,
+      with a soft edge; its mask can be shown in the viewer
+- [x] Windows: a circle or rectangle, placed, sized, turned, soft-edged, or the
+      outside of it
+- [ ] Tracking a window to what it covers
 - [ ] HDR and colour management (ACES or OCIO)
 - [x] Effects: grayscale, sepia, vignette, blur, sharpen, fade in, fade out, and reset
 - [x] Text: the words, font, size, colour, bold, left, centre or right, position,

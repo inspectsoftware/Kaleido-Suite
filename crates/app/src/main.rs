@@ -627,5 +627,17 @@ mod shots {
             clip.tone.curves.master = kaleido_suite_media::fx::Curve(vec![[0.25, 0.18], [0.75, 0.84]]);
         }
         shot_at(vec2(1280.0, 1600.0), 1.0, "suite-tone.png");
+        {
+            let suite = &mut state.borrow_mut().suite;
+            let first = suite.project().doc.video[0].clips[0].id;
+            let clip = suite.project_mut().doc.video_clip_mut(first).unwrap();
+            clip.nodes = vec![
+                kaleido_suite_media::fx::Node::default(),
+                kaleido_suite_media::fx::Node { qualifier: Some(kaleido_suite_media::fx::Qualifier { hue: 0.6, hue_width: 0.1, ..Default::default() }), window: Some(Default::default()), ..Default::default() },
+            ];
+            suite.grade_node = 2;
+            suite.mask_shown = Some((first, 1));
+        }
+        shot_at(vec2(1280.0, 1900.0), 1.0, "suite-node.png");
     }
 }

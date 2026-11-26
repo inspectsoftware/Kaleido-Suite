@@ -2,8 +2,8 @@
 //! Composites video/photo clips, color grades, effects, text overlays, and mixed
 //! audio tracks into MP4, MOV, PNG, JPG, or WAV.
 use crate::{
-    fx::{Background, ColorGrade, Effects, Lut, TextOverlay, Tone, Transform, composite_text, load_photo},
-    gpu::{Compositor, Layer, Look},
+    fx::{Background, ColorGrade, Effects, Lut, MAX_NODES, Node, TextOverlay, Tone, Transform, composite_text, load_photo},
+    gpu::{Compositor, Layer, Look, NodeLook},
     loudness::{gain_to, measure},
     mix::{SoundCache, mix, voices},
     motion::{Key, Shape, SpeedCurve, TransitionKind, source_offset, transform_at},
@@ -97,6 +97,10 @@ pub struct VideoClipSpec {
     pub lut_strength: f32,
     /// The wheels and curves, after the table.
     pub tone: Tone,
+    /// The corrections after those, at most `MAX_NODES` of them used.
+    pub nodes: Vec<Node>,
+    /// The node whose mask to draw instead of the picture, in the preview.
+    pub show_mask: Option<usize>,
     /// How many sound tracks its file has; its sound plays them all.
     pub audio_streams: usize,
     pub speed: Speed,
@@ -271,13 +275,13 @@ pub struct Renderer {
     gpu: Option<Compositor>,
 }
 
-fn tone_key(clip: &VideoClipSpec) -> u64 {
+fn tone_key(lut: Option<&PathBuf>, strength: f32, tone: &Tone) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    clip.lut.hash(&mut hasher);
-    clip.lut_strength.to_bits().hash(&mut hasher);
-    let wheels = clip.tone.wheels;
-    let curves = &clip.tone.curves;
+    lut.hash(&mut hasher);
+    strength.to_bits().hash(&mut hasher);
+    let wheels = tone.wheels;
+    let curves = &tone.curves;
     let points = [&curves.master, &curves.red, &curves.green, &curves.blue].into_iter().flat_map(|c| c.0.iter().copied().chain([[f32::NAN; 2]]));
     for value in [wheels.lift, wheels.gamma, wheels.gain].into_iter().flatten().chain(points.flatten()) {
         value.to_bits().hash(&mut hasher);
@@ -286,6 +290,18 @@ fn tone_key(clip: &VideoClipSpec) -> u64 {
 }
 
 impl Renderer {
+    /// The key of the one table `lut` at `strength` and then `tone` come to, baked now
+    /// if it was not yet.
+    fn bake(&mut self, lut: Option<&PathBuf>, strength: f32, tone: &Tone) -> u64 {
+        let key = tone_key(lut, strength, tone);
+        if !self.toned.contains_key(&key) {
+            let base = lut.and_then(|file| self.luts.get(file)).and_then(Option::as_ref);
+            let baked = tone.baked(base, strength);
+            self.toned.insert(key, (PathBuf::from(format!("tone:{key:016x}")), baked));
+        }
+        key
+    }
+
     /// The timeline's picture at `t` seconds on a `width` × `height` canvas, with
     /// `exact` asking for the very frame rather than the nearest key frame, and the
     /// file of a clip under `t` that could not be opened (a photo Windows cannot read,
@@ -294,6 +310,9 @@ impl Renderer {
     pub fn render(&mut self, timeline: &TimelineSpec, t: f32, width: usize, height: usize, exact: bool) -> std::result::Result<(Vec<u8>, Option<PathBuf>), String> {
         let mut undecodable = None;
         let mut pictures = Vec::new();
+        if self.toned.len() >= 48 {
+            self.toned.clear();
+        }
         for (clip, shape) in timeline.drawn_at(t) {
             let local_t = (t - clip.timeline_start).clamp(0.0, (clip.duration - 1e-3).max(0.0));
             let raw = if let Some(inner) = &clip.nested {
@@ -319,20 +338,12 @@ impl Renderer {
             if let Some(file) = &clip.lut {
                 self.luts.entry(file.clone()).or_insert_with(|| Lut::read_cube(file).ok());
             }
-            if !clip.tone.is_neutral() {
-                let key = tone_key(clip);
-                if !self.toned.contains_key(&key) {
-                    if self.toned.len() >= 16 {
-                        self.toned.clear();
-                    }
-                    let base = clip.lut.as_ref().and_then(|file| self.luts.get(file)).and_then(Option::as_ref);
-                    self.toned.insert(key, (PathBuf::from(format!("tone:{key:016x}")), clip.tone.baked(base, clip.lut_strength)));
-                }
-            }
+            let primary = (!clip.tone.is_neutral()).then(|| self.bake(clip.lut.as_ref(), clip.lut_strength, &clip.tone));
+            let nodes: Vec<(usize, u64)> = clip.nodes.iter().enumerate().filter(|(_, n)| n.enabled).take(MAX_NODES).map(|(i, n)| (i, self.bake(None, 1.0, &n.tone))).collect();
             let mut transform = transform_at(clip.transform, &clip.keys, clip.source_start + clip.speed.offset(local_t, clip.duration));
             transform.x += shape.shift;
             let opacity = transform.opacity * clip.effects.fade_at(local_t, clip.duration) * shape.opacity;
-            pictures.push((w, h, rgba, transform, opacity, shape.crop, clip));
+            pictures.push((w, h, rgba, transform, opacity, shape.crop, clip, primary, nodes));
         }
         let gpu = match &mut self.gpu {
             Some(gpu) => gpu,
@@ -341,11 +352,16 @@ impl Renderer {
         let (luts, toned) = (&self.luts, &self.toned);
         let layers: Vec<Layer> = pictures
             .iter()
-            .map(|(w, h, rgba, transform, opacity, crop, clip)| {
-                let baked = toned.get(&tone_key(clip)).filter(|_| !clip.tone.is_neutral()).map(|(key, lut)| (key.as_path(), lut));
+            .map(|(w, h, rgba, transform, opacity, crop, clip, primary, nodes)| {
+                let baked = primary.and_then(|key| toned.get(&key)).map(|(key, lut)| (key.as_path(), lut));
                 let lut = baked.or_else(|| clip.lut.as_deref().and_then(|file| Some((file, luts.get(file)?.as_ref()?))));
                 let strength = if baked.is_some() { 1.0 } else { clip.lut_strength };
-                let look = Look { grade: clip.grade, effects: clip.effects, lut, lut_strength: strength };
+                let mut node_looks = [None; MAX_NODES];
+                for (slot, (index, key)) in nodes.iter().enumerate() {
+                    let node = &clip.nodes[*index];
+                    node_looks[slot] = toned.get(key).map(|(key, lut)| NodeLook { lut: (key.as_path(), lut), qualifier: node.qualifier, window: node.window, parallel: node.parallel, show_mask: clip.show_mask == Some(*index) });
+                }
+                let look = Look { grade: clip.grade, effects: clip.effects, lut, lut_strength: strength, nodes: node_looks };
                 Layer { rgba, width: *w, height: *h, transform: *transform, opacity: *opacity, crop: *crop, look }
             })
             .collect();
@@ -493,6 +509,8 @@ mod tests {
             lut: None,
             lut_strength: 1.0,
             tone: Tone::default(),
+            nodes: Vec::new(),
+            show_mask: None,
             audio_streams: 1,
             speed: Speed::default(),
             proxy: None,
@@ -532,6 +550,8 @@ mod tests {
             lut: None,
             lut_strength: 1.0,
             tone: Tone::default(),
+            nodes: Vec::new(),
+            show_mask: None,
             audio_streams: 1,
             speed: Speed::default(),
             proxy: None,

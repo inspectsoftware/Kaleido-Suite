@@ -32,7 +32,8 @@ Library, which gains an "Open in Kaleido Suite" button in its next release.
   pauses). The frame under the playhead can be saved as a PNG.
 - **Colour.** Brightness, contrast, saturation, temperature and exposure for each
   clip, filters, `.cube` look-up tables, lift, gamma and gain wheels, and master and
-  RGB curves, all on the graphics card.
+  RGB curves, and up to three colour nodes limited by a qualifier or a window, all
+  on the graphics card.
 - **Effects.** Grayscale, sepia, vignette, blur, sharpen, fade in and fade out.
 - **Text.** Overlays with their own font, size, colour, weight, alignment, position,
   opacity, box, outline and shadow, coming on and going off with a fade, rise, pop or
