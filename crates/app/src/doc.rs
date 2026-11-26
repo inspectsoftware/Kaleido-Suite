@@ -3,6 +3,7 @@
 //! overlap, and the main track (V1) is magnetic: its clips follow one another from
 //! the start with no gaps.
 use kaleido_suite_media::{
+    retime::Retime,
     fx::{Background, ColorGrade, Effects, Keyer, Node, SourceColour, TextOverlay, Tone, Transform, Window},
     motion::{Ease, Key, SpeedCurve, TransitionKind, source_offset, transform_at},
 };
@@ -173,6 +174,9 @@ pub struct VideoClip {
     /// The shape it shows inside (or outside) of.
     #[serde(default)]
     pub matte: Option<Window>,
+    /// How it shows the moments between its file's frames when slowed down.
+    #[serde(default)]
+    pub retime: Retime,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -1534,6 +1538,7 @@ mod tests {
             source_colour: SourceColour::Rec709,
             keyer: None,
             matte: None,
+            retime: Retime::Nearest,
         }
     }
 

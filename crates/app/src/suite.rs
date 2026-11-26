@@ -12,6 +12,7 @@ use crate::{
 use eframe::egui::*;
 use kaleido_engine::{Codec, RateControl};
 use kaleido_suite_media::{
+    retime::Retime,
     export::{
         ExportConfig, TimelineSpec, Renderer, export_still_frame, export_timeline, mix_timeline_audio_cached,
     },
@@ -1919,6 +1920,11 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64) {
                 ui.painter().text(row.left_center(), Align2::LEFT_CENTER, "A photo has no speed: trim it to change how long it shows", f(12.0), DIM);
             } else {
                 paced = pace_rows(ui, "v-pace", clip.pace);
+                let at = Retime::ALL.iter().position(|r| *r == clip.retime).unwrap_or(0);
+                if let Some(pick) = choice_row(ui, "v-retime", "Between frames", &Retime::ALL.map(Retime::name), at) {
+                    clip.retime = Retime::ALL[pick];
+                    dirty = true;
+                }
                 let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
                 if button(ui, row, "v-freeze", "", "Hold the frame at the playhead", false, Kind::Plain).on_hover_text("Splits the clip at the playhead and holds that picture for two seconds").clicked() {
                     want_freeze = true;

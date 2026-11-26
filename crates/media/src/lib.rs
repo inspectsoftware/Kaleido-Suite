@@ -6,6 +6,7 @@ pub mod loudness;
 pub mod mix;
 pub mod motion;
 pub mod play;
+pub mod retime;
 pub mod scopes;
 pub mod sync;
 pub mod track;

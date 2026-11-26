@@ -3,6 +3,7 @@
 //! and the project files they are kept in.
 use kaleido_engine::{Codec, RateControl};
 use kaleido_suite_media::{
+    retime::Retime,
     export::{AudioClipSpec, ExportConfig, ExportFormat, Speed, TextClipSpec, TimelineSpec, VideoClipSpec},
     fx::{ColorGrade, Effects, SourceColour, TextOverlay, Tone, Transform},
 };
@@ -312,7 +313,7 @@ pub struct History {
 
 const UNDO_STEPS: usize = 200;
 const PROJECT_FORMAT: &str = "kaleido-suite-project";
-const PROJECT_VERSION: u64 = 18;
+const PROJECT_VERSION: u64 = 19;
 
 /// One project: its media bin, timeline, playhead and export settings, in a tab of its
 /// own and kept in a file of its own.
@@ -981,6 +982,7 @@ impl SuiteProject {
             source_colour: SourceColour::Rec709,
             keyer: None,
             matte: None,
+            retime: Retime::Nearest,
         };
         match lowest {
             Some(0) => self.doc.place_video(0, nested, start, true),
@@ -1065,6 +1067,7 @@ impl SuiteProject {
             source_colour: SourceColour::Rec709,
             keyer: None,
             matte: None,
+            retime: Retime::Nearest,
         };
         self.doc.place_video(at.index, multicam, first.timeline_start, at.index == 0);
         self.select(Selection::Video(id));
@@ -1135,6 +1138,8 @@ impl SuiteProject {
                 keyer: c.keyer,
                 matte: c.matte,
                 show_matte: false,
+                retime: c.retime,
+                fps: doc.media.iter().find(|m| m.id == c.asset_id).map_or(0.0, |m| m.fps),
                 effects: c.effects,
                 transform: c.transform,
                 track,
@@ -1214,6 +1219,7 @@ fn picture_of(asset: &MediaAsset, id: u64, source: Ticks, len: Ticks) -> VideoCl
         source_colour: SourceColour::Rec709,
         keyer: None,
         matte: None,
+        retime: Retime::Nearest,
     }
 }
 
@@ -1647,6 +1653,8 @@ impl SuiteState {
                 keyer: None,
                 matte: None,
                 show_matte: false,
+                retime: Retime::Nearest,
+                fps: 0.0,
                 audio_streams: 0,
                 speed: Speed::default(),
                 proxy: None,
@@ -1767,6 +1775,8 @@ impl SuiteState {
             keyer: None,
             matte: None,
             show_matte: false,
+            retime: Retime::Nearest,
+            fps: 0.0,
             audio_streams: 1,
             speed: Speed::default(),
             proxy: None,
@@ -2199,6 +2209,9 @@ mod tests {
         assert_eq!((ask.start, ask.from, ask.fps, ask.file.clone()), (0.0, 1.0, 25.0, PathBuf::from("a.mp4")));
         assert!((ask.end - 4.0).abs() < 0.01);
         assert!(st.tracked(id, 0, vec![[0.0, 0.0, 0.0], [4.0, 0.1, 0.0]]));
+        st.project_mut().doc.video_clip_mut(id).unwrap().retime = Retime::Flow;
+        let spec = st.to_timeline_spec();
+        assert_eq!((spec.video_clips[0].retime, spec.video_clips[0].fps), (Retime::Flow, 25.0));
         assert_eq!(st.to_timeline_spec().video_clips[0].nodes[0].tracked.len(), 2);
     }
 
@@ -2471,7 +2484,7 @@ mod tests {
         assert_eq!(project.doc.video[0].clips[0].id, 2);
         assert_eq!(project.doc.audio.iter().map(|t| t.clips.len()).collect::<Vec<_>>(), [1, 1], "overlapping sounds get a track each");
         assert!(project.save(&folder).unwrap(), "it is written again in the new form");
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 18"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 19"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

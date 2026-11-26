@@ -7,6 +7,7 @@ use crate::{
     loudness::{gain_to, measure},
     mix::{SoundCache, mix, voices},
     motion::{Key, Shape, SpeedCurve, TransitionKind, source_offset, transform_at},
+    retime::{Retime, blend, flow},
 };
 use kaleido_engine::{Codec, Container, OfflineVideo, RateControl, SAMPLE_RATE as RATE, Viewer, save_picture};
 use std::{
@@ -108,6 +109,10 @@ pub struct VideoClipSpec {
     pub matte: Option<Window>,
     /// Draws what the keyer and the matte leave, in grey, in the preview.
     pub show_matte: bool,
+    /// How the moments between its file's frames are shown.
+    pub retime: Retime,
+    /// Its file's frames a second (0 when not known).
+    pub fps: f32,
     /// How many sound tracks its file has; its sound plays them all.
     pub audio_streams: usize,
     pub speed: Speed,
@@ -271,6 +276,25 @@ pub fn mix_timeline_audio_cached(timeline: &TimelineSpec, cache: &mut SoundCache
     mix(&voices(timeline, cache), ((total as f64) * RATE as f64).ceil() as usize)
 }
 
+/// The picture of `viewer`'s file at `at` seconds: its frame there, or for a moment
+/// between two of its `fps` frames, the two made into one as `retime` says.
+fn between_frames(viewer: &mut Viewer, at: f32, fps: f32, retime: Retime, exact: bool) -> Option<(usize, usize, Vec<u8>)> {
+    let place = at * fps;
+    let toward = place - place.floor();
+    if retime == Retime::Nearest || fps <= 0.0 || !(0.02..=0.98).contains(&toward) {
+        return viewer.frame_mode(Duration::from_secs_f32(at), exact);
+    }
+    let frame_at = |n: f32| Duration::from_secs_f32(((place.floor() + n + 0.25) / fps).max(0.0));
+    let first = viewer.frame_mode(frame_at(0.0), true)?;
+    let Some(second) = viewer.frame_mode(frame_at(1.0), true).filter(|s| s.0 == first.0 && s.1 == first.1) else { return Some(first) };
+    let (w, h) = (first.0, first.1);
+    let made = match retime {
+        Retime::Flow => flow(&first.2, &second.2, w, h, toward),
+        _ => blend(&first.2, &second.2, toward),
+    };
+    Some((w, h, made))
+}
+
 /// Draws a timeline's pictures, keeping the files it has open and its compositor from
 /// one picture to the next.
 #[derive(Default)]
@@ -334,11 +358,12 @@ impl Renderer {
                 self.photos.entry(clip.path.clone()).or_insert_with(|| load_photo(&clip.path, Some((width as u32, height as u32))).ok()).clone()
             } else {
                 let file = clip.proxy.as_ref().unwrap_or(&clip.path);
+                let at = (clip.source_start + clip.speed.offset(local_t, clip.duration)).max(0.0);
                 self.viewers
                     .entry(file.clone())
                     .or_insert_with(|| Viewer::open_within(file, (width as u32, height as u32)))
                     .as_mut()
-                    .and_then(|v| v.frame_mode(Duration::from_secs_f32((clip.source_start + clip.speed.offset(local_t, clip.duration)).max(0.0)), exact))
+                    .and_then(|v| between_frames(v, at, clip.fps, if exact { clip.retime } else { Retime::Nearest }, exact))
             };
             let Some((w, h, mut rgba)) = raw else {
                 undecodable = Some(clip.path.clone());
@@ -543,6 +568,8 @@ mod tests {
             keyer: None,
             matte: None,
             show_matte: false,
+            retime: Retime::Nearest,
+            fps: 0.0,
             audio_streams: 1,
             speed: Speed::default(),
             proxy: None,
@@ -588,6 +615,8 @@ mod tests {
             keyer: None,
             matte: None,
             show_matte: false,
+            retime: Retime::Nearest,
+            fps: 0.0,
             audio_streams: 1,
             speed: Speed::default(),
             proxy: None,
@@ -662,6 +691,9 @@ mod tests {
             let path = crate::track::track_window(&out, 0.0, 0.5, 1.0, 30.0, [0.5, 0.5], [0.1, 0.1]).expect("Windows decodes its own H.264, so the export can be tracked");
             assert!(path.len() >= 25, "a frame each thirtieth of a second: {}", path.len());
             assert!(path.iter().all(|p| p[1].abs() < 0.02 && p[2].abs() < 0.02), "still text stays put: {path:?}");
+            let mut viewer = Viewer::open_within(&out, (320, 180)).unwrap();
+            let (w, h, made) = between_frames(&mut viewer, 0.5 + 1.0 / 60.0, 30.0, Retime::Flow, true).expect("a frame made between two");
+            assert_eq!(made.len(), w * h * 4);
         }
     }
 }

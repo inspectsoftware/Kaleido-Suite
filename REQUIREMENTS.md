@@ -172,6 +172,8 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       sized, turned and soft-edged
 - [ ] Compositing as a graph of nodes (Fusion's way): layers, keys, masks and blends
       are a fixed stack per clip for now
+- [x] Slow motion between frames: the nearest frame, the two around it blended, or
+      optical flow (block motion, both frames moved to the moment and mixed)
 - [x] Effects: grayscale, sepia, vignette, blur, sharpen, fade in, fade out, and reset
 - [x] Noise reduction: within a frame (edges kept) and from frame to frame where the
       picture holds still
