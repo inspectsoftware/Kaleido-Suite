@@ -502,7 +502,13 @@ every codec.
    Bars that cannot fit in half the width drop their least needed controls first,
    the ones with keys of their own. The mixer docks where the media bin is, so the
    inspector stays beside it.
-50. **The installer has no `AppMutex`.** The updater runs the setup with
+50. **Sending media to a page means choosing its clips there.** A file already on
+   the open sequence has its clips chosen and the playhead taken to the first; a
+   file that is not yet there is put after the last clip of its track first. Bins
+   are a name on each file, so a file is in one bin at most, and a file without
+   one is shown with its kind. A file whose clips are on the timeline cannot be
+   removed from the project until they are taken off.
+51. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

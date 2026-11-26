@@ -37,6 +37,37 @@ pub struct Still {
     pub texture: Option<eframe::egui::TextureHandle>,
 }
 
+/// Which files the Media page shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum MediaFilter {
+    #[default]
+    All,
+    Kind(MediaKind),
+    Unused,
+    Missing,
+}
+
+/// How the Media page orders its files: in their bins, or in one list.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum MediaSort {
+    #[default]
+    Bin,
+    Name,
+    Length,
+    Kind,
+}
+
+impl MediaSort {
+    pub fn name(self) -> &'static str {
+        match self {
+            MediaSort::Bin => "Bin",
+            MediaSort::Name => "Name",
+            MediaSort::Length => "Length",
+            MediaSort::Kind => "Kind",
+        }
+    }
+}
+
 /// A clip's grade as copied, to paste onto other clips.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GradeCopy {
@@ -493,7 +524,7 @@ pub struct History {
 
 const UNDO_STEPS: usize = 200;
 const PROJECT_FORMAT: &str = "kaleido-suite-project";
-const PROJECT_VERSION: u64 = 30;
+const PROJECT_VERSION: u64 = 31;
 
 /// What a project is for: an edit, or one photo worked on the Focus page and exported
 /// as an image.
@@ -732,6 +763,7 @@ impl SuiteProject {
             audio_tracks: 1,
             beats: Vec::new(),
             proxy: None,
+            bin: None,
         });
         id
     }
@@ -1694,6 +1726,13 @@ pub struct SuiteState {
     pub shown: Option<(usize, usize, Vec<u8>)>,
     /// The grade copied to paste onto other clips.
     pub copied_grade: Option<GradeCopy>,
+    /// The files chosen on the Media page, what it shows and in what order.
+    pub media_chosen: Vec<u64>,
+    pub media_filter: MediaFilter,
+    pub media_search: String,
+    pub media_sort: MediaSort,
+    /// Files' sizes on disk, read when first shown.
+    pub disk_sizes: HashMap<PathBuf, Option<u64>>,
     /// The saved projects as last read for Home, and when.
     pub saved: Option<(f64, Vec<SavedProject>)>,
     /// The project covers whose pictures were asked for.
@@ -1766,6 +1805,11 @@ impl SuiteState {
             copied_grade: None,
             saved: None,
             covers_asked: HashSet::new(),
+            media_chosen: Vec::new(),
+            media_filter: MediaFilter::All,
+            media_search: String::new(),
+            media_sort: MediaSort::Bin,
+            disk_sizes: HashMap::new(),
             presets: Vec::new(),
             presets_file: None,
             treating: None,
@@ -2052,6 +2096,37 @@ impl SuiteState {
     #[cfg(test)]
     pub fn add_asset_to_timeline(&mut self, asset_id: u64, at: Option<Ticks>) -> Option<u64> {
         self.add_asset(asset_id, 0, at)
+    }
+
+    /// Chooses the clips of the files `ids` on the open sequence, first putting any file
+    /// that has none after the last clip of its track, takes the playhead to the first
+    /// of them, and says how many clips are chosen.
+    pub fn send_media(&mut self, ids: &[u64]) -> usize {
+        let proj = self.project_mut();
+        let mut chosen = Vec::new();
+        for id in ids {
+            let Some(asset) = proj.doc.media.iter().find(|m| m.id == *id).cloned() else { continue };
+            let mut found: Vec<Selection> = proj.doc.video_clips().filter(|c| c.asset_id == *id).map(|c| Selection::Video(c.id)).collect();
+            found.extend(proj.doc.audio_clips().filter(|c| c.path == asset.path).map(|c| Selection::Audio(c.id)));
+            if found.is_empty()
+                && let Some(clip) = proj.add_asset(*id, 0, None)
+            {
+                found.push(if asset.kind == MediaKind::Audio { Selection::Audio(clip) } else { Selection::Video(clip) });
+            }
+            chosen.extend(found);
+        }
+        let start = chosen.iter().find_map(|sel| match sel {
+            Selection::Video(id) => proj.doc.video_clips().find(|c| c.id == *id).map(|c| c.timeline_start),
+            Selection::Audio(id) => proj.doc.audio_clips().find(|c| c.id == *id).map(|c| c.timeline_start),
+            Selection::Text(_) => None,
+        });
+        if let Some(start) = start {
+            proj.set_playhead(start);
+        }
+        let count = chosen.len();
+        proj.selection = chosen;
+        self.mark_dirty();
+        count
     }
 
     pub fn add_asset(&mut self, asset_id: u64, track: usize, at: Option<Ticks>) -> Option<u64> {
@@ -3237,7 +3312,7 @@ mod tests {
         assert_eq!(project.doc.video[0].clips[0].id, 2);
         assert_eq!(project.doc.audio.iter().map(|t| t.clips.len()).collect::<Vec<_>>(), [1, 1], "overlapping sounds get a track each");
         assert!(project.save(&folder).unwrap(), "it is written again in the new form");
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 30"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 31"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

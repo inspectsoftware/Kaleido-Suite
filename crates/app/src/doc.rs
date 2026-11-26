@@ -145,6 +145,9 @@ pub struct MediaAsset {
     /// A lighter copy of a video for the preview to draw from, once one was made.
     #[serde(default)]
     pub proxy: Option<PathBuf>,
+    /// The bin it is sorted into on the Media page.
+    #[serde(default)]
+    pub bin: Option<String>,
 }
 
 fn one() -> u32 {
@@ -1721,7 +1724,7 @@ mod tests {
     #[test]
     fn a_song_s_beats_fall_on_its_clips_and_are_snapped_to() {
         let mut doc = Doc::default();
-        doc.media.push(MediaAsset { id: 5, path: PathBuf::from("song.mp3"), name: "song.mp3".into(), kind: MediaKind::Audio, duration: s(60.0), size: (0, 0), fps: 0.0, has_audio: true, audio_tracks: 1, beats: vec![s(0.5), s(1.0), s(1.5), s(9.0)], proxy: None });
+        doc.media.push(MediaAsset { id: 5, path: PathBuf::from("song.mp3"), name: "song.mp3".into(), kind: MediaKind::Audio, duration: s(60.0), size: (0, 0), fps: 0.0, has_audio: true, audio_tracks: 1, beats: vec![s(0.5), s(1.0), s(1.5), s(9.0)], proxy: None, bin: None });
         let clip = AudioClip { id: 6, path: PathBuf::from("song.mp3"), stream: 0, name: "song".into(), timeline_start: s(10.0), source_start: s(0.5), duration: s(2.0), max_source_duration: s(60.0), volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0, pace: Pace::default() };
         assert_eq!(doc.beats_of(&clip), [s(10.0), s(10.5), s(11.0)]);
         doc.audio[0].clips.push(clip);
@@ -1817,7 +1820,7 @@ mod tests {
     fn relinking_points_every_use_at_the_new_file() {
         let mut doc = Doc::default();
         let old = PathBuf::from("D:\\Old\\a.mp4");
-        doc.media.push(MediaAsset { id: 5, path: old.clone(), name: "a.mp4".into(), kind: MediaKind::Video, duration: s(4.0), size: (1920, 1080), fps: 30.0, has_audio: true, audio_tracks: 1, beats: Vec::new(), proxy: None });
+        doc.media.push(MediaAsset { id: 5, path: old.clone(), name: "a.mp4".into(), kind: MediaKind::Video, duration: s(4.0), size: (1920, 1080), fps: 30.0, has_audio: true, audio_tracks: 1, beats: Vec::new(), proxy: None, bin: None });
         doc.audio[0].clips.push(AudioClip { id: 6, path: old.clone(), stream: 0, name: "a.mp4 (Audio)".into(), timeline_start: 0, source_start: 0, duration: s(4.0), max_source_duration: s(4.0), volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0, pace: Pace::default() });
         doc.relink(&old, Path::new("E:\\New\\b.mp4"));
         assert_eq!((doc.media[0].path.as_path(), doc.media[0].name.as_str()), (Path::new("E:\\New\\b.mp4"), "b.mp4"));

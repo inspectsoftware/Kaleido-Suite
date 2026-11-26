@@ -31,7 +31,13 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       page; the open project with Continue, the recent projects with their pictures,
       New, Photo and All projects; what is new, this session's exports, and the
       settings (export folder, snapping, proxies, shortcuts, updates)
-- [ ] Media as a page of its own: every file sorted by bin and kind, sent to a page
+- [x] Media as a page of its own: every file as a picture (a waveform for sound) with
+      its length, kind, size on disk and where it is on the sequence, under its bin;
+      filters for kind, not used yet and missing; search; sorting by bin, name,
+      length or kind; Ctrl+click to choose several, and a bar that sends the chosen
+      files to Studio, Spectrum, FX or Focus; double-click opens one in the Source
+      monitor; right-click opens, sends, moves to a bin, relinks, shows its folder or
+      removes it
 - [x] Each page keeps its own panel sizes, and the page open at closing comes back
 - [x] Spectrum: copy a clip's grade (its wheels, curves, tables and nodes) and paste
       it onto the clips chosen in the strip (Ctrl+click for more) or onto every

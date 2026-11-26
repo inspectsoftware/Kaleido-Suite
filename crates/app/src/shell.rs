@@ -55,7 +55,14 @@ fn summary(s: &State) -> String {
         Page::Media => {
             let count = |kind: MediaKind| doc.media.iter().filter(|m| m.kind == kind).count();
             let unused = doc.media.iter().filter(|m| !doc.video_clips().any(|c| c.asset_id == m.id) && !doc.audio_clips().any(|c| c.path == m.path)).count();
-            format!("{} files: {} videos, {} photos, {} sounds. {unused} not on a timeline yet.", doc.media.len(), count(MediaKind::Video), count(MediaKind::Photo), count(MediaKind::Audio))
+            let many = |n: usize, one: &str, more: &str| format!("{n} {}", if n == 1 { one } else { more });
+            format!(
+                "{}: {}, {}, {}. {unused} not on a timeline yet.",
+                many(doc.media.len(), "file", "files"),
+                many(count(MediaKind::Video), "video", "videos"),
+                many(count(MediaKind::Photo), "photo", "photos"),
+                many(count(MediaKind::Audio), "sound", "sounds")
+            )
         }
         Page::Studio => format!("{}, {} clips, {} long", proj.sequence_name, doc.video_clips().count() + doc.audio_clips().count() + doc.text_clips().count(), length(s.suite.duration())),
         Page::Spectrum => "The colour of each clip, its looks and the scopes".to_owned(),

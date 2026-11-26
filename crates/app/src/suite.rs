@@ -730,14 +730,7 @@ pub fn show(ui: &mut Ui, area: Rect, s: &mut State) {
     let work = Rect::from_min_max(pos2(area.left(), bar.bottom() + GAP * 2.0), area.max);
     match s.page {
         Page::Home => crate::shell::home_page(ui, work, s),
-        Page::Media => {
-            let panes = panes(ui, work, s, Some((work.width() * 0.3).clamp(300.0, 420.0)), (work.width() * 0.25).clamp(280.0, 340.0), 0.0);
-            if let Some(left) = panes.left {
-                media_bin(ui, left, s);
-            }
-            preview_panel(ui, panes.centre, s);
-            inspector_panel(ui, panes.right, s, &[InspectorTab::Layer, InspectorTab::Speed, InspectorTab::Sound], true);
-        }
+        Page::Media => crate::media::media_page(ui, work, s),
         Page::Studio => {
             let panes = panes(ui, work, s, Some((work.width() * 0.22).clamp(230.0, 290.0)), (work.width() * 0.25).clamp(280.0, 340.0), (work.height() * 0.34).clamp(200.0, 265.0));
             if let Some(left) = panes.left {

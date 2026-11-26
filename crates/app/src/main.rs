@@ -11,6 +11,7 @@ mod host;
 mod interchange;
 mod keys;
 mod kit;
+mod media;
 mod shell;
 mod state;
 mod suite;
@@ -661,6 +662,20 @@ mod shots {
         harness.key_press_modifiers(Modifiers::SHIFT, Key::Num3);
         harness.run_steps(2);
         assert_eq!(harness.state().page, state::Page::Studio);
+
+        let three = harness.state_mut().suite.add_media(PathBuf::from("three.mp4"), Some(2.0), (1920, 1080), 30.0, true);
+        harness.key_press_modifiers(Modifiers::SHIFT, Key::Num2);
+        harness.run_steps(2);
+        harness.get_by_label("Not used yet").click();
+        harness.run_steps(2);
+        harness.get_by_label("three.mp4").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.media_chosen, [three]);
+        harness.get_by_label("Send to FX").click();
+        harness.run_steps(2);
+        let proj = harness.state().suite.project();
+        let placed = proj.doc.video_clips().find(|c| c.asset_id == three).map(|c| c.id).expect("sent onto the timeline");
+        assert_eq!((harness.state().page, proj.selected()), (state::Page::Fx, Some(doc::Selection::Video(placed))), "Send to FX puts the file on the timeline, chooses it and opens FX");
     }
 
     #[test]
@@ -845,6 +860,13 @@ mod shots {
         shot_at(vec2(1280.0, 800.0), 1.5, "suite-focus.png");
         state.borrow_mut().page = state::Page::Home;
         shot_at(vec2(1440.0, 900.0), 1.0, "suite-home.png");
+        {
+            let state = &mut *state.borrow_mut();
+            state.page = state::Page::Media;
+            let ids: Vec<u64> = state.suite.project().doc.media.iter().map(|m| m.id).collect();
+            state.suite.media_chosen = ids.into_iter().take(2).collect();
+        }
+        shot_at(vec2(1440.0, 900.0), 1.0, "suite-media.png");
         state.borrow_mut().page = state::Page::Studio;
         shot_at(vec2(1440.0, 900.0), 1.0, "suite-studio.png");
     }

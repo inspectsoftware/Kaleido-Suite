@@ -26,8 +26,9 @@ Library, which gains an "Open in Kaleido Suite" button in its next release.
   fixes lens distortion, enhances, adds clarity, takes away haze and mends spots,
   on photos and videos, and steadies shaky clips and evens their flicker. Studio
   shows the source monitor beside the program and docks the mixer by the media.
-- **Media bin.** Videos, photos and audio picked from the PC, with a thumbnail for
-  each. Files given on the command line or by a second start of Kaleido Suite go into
+- **Media.** A page of its own: videos, photos and sound as pictures sorted into
+  bins, filtered by kind, by use and by what is missing, and sent to a page in one
+  click. Files given on the command line or by a second start of Kaleido Suite go into
   the open project's bin, and so will those from Kaleido's "Open in Kaleido Suite"
   once a Kaleido release has that button.
 - **Timeline.** Any number of video, audio and text tracks, with a magnetic main
