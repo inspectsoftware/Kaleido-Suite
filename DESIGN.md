@@ -396,7 +396,17 @@ every codec.
    The API's variadic parameter functions are written with fixed arguments, which
    64-bit Windows passes the same way. Effects that need more than this say so and
    are passed by.
-36. **The installer has no `AppMutex`.** The updater runs the setup with
+36. **A plugin's window belongs to a copy of it.** The plugins that play live in the
+   playing and exporting threads, so a window is opened on a copy made on the
+   window's thread from the slot (its state, then its settings). A few times a
+   second the copy's parameter values are read back into the slot, and the playing
+   chain takes them in place, without being made again; when the window closes,
+   the copy's state (a CLAP `clap.state` stream, or a VST3 component's and
+   controller's states one after the other) is kept in the slot, in the project as
+   base64, and the chains are made again with it. A VST3 window's edits reach its
+   copy through a component handler and a zero-length process call. Windows cannot
+   be tested here, since nothing a test does may show on the screen.
+37. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

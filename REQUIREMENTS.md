@@ -210,7 +210,9 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [x] CLAP audio effects: found in the usual CLAP folders, added from
       the mixer, switched off or taken out, every setting a slider; heard while
       playing, measured for loudness, and in every export
-- [ ] A plugin's own window
+- [x] A plugin's own window (CLAP and VST3), opened from its row in the mixer: what is
+      turned there is heard and copied into its settings, and what it keeps of itself
+      is saved in the project when the window closes
 - [x] Effects on single tracks and buses: a track's plugins, then its bus's, then the
       master's; every chain hears every block, so echoes and reverbs ring out
 - [x] VST3 audio effects, beside CLAP in the same chains: found in the usual VST3

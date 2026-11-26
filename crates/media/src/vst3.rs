@@ -32,6 +32,9 @@ pub const AUDIO_PROCESSOR: Iid = iid(0x4204_3F99, 0xB7DA_453C, 0xA569_E79D, 0x9A
 pub const EDIT_CONTROLLER: Iid = iid(0xDCD7_BBE3, 0x7742_448D, 0xA874_AACC, 0x979C_759E);
 pub const CONNECTION_POINT: Iid = iid(0x70A4_156F, 0x6E6E_4026, 0x9891_48BF, 0xAA60_D8D1);
 pub const HOST_APPLICATION: Iid = iid(0x58E5_95CC, 0xDB2D_4969, 0x8B6A_AF8C, 0x36A6_64E5);
+pub const COMPONENT_HANDLER: Iid = iid(0x93A0_BEA3, 0x0BD0_45DB, 0x8E89_0B0C, 0xC1E4_6AC6);
+pub const BSTREAM: Iid = iid(0xC3BF_6EA2, 0x3099_4752, 0x9B6B_F990, 0x1EE3_3E9B);
+pub const PLUG_FRAME: Iid = iid(0x367F_AF01, 0xAFA9_4693, 0x8D4D_A2A0, 0xED08_82A3);
 
 pub const RESULT_OK: i32 = 0;
 pub const NO_INTERFACE: i32 = 0x8000_4002_u32 as i32;
@@ -204,6 +207,55 @@ pub struct QueueVtbl {
     pub get_point_count: unsafe extern "system" fn(this: Object) -> i32,
     pub get_point: unsafe extern "system" fn(this: Object, index: i32, offset: *mut i32, value: *mut f64) -> i32,
     pub add_point: unsafe extern "system" fn(this: Object, offset: i32, value: f64, index: *mut i32) -> i32,
+}
+
+#[repr(C)]
+pub struct StreamVtbl {
+    pub unknown: Unknown,
+    pub read: unsafe extern "system" fn(this: Object, buffer: *mut c_void, bytes: i32, read: *mut i32) -> i32,
+    pub write: unsafe extern "system" fn(this: Object, buffer: *const c_void, bytes: i32, written: *mut i32) -> i32,
+    pub seek: unsafe extern "system" fn(this: Object, pos: i64, mode: i32, result: *mut i64) -> i32,
+    pub tell: unsafe extern "system" fn(this: Object, pos: *mut i64) -> i32,
+}
+
+#[repr(C)]
+pub struct HandlerVtbl {
+    pub unknown: Unknown,
+    pub begin_edit: unsafe extern "system" fn(this: Object, id: u32) -> i32,
+    pub perform_edit: unsafe extern "system" fn(this: Object, id: u32, value: f64) -> i32,
+    pub end_edit: unsafe extern "system" fn(this: Object, id: u32) -> i32,
+    pub restart_component: unsafe extern "system" fn(this: Object, flags: i32) -> i32,
+}
+
+#[repr(C)]
+pub struct ViewRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[repr(C)]
+pub struct PlugViewVtbl {
+    pub unknown: Unknown,
+    pub is_platform_type_supported: unsafe extern "system" fn(this: Object, kind: *const c_char) -> i32,
+    pub attached: unsafe extern "system" fn(this: Object, parent: *mut c_void, kind: *const c_char) -> i32,
+    pub removed: unsafe extern "system" fn(this: Object) -> i32,
+    pub on_wheel: unsafe extern "system" fn(this: Object, distance: f32) -> i32,
+    pub on_key_down: unsafe extern "system" fn(this: Object, key: u16, code: i16, modifiers: i16) -> i32,
+    pub on_key_up: unsafe extern "system" fn(this: Object, key: u16, code: i16, modifiers: i16) -> i32,
+    pub get_size: unsafe extern "system" fn(this: Object, size: *mut ViewRect) -> i32,
+    pub on_size: unsafe extern "system" fn(this: Object, size: *mut ViewRect) -> i32,
+    pub on_focus: unsafe extern "system" fn(this: Object, state: u8) -> i32,
+    pub set_frame: unsafe extern "system" fn(this: Object, frame: Object) -> i32,
+    pub can_resize: unsafe extern "system" fn(this: Object) -> i32,
+    pub check_size_constraint: unsafe extern "system" fn(this: Object, rect: *mut ViewRect) -> i32,
+}
+
+#[repr(C)]
+pub struct PlugFrameVtbl {
+    pub unknown: Unknown,
+    pub resize_view: unsafe extern "system" fn(this: Object, view: Object, size: *mut ViewRect) -> i32,
 }
 
 #[repr(C)]
@@ -471,6 +523,149 @@ unsafe extern "system" fn queue_add(this: Object, offset: i32, value: f64, index
 static CHANGES_VTBL: ChangesVtbl = ChangesVtbl { unknown: Unknown { query_interface: only_unknown, add_ref: kept, release: kept }, get_parameter_count: changes_count, get_parameter_data: changes_get, add_parameter_data: changes_add };
 static QUEUE_VTBL: QueueVtbl = QueueVtbl { unknown: Unknown { query_interface: only_unknown, add_ref: kept, release: kept }, get_parameter_id: queue_id, get_point_count: queue_count, get_point: queue_get, add_point: queue_add };
 
+#[repr(C)]
+struct Stream {
+    vtbl: *const StreamVtbl,
+    data: Vec<u8>,
+    at: usize,
+}
+
+unsafe fn stream<'a>(this: Object) -> &'a mut Stream {
+    unsafe { &mut *(this as *mut Stream) }
+}
+
+unsafe extern "system" fn stream_query(this: Object, iid: *const Iid, out: *mut Object) -> i32 {
+    unsafe {
+        if *iid == FUNKNOWN || *iid == BSTREAM {
+            *out = this;
+            return RESULT_OK;
+        }
+        *out = std::ptr::null_mut();
+    }
+    NO_INTERFACE
+}
+
+unsafe extern "system" fn stream_read(this: Object, buffer: *mut c_void, bytes: i32, read: *mut i32) -> i32 {
+    let s = unsafe { stream(this) };
+    let n = (bytes.max(0) as usize).min(s.data.len().saturating_sub(s.at));
+    unsafe { std::ptr::copy_nonoverlapping(s.data[s.at..].as_ptr(), buffer.cast::<u8>(), n) };
+    s.at += n;
+    if !read.is_null() {
+        unsafe { *read = n as i32 };
+    }
+    RESULT_OK
+}
+
+unsafe extern "system" fn stream_write(this: Object, buffer: *const c_void, bytes: i32, written: *mut i32) -> i32 {
+    let s = unsafe { stream(this) };
+    let n = bytes.max(0) as usize;
+    let end = s.at + n;
+    if s.data.len() < end {
+        s.data.resize(end, 0);
+    }
+    unsafe { std::ptr::copy_nonoverlapping(buffer.cast::<u8>(), s.data[s.at..].as_mut_ptr(), n) };
+    s.at = end;
+    if !written.is_null() {
+        unsafe { *written = n as i32 };
+    }
+    RESULT_OK
+}
+
+unsafe extern "system" fn stream_seek(this: Object, pos: i64, mode: i32, result: *mut i64) -> i32 {
+    let s = unsafe { stream(this) };
+    let base = match mode {
+        1 => s.at as i64,
+        2 => s.data.len() as i64,
+        _ => 0,
+    };
+    s.at = (base + pos).clamp(0, s.data.len() as i64) as usize;
+    if !result.is_null() {
+        unsafe { *result = s.at as i64 };
+    }
+    RESULT_OK
+}
+
+unsafe extern "system" fn stream_tell(this: Object, pos: *mut i64) -> i32 {
+    unsafe { *pos = stream(this).at as i64 };
+    RESULT_OK
+}
+
+static STREAM_VTBL: StreamVtbl = StreamVtbl { unknown: Unknown { query_interface: stream_query, add_ref: kept, release: kept }, read: stream_read, write: stream_write, seek: stream_seek, tell: stream_tell };
+
+fn new_stream(data: Vec<u8>) -> Stream {
+    Stream { vtbl: &STREAM_VTBL, data, at: 0 }
+}
+
+#[repr(C)]
+struct Handler {
+    vtbl: *const HandlerVtbl,
+    edits: Mutex<Vec<(u32, f64)>>,
+}
+
+unsafe extern "system" fn handler_query(this: Object, iid: *const Iid, out: *mut Object) -> i32 {
+    unsafe {
+        if *iid == FUNKNOWN || *iid == COMPONENT_HANDLER {
+            *out = this;
+            return RESULT_OK;
+        }
+        *out = std::ptr::null_mut();
+    }
+    NO_INTERFACE
+}
+
+unsafe extern "system" fn edit_mark(_: Object, _: u32) -> i32 {
+    RESULT_OK
+}
+
+unsafe extern "system" fn perform_edit(this: Object, id: u32, value: f64) -> i32 {
+    if let Ok(mut edits) = unsafe { &*(this as *const Handler) }.edits.lock() {
+        edits.retain(|(p, _)| *p != id);
+        edits.push((id, value));
+    }
+    RESULT_OK
+}
+
+unsafe extern "system" fn restart(_: Object, _: i32) -> i32 {
+    RESULT_OK
+}
+
+static HANDLER_VTBL: HandlerVtbl = HandlerVtbl { unknown: Unknown { query_interface: handler_query, add_ref: kept, release: kept }, begin_edit: edit_mark, perform_edit, end_edit: edit_mark, restart_component: restart };
+
+#[repr(C)]
+struct Frame {
+    vtbl: *const PlugFrameVtbl,
+    window: isize,
+}
+
+unsafe extern "system" fn frame_query(this: Object, iid: *const Iid, out: *mut Object) -> i32 {
+    unsafe {
+        if *iid == FUNKNOWN || *iid == PLUG_FRAME {
+            *out = this;
+            return RESULT_OK;
+        }
+        *out = std::ptr::null_mut();
+    }
+    NO_INTERFACE
+}
+
+unsafe extern "system" fn resize_view(this: Object, view: Object, size: *mut ViewRect) -> i32 {
+    unsafe {
+        let frame = &*(this as *const Frame);
+        let r = &*size;
+        crate::editor::resize(windows::Win32::Foundation::HWND(frame.window as *mut c_void), (r.right - r.left).max(1) as u32, (r.bottom - r.top).max(1) as u32);
+        (vtable::<PlugViewVtbl>(view).on_size)(view, size);
+    }
+    RESULT_OK
+}
+
+static FRAME_VTBL: PlugFrameVtbl = PlugFrameVtbl { unknown: Unknown { query_interface: frame_query, add_ref: kept, release: kept }, resize_view };
+
+struct Editor {
+    view: Object,
+    frame: Box<Frame>,
+    window: crate::editor::EditorWindow,
+}
+
 /// A VST3 audio effect made from a file, processing stereo sound.
 pub struct Vst3 {
     path: PathBuf,
@@ -480,6 +675,8 @@ pub struct Vst3 {
     separate: bool,
     connected: Option<(Object, Object)>,
     pending: Vec<(u32, f64)>,
+    handler: Box<Handler>,
+    editor: Option<Editor>,
 }
 
 impl Vst3 {
@@ -507,7 +704,8 @@ impl Vst3 {
                 release(component);
                 return Err("The plugin would not start".to_owned());
             }
-            let mut made = Vst3 { path: path.to_path_buf(), component, processor: std::ptr::null_mut(), controller: std::ptr::null_mut(), separate: false, connected: None, pending: Vec::new() };
+            let handler = Box::new(Handler { vtbl: &HANDLER_VTBL, edits: Mutex::new(Vec::new()) });
+            let mut made = Vst3 { path: path.to_path_buf(), component, processor: std::ptr::null_mut(), controller: std::ptr::null_mut(), separate: false, connected: None, pending: Vec::new(), handler, editor: None };
             made.processor = query(component, &AUDIO_PROCESSOR).ok_or_else(|| "The plugin does not process sound".to_owned())?;
             match query(component, &EDIT_CONTROLLER) {
                 Some(controller) => made.controller = controller,
@@ -545,6 +743,10 @@ impl Vst3 {
             }
             (c.set_active)(component, 1);
             (p.set_processing)(made.processor, 1);
+            if !made.controller.is_null() {
+                let handler: *const Handler = &*made.handler;
+                (vtable::<ControllerVtbl>(made.controller).set_component_handler)(made.controller, handler.cast_mut().cast());
+            }
             Ok(made)
         }
     }
@@ -580,7 +782,9 @@ impl Effect for Vst3 {
     fn process(&mut self, sound: &mut [[f32; 2]]) {
         let mut input = [vec![0.0f32; MAX_BLOCK], vec![0.0f32; MAX_BLOCK]];
         let mut output = [vec![0.0f32; MAX_BLOCK], vec![0.0f32; MAX_BLOCK]];
-        for block in sound.chunks_mut(MAX_BLOCK) {
+        let mut flush: [[f32; 2]; 0] = [];
+        let blocks: Vec<&mut [[f32; 2]]> = if sound.is_empty() { vec![&mut flush[..]] } else { sound.chunks_mut(MAX_BLOCK).collect() };
+        for block in blocks {
             for (i, frame) in block.iter().enumerate() {
                 (input[0][i], input[1][i]) = (frame[0], frame[1]);
             }
@@ -620,10 +824,107 @@ impl Effect for Vst3 {
             (p.set_processing)(self.processor, 1);
         }
     }
+
+    fn save_state(&mut self) -> Option<Vec<u8>> {
+        self.idle();
+        let mut component = new_stream(Vec::new());
+        let mut controller = new_stream(Vec::new());
+        unsafe {
+            if (vtable::<ComponentVtbl>(self.component).get_state)(self.component, (&mut component as *mut Stream).cast()) != RESULT_OK {
+                return None;
+            }
+            if !self.controller.is_null() {
+                (vtable::<ControllerVtbl>(self.controller).get_state)(self.controller, (&mut controller as *mut Stream).cast());
+            }
+        }
+        let mut blob = (component.data.len() as u32).to_le_bytes().to_vec();
+        blob.extend(component.data);
+        blob.extend(controller.data);
+        Some(blob)
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> bool {
+        let Some(head) = state.get(..4) else { return false };
+        let split = (4 + u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize).min(state.len());
+        let (component, controller) = (state[4..split].to_vec(), state[split..].to_vec());
+        unsafe {
+            let mut stream = new_stream(component.clone());
+            let loaded = (vtable::<ComponentVtbl>(self.component).set_state)(self.component, (&mut stream as *mut Stream).cast()) == RESULT_OK;
+            if !self.controller.is_null() {
+                let e = vtable::<ControllerVtbl>(self.controller);
+                let mut again = new_stream(component);
+                (e.set_component_state)(self.controller, (&mut again as *mut Stream).cast());
+                if !controller.is_empty() {
+                    let mut own = new_stream(controller);
+                    (e.set_state)(self.controller, (&mut own as *mut Stream).cast());
+                }
+            }
+            loaded
+        }
+    }
+
+    fn open_editor(&mut self, title: &str) -> Result<(), String> {
+        if self.editor.is_some() {
+            return Ok(());
+        }
+        if self.controller.is_null() {
+            return Err("This plugin has no window of its own".to_owned());
+        }
+        unsafe {
+            let view = (vtable::<ControllerVtbl>(self.controller).create_view)(self.controller, c"editor".as_ptr());
+            if view.is_null() {
+                return Err("This plugin has no window of its own".to_owned());
+            }
+            let v = vtable::<PlugViewVtbl>(view);
+            if (v.is_platform_type_supported)(view, c"HWND".as_ptr()) != RESULT_OK {
+                release(view);
+                return Err("This plugin's window cannot be put in one of ours".to_owned());
+            }
+            let mut size = ViewRect { left: 0, top: 0, right: 640, bottom: 400 };
+            (v.get_size)(view, &mut size);
+            let window = crate::editor::EditorWindow::new(title, (size.right - size.left).max(1) as u32, (size.bottom - size.top).max(1) as u32)?;
+            let frame = Box::new(Frame { vtbl: &FRAME_VTBL, window: window.handle().0 as isize });
+            (v.set_frame)(view, (&*frame as *const Frame).cast_mut().cast());
+            if (v.attached)(view, window.handle().0, c"HWND".as_ptr()) != RESULT_OK {
+                (v.set_frame)(view, std::ptr::null_mut());
+                release(view);
+                return Err("This plugin's window cannot be put in one of ours".to_owned());
+            }
+            window.show();
+            self.editor = Some(Editor { view, frame, window });
+        }
+        Ok(())
+    }
+
+    fn editor_closed(&self) -> bool {
+        self.editor.as_ref().is_none_or(|e| e.window.closed())
+    }
+
+    fn close_editor(&mut self) {
+        let Some(editor) = self.editor.take() else { return };
+        unsafe {
+            let v = vtable::<PlugViewVtbl>(editor.view);
+            (v.removed)(editor.view);
+            (v.set_frame)(editor.view, std::ptr::null_mut());
+            release(editor.view);
+        }
+        drop(editor.frame);
+        drop(editor.window);
+    }
+
+    fn idle(&mut self) {
+        let edits: Vec<(u32, f64)> = self.handler.edits.lock().map(|mut e| std::mem::take(&mut *e)).unwrap_or_default();
+        if edits.is_empty() {
+            return;
+        }
+        self.pending.extend(edits);
+        self.process(&mut []);
+    }
 }
 
 impl Drop for Vst3 {
     fn drop(&mut self) {
+        self.close_editor();
         unsafe {
             if !self.processor.is_null() {
                 (vtable::<ProcessorVtbl>(self.processor).set_processing)(self.processor, 0);
@@ -753,6 +1054,24 @@ pub mod gain {
         RESULT_OK
     }
 
+    unsafe extern "system" fn component_get_state(this: Object, s: Object) -> i32 {
+        unsafe {
+            let gain = (*processor_of(this, 0)).gain.to_le_bytes();
+            let mut written = 0;
+            (vtable::<StreamVtbl>(s).write)(s, gain.as_ptr().cast(), 8, &mut written);
+        }
+        RESULT_OK
+    }
+    unsafe extern "system" fn component_set_state(this: Object, s: Object) -> i32 {
+        unsafe {
+            let mut bytes = [0u8; 8];
+            let mut read = 0;
+            (vtable::<StreamVtbl>(s).read)(s, bytes.as_mut_ptr().cast(), 8, &mut read);
+            (*processor_of(this, 0)).gain = f64::from_le_bytes(bytes);
+        }
+        RESULT_OK
+    }
+
     static COMPONENT_VTBL: ComponentVtbl = ComponentVtbl {
         unknown: processor_unknown!(0),
         initialize: ok_with,
@@ -764,8 +1083,8 @@ pub mod gain {
         get_routing_info: routing,
         activate_bus,
         set_active,
-        set_state: ok_with,
-        get_state: ok_with,
+        set_state: component_set_state,
+        get_state: component_get_state,
     };
 
     unsafe extern "system" fn arrangements(_: Object, _: *mut u64, _: i32, _: *mut u64, _: i32) -> i32 {
@@ -919,11 +1238,21 @@ pub mod gain {
         std::ptr::null_mut()
     }
 
+    unsafe extern "system" fn controller_component_state(this: Object, s: Object) -> i32 {
+        unsafe {
+            let mut bytes = [0u8; 8];
+            let mut read = 0;
+            (vtable::<StreamVtbl>(s).read)(s, bytes.as_mut_ptr().cast(), 8, &mut read);
+            (*controller_of(this, 0)).gain = f64::from_le_bytes(bytes) / 2.0;
+        }
+        RESULT_OK
+    }
+
     static CONTROLLER_VTBL: ControllerVtbl = ControllerVtbl {
         unknown: controller_unknown!(0),
         initialize: ok_with,
         terminate: ok,
-        set_component_state: ok_with,
+        set_component_state: controller_component_state,
         set_state: ok_with,
         get_state: ok_with,
         get_parameter_count: count,
@@ -1028,7 +1357,21 @@ mod tests {
         let mut sound = vec![[0.8f32, -0.4]; 700];
         effect.process(&mut sound);
         assert!(sound.iter().all(|f| (f[0] - 0.4).abs() < 1e-6 && (f[1] + 0.2).abs() < 1e-6), "{:?}", sound[0]);
+        let saved = effect.save_state().expect("its component keeps its gain");
         drop(effect);
+        let mut again = Vst3::open(file, &listed[0].0, 48_000.0).unwrap();
+        assert!(again.load_state(&saved));
+        assert_eq!(again.params()[0].value, 0.25, "its controller hears the component's state");
+        let mut sound = vec![[1.0f32, 1.0]; 4];
+        again.process(&mut sound);
+        assert_eq!(sound[0], [0.5, 0.5], "and the component plays with it");
+        unsafe { perform_edit((&*again.handler as *const Handler).cast_mut().cast(), 3, 1.0) };
+        again.idle();
+        let mut sound = vec![[1.0f32, 1.0]; 4];
+        again.process(&mut sound);
+        assert_eq!(sound[0], [2.0, 2.0], "an edit made in its window reaches the component");
+        assert!(again.editor_closed() && again.open_editor("Test").is_err(), "it has no window, and says so");
+        drop(again);
         assert!(Vst3::open(file, "00", 48_000.0).is_err());
     }
 }

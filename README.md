@@ -38,7 +38,7 @@ Library, which gains an "Open in Kaleido Suite" button in its next release.
 - **Smooth slow motion.** Frames blended, or made by optical flow, between a slowed
   clip's own.
 - **Audio plugins.** Run your CLAP and VST3 effects on a track, a bus or the whole mix,
-  live and in exports.
+  live and in exports, and open their own windows to set them.
 - **Video plugins.** OpenFX (Sapphire, Continuum, Universe and the like) and frei0r
   effects on any clip.
 - **Compositing.** Green and blue screen keys with spill removal, luma keys, and

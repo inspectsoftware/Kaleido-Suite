@@ -156,6 +156,69 @@ pub struct ClapPluginParams {
     pub flush: unsafe extern "C" fn(plugin: *const ClapPlugin, input: *const ClapInputEvents, output: *const ClapOutputEvents),
 }
 
+#[repr(C)]
+pub struct ClapOStream {
+    pub ctx: *mut c_void,
+    pub write: unsafe extern "C" fn(stream: *const ClapOStream, buffer: *const c_void, size: u64) -> i64,
+}
+
+#[repr(C)]
+pub struct ClapIStream {
+    pub ctx: *mut c_void,
+    pub read: unsafe extern "C" fn(stream: *const ClapIStream, buffer: *mut c_void, size: u64) -> i64,
+}
+
+#[repr(C)]
+pub struct ClapPluginState {
+    pub save: unsafe extern "C" fn(plugin: *const ClapPlugin, stream: *const ClapOStream) -> bool,
+    pub load: unsafe extern "C" fn(plugin: *const ClapPlugin, stream: *const ClapIStream) -> bool,
+}
+
+#[repr(C)]
+pub struct ClapWindow {
+    pub api: *const c_char,
+    pub handle: *mut c_void,
+}
+
+#[repr(C)]
+pub struct ClapPluginGui {
+    pub is_api_supported: unsafe extern "C" fn(plugin: *const ClapPlugin, api: *const c_char, floating: bool) -> bool,
+    pub get_preferred_api: unsafe extern "C" fn(plugin: *const ClapPlugin, api: *mut *const c_char, floating: *mut bool) -> bool,
+    pub create: unsafe extern "C" fn(plugin: *const ClapPlugin, api: *const c_char, floating: bool) -> bool,
+    pub destroy: unsafe extern "C" fn(plugin: *const ClapPlugin),
+    pub set_scale: unsafe extern "C" fn(plugin: *const ClapPlugin, scale: f64) -> bool,
+    pub get_size: unsafe extern "C" fn(plugin: *const ClapPlugin, width: *mut u32, height: *mut u32) -> bool,
+    pub can_resize: unsafe extern "C" fn(plugin: *const ClapPlugin) -> bool,
+    pub get_resize_hints: unsafe extern "C" fn(plugin: *const ClapPlugin, hints: *mut c_void) -> bool,
+    pub adjust_size: unsafe extern "C" fn(plugin: *const ClapPlugin, width: *mut u32, height: *mut u32) -> bool,
+    pub set_size: unsafe extern "C" fn(plugin: *const ClapPlugin, width: u32, height: u32) -> bool,
+    pub set_parent: unsafe extern "C" fn(plugin: *const ClapPlugin, window: *const ClapWindow) -> bool,
+    pub set_transient: unsafe extern "C" fn(plugin: *const ClapPlugin, window: *const ClapWindow) -> bool,
+    pub suggest_title: unsafe extern "C" fn(plugin: *const ClapPlugin, title: *const c_char),
+    pub show: unsafe extern "C" fn(plugin: *const ClapPlugin) -> bool,
+    pub hide: unsafe extern "C" fn(plugin: *const ClapPlugin) -> bool,
+}
+
+#[repr(C)]
+pub struct ClapHostGui {
+    pub resize_hints_changed: unsafe extern "C" fn(host: *const ClapHost),
+    pub request_resize: unsafe extern "C" fn(host: *const ClapHost, width: u32, height: u32) -> bool,
+    pub request_show: unsafe extern "C" fn(host: *const ClapHost) -> bool,
+    pub request_hide: unsafe extern "C" fn(host: *const ClapHost) -> bool,
+    pub closed: unsafe extern "C" fn(host: *const ClapHost, was_destroyed: bool),
+}
+
+#[repr(C)]
+pub struct ClapHostTimerSupport {
+    pub register_timer: unsafe extern "C" fn(host: *const ClapHost, period_ms: u32, timer_id: *mut u32) -> bool,
+    pub unregister_timer: unsafe extern "C" fn(host: *const ClapHost, timer_id: u32) -> bool,
+}
+
+#[repr(C)]
+pub struct ClapPluginTimerSupport {
+    pub on_timer: unsafe extern "C" fn(plugin: *const ClapPlugin, timer_id: u32),
+}
+
 pub const PARAM_IS_HIDDEN: u32 = 1 << 4;
 pub const PARAM_IS_READONLY: u32 = 1 << 5;
 
@@ -209,7 +272,7 @@ impl PluginFormat {
 }
 
 /// A plugin in a chain: its file and format, which of the file's plugins it is, its
-/// name, and the parameters set on it.
+/// name, the parameters set on it, and what it saved of itself when its window closed.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct PluginSlot {
@@ -219,11 +282,61 @@ pub struct PluginSlot {
     pub name: String,
     pub enabled: bool,
     pub params: Vec<Param>,
+    #[serde(with = "base64")]
+    pub state: Option<Vec<u8>>,
 }
 
 impl Default for PluginSlot {
     fn default() -> Self {
-        Self { path: PathBuf::new(), format: PluginFormat::Clap, id: String::new(), name: String::new(), enabled: true, params: Vec::new() }
+        Self { path: PathBuf::new(), format: PluginFormat::Clap, id: String::new(), name: String::new(), enabled: true, params: Vec::new(), state: None }
+    }
+}
+
+impl PluginSlot {
+    /// Whether `other` is this slot with only its parameter values changed.
+    pub fn same_but_values(&self, other: &PluginSlot) -> bool {
+        (&self.path, self.format, &self.id, self.enabled, &self.state) == (&other.path, other.format, &other.id, other.enabled, &other.state)
+            && self.params.iter().map(|p| p.id).eq(other.params.iter().map(|p| p.id))
+    }
+}
+
+/// A plugin's saved state in a project file, as base64 text.
+mod base64 {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    pub fn encode(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+            for i in 0..4 {
+                out.push(if i <= chunk.len() { DIGITS[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+            }
+        }
+        out
+    }
+
+    pub fn decode(text: &str) -> Option<Vec<u8>> {
+        let values: Vec<u32> = text.bytes().filter(|b| *b != b'=').map(|b| DIGITS.iter().position(|d| *d == b).map(|i| i as u32)).collect::<Option<_>>()?;
+        let mut out = Vec::with_capacity(values.len() * 3 / 4);
+        for chunk in values.chunks(4) {
+            let n = chunk.iter().enumerate().fold(0u32, |n, (i, v)| n | v << (18 - 6 * i));
+            for i in 0..chunk.len().saturating_sub(1) {
+                out.push((n >> (16 - 8 * i)) as u8);
+            }
+        }
+        Some(out)
+    }
+
+    pub fn serialize<S: serde::Serializer>(bytes: &Option<Vec<u8>>, to: S) -> Result<S::Ok, S::Error> {
+        match bytes {
+            Some(b) => to.serialize_some(&encode(b)),
+            None => to.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<Vec<u8>>, D::Error> {
+        let text: Option<String> = serde::Deserialize::deserialize(from)?;
+        Ok(text.and_then(|t| decode(&t)))
     }
 }
 
@@ -238,6 +351,24 @@ pub trait Effect {
     fn process(&mut self, sound: &mut [[f32; 2]]);
     /// Forgets the sound it was given before, as after a jump.
     fn reset(&mut self);
+    /// What it keeps of itself beyond its parameters, to give back to `load_state`.
+    fn save_state(&mut self) -> Option<Vec<u8>> {
+        None
+    }
+    fn load_state(&mut self, _state: &[u8]) -> bool {
+        false
+    }
+    /// Opens its own interface in a window titled `title`.
+    fn open_editor(&mut self, _title: &str) -> Result<(), String> {
+        Err("This plugin has no window of its own".to_owned())
+    }
+    /// Whether its window is gone or its user closed it.
+    fn editor_closed(&self) -> bool {
+        true
+    }
+    fn close_editor(&mut self) {}
+    /// Lets its window do what it asked to do on the main thread.
+    fn idle(&mut self) {}
 }
 
 /// Makes the effect `id` of the `format` file at `path`.
@@ -377,11 +508,84 @@ fn describe_clap(path: &Path) -> Result<Vec<(String, String)>, String> {
     listed.ok_or_else(|| "The file holds no plugins".to_owned())
 }
 
-unsafe extern "C" fn no_extension(_: *const ClapHost, _: *const c_char) -> *const c_void {
-    std::ptr::null()
+/// What the host keeps for one plugin's window: the window, the timers the plugin
+/// asked for, and whether it asked to be called on the main thread.
+#[derive(Default)]
+struct HostState {
+    window: std::sync::atomic::AtomicIsize,
+    timers: Mutex<Vec<(u32, u32, std::time::Instant)>>,
+    next_timer: std::sync::atomic::AtomicU32,
+    callback: std::sync::atomic::AtomicBool,
+}
+
+unsafe fn host_state<'a>(host: *const ClapHost) -> &'a HostState {
+    unsafe { &*((*host).host_data as *const HostState) }
+}
+
+unsafe extern "C" fn host_extension(_: *const ClapHost, id: *const c_char) -> *const c_void {
+    match unsafe { CStr::from_ptr(id) }.to_bytes() {
+        b"clap.gui" => (&HOST_GUI as *const ClapHostGui).cast(),
+        b"clap.timer-support" => (&HOST_TIMERS as *const ClapHostTimerSupport).cast(),
+        _ => std::ptr::null(),
+    }
 }
 
 unsafe extern "C" fn no_request(_: *const ClapHost) {}
+
+unsafe extern "C" fn request_callback(host: *const ClapHost) {
+    unsafe { host_state(host) }.callback.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+unsafe extern "C" fn hints_changed(_: *const ClapHost) {}
+
+unsafe extern "C" fn request_resize(host: *const ClapHost, width: u32, height: u32) -> bool {
+    let window = unsafe { host_state(host) }.window.load(std::sync::atomic::Ordering::Relaxed);
+    if window != 0 {
+        crate::editor::resize(windows::Win32::Foundation::HWND(window as *mut c_void), width, height);
+    }
+    window != 0
+}
+
+unsafe extern "C" fn request_yes(_: *const ClapHost) -> bool {
+    true
+}
+
+unsafe extern "C" fn gui_closed(_: *const ClapHost, _: bool) {}
+
+static HOST_GUI: ClapHostGui = ClapHostGui { resize_hints_changed: hints_changed, request_resize, request_show: request_yes, request_hide: request_yes, closed: gui_closed };
+
+unsafe extern "C" fn register_timer(host: *const ClapHost, period: u32, id: *mut u32) -> bool {
+    let state = unsafe { host_state(host) };
+    let made = state.next_timer.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut timers) = state.timers.lock() {
+        timers.push((made, period.max(10), std::time::Instant::now()));
+    }
+    unsafe { *id = made };
+    true
+}
+
+unsafe extern "C" fn unregister_timer(host: *const ClapHost, id: u32) -> bool {
+    if let Ok(mut timers) = unsafe { host_state(host) }.timers.lock() {
+        timers.retain(|t| t.0 != id);
+    }
+    true
+}
+
+static HOST_TIMERS: ClapHostTimerSupport = ClapHostTimerSupport { register_timer, unregister_timer };
+
+unsafe extern "C" fn stream_write(stream: *const ClapOStream, buffer: *const c_void, size: u64) -> i64 {
+    let out = unsafe { &mut *((*stream).ctx as *mut Vec<u8>) };
+    out.extend_from_slice(unsafe { std::slice::from_raw_parts(buffer.cast::<u8>(), size as usize) });
+    size as i64
+}
+
+unsafe extern "C" fn stream_read(stream: *const ClapIStream, buffer: *mut c_void, size: u64) -> i64 {
+    let (data, at) = unsafe { &mut *((*stream).ctx as *mut (&[u8], usize)) };
+    let n = (size as usize).min(data.len() - *at);
+    unsafe { std::ptr::copy_nonoverlapping(data[*at..].as_ptr(), buffer.cast::<u8>(), n) };
+    *at += n;
+    n as i64
+}
 
 struct Events {
     values: Vec<ClapEventParamValue>,
@@ -409,6 +613,8 @@ pub struct Plugin {
     plugin: *const ClapPlugin,
     params: *const ClapPluginParams,
     _host: Box<ClapHost>,
+    host_state: Box<HostState>,
+    editor: Option<crate::editor::EditorWindow>,
     processing: bool,
     pending: Vec<(u32, f64)>,
     steady: i64,
@@ -428,17 +634,18 @@ impl Plugin {
     }
 
     fn make(path: &Path, entry: *const ClapPluginEntry, id: &str, rate: f64) -> Result<Plugin, String> {
+        let host_state = Box::new(HostState::default());
         let host = Box::new(ClapHost {
             clap_version: VERSION,
-            host_data: std::ptr::null_mut(),
+            host_data: (&*host_state as *const HostState).cast_mut().cast(),
             name: c"Kaleido Suite".as_ptr(),
             vendor: c"Kaleido".as_ptr(),
             url: c"".as_ptr(),
-            version: c"2".as_ptr(),
-            get_extension: no_extension,
+            version: c"3".as_ptr(),
+            get_extension: host_extension,
             request_restart: no_request,
             request_process: no_request,
-            request_callback: no_request,
+            request_callback,
         });
         let factory = factory(entry).ok_or_else(|| "The file holds no plugins".to_owned())?;
         let wanted = CString::new(id).map_err(|_| "A plugin id cannot hold a zero byte".to_owned())?;
@@ -457,7 +664,7 @@ impl Plugin {
                 return Err(format!("{id} would not run at {rate} Hz"));
             }
             let processing = ((*plugin).start_processing)(plugin);
-            Ok(Plugin { path: path.to_path_buf(), plugin, params, _host: host, processing, pending: Vec::new(), steady: 0 })
+            Ok(Plugin { path: path.to_path_buf(), plugin, params, _host: host, host_state, editor: None, processing, pending: Vec::new(), steady: 0 })
         }
     }
 }
@@ -545,10 +752,100 @@ impl Effect for Plugin {
     fn reset(&mut self) {
         unsafe { ((*self.plugin).reset)(self.plugin) };
     }
+
+    fn save_state(&mut self) -> Option<Vec<u8>> {
+        let ext = unsafe { ((*self.plugin).get_extension)(self.plugin, c"clap.state".as_ptr()) } as *const ClapPluginState;
+        if ext.is_null() {
+            return None;
+        }
+        let mut bytes: Vec<u8> = Vec::new();
+        let stream = ClapOStream { ctx: (&mut bytes as *mut Vec<u8>).cast(), write: stream_write };
+        unsafe { ((*ext).save)(self.plugin, &stream) }.then_some(bytes)
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> bool {
+        let ext = unsafe { ((*self.plugin).get_extension)(self.plugin, c"clap.state".as_ptr()) } as *const ClapPluginState;
+        if ext.is_null() {
+            return false;
+        }
+        let mut source: (&[u8], usize) = (state, 0);
+        let stream = ClapIStream { ctx: (&mut source as *mut (&[u8], usize)).cast(), read: stream_read };
+        unsafe { ((*ext).load)(self.plugin, &stream) }
+    }
+
+    fn open_editor(&mut self, title: &str) -> Result<(), String> {
+        if self.editor.is_some() {
+            return Ok(());
+        }
+        let gui = unsafe { ((*self.plugin).get_extension)(self.plugin, c"clap.gui".as_ptr()) } as *const ClapPluginGui;
+        if gui.is_null() {
+            return Err("This plugin has no window of its own".to_owned());
+        }
+        unsafe {
+            let g = &*gui;
+            if !(g.is_api_supported)(self.plugin, c"win32".as_ptr(), false) || !(g.create)(self.plugin, c"win32".as_ptr(), false) {
+                return Err("This plugin's window cannot be put in one of ours".to_owned());
+            }
+            let (mut width, mut height) = (640u32, 400u32);
+            (g.get_size)(self.plugin, &mut width, &mut height);
+            let window = crate::editor::EditorWindow::new(title, width, height)?;
+            self.host_state.window.store(window.handle().0 as isize, std::sync::atomic::Ordering::Relaxed);
+            let parent = ClapWindow { api: c"win32".as_ptr(), handle: window.handle().0 };
+            if !(g.set_parent)(self.plugin, &parent) {
+                (g.destroy)(self.plugin);
+                return Err("This plugin's window cannot be put in one of ours".to_owned());
+            }
+            (g.show)(self.plugin);
+            window.show();
+            self.editor = Some(window);
+        }
+        Ok(())
+    }
+
+    fn editor_closed(&self) -> bool {
+        self.editor.as_ref().is_none_or(|w| w.closed())
+    }
+
+    fn close_editor(&mut self) {
+        let Some(window) = self.editor.take() else { return };
+        let gui = unsafe { ((*self.plugin).get_extension)(self.plugin, c"clap.gui".as_ptr()) } as *const ClapPluginGui;
+        if !gui.is_null() {
+            unsafe {
+                ((*gui).hide)(self.plugin);
+                ((*gui).destroy)(self.plugin);
+            }
+        }
+        self.host_state.window.store(0, std::sync::atomic::Ordering::Relaxed);
+        drop(window);
+    }
+
+    fn idle(&mut self) {
+        if self.host_state.callback.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            unsafe { ((*self.plugin).on_main_thread)(self.plugin) };
+        }
+        let due: Vec<u32> = match self.host_state.timers.lock() {
+            Ok(mut timers) => timers
+                .iter_mut()
+                .filter(|t| t.2.elapsed().as_millis() >= u128::from(t.1))
+                .map(|t| {
+                    t.2 = std::time::Instant::now();
+                    t.0
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        if !due.is_empty() {
+            let timer = unsafe { ((*self.plugin).get_extension)(self.plugin, c"clap.timer-support".as_ptr()) } as *const ClapPluginTimerSupport;
+            if !timer.is_null() {
+                due.into_iter().for_each(|id| unsafe { ((*timer).on_timer)(self.plugin, id) });
+            }
+        }
+    }
 }
 
 impl Drop for Plugin {
     fn drop(&mut self) {
+        self.close_editor();
         unsafe {
             if self.processing {
                 ((*self.plugin).stop_processing)(self.plugin);
@@ -575,6 +872,9 @@ impl Chain {
             .filter(|s| s.enabled)
             .filter_map(|slot| match open(slot.format, &slot.path, &slot.id, rate) {
                 Ok(mut plugin) => {
+                    if let Some(state) = &slot.state {
+                        plugin.load_state(state);
+                    }
                     for param in &slot.params {
                         plugin.set(param.id, param.value);
                     }
@@ -591,6 +891,13 @@ impl Chain {
 
     pub fn is_empty(&self) -> bool {
         self.plugins.is_empty()
+    }
+
+    /// Sets parameter `id` of its `nth` plugin (counting only those switched on).
+    pub fn set(&mut self, nth: usize, id: u32, value: f64) {
+        if let Some(plugin) = self.plugins.get_mut(nth) {
+            plugin.set(id, value);
+        }
     }
 
     pub fn process(&mut self, sound: &mut [[f32; 2]]) {
@@ -714,8 +1021,27 @@ pub mod gain {
     unsafe impl Sync for SyncParams {}
     static PARAMS: SyncParams = SyncParams(ClapPluginParams { count, get_info, get_value, value_to_text: to_text, text_to_value: from_text, flush });
 
+    unsafe extern "C" fn save(plugin: *const ClapPlugin, stream: *const ClapOStream) -> bool {
+        let bytes = unsafe { instance(plugin).gain }.to_le_bytes();
+        unsafe { ((*stream).write)(stream, bytes.as_ptr().cast(), 8) == 8 }
+    }
+    unsafe extern "C" fn load(plugin: *const ClapPlugin, stream: *const ClapIStream) -> bool {
+        let mut bytes = [0u8; 8];
+        let read = unsafe { ((*stream).read)(stream, bytes.as_mut_ptr().cast(), 8) };
+        unsafe { instance(plugin).gain = f64::from_le_bytes(bytes) };
+        read == 8
+    }
+
+    struct SyncState(ClapPluginState);
+    unsafe impl Sync for SyncState {}
+    static STATE: SyncState = SyncState(ClapPluginState { save, load });
+
     unsafe extern "C" fn extension(_: *const ClapPlugin, id: *const c_char) -> *const c_void {
-        if unsafe { CStr::from_ptr(id) } == c"clap.params" { (&PARAMS.0 as *const ClapPluginParams).cast() } else { std::ptr::null() }
+        match unsafe { CStr::from_ptr(id) }.to_bytes() {
+            b"clap.params" => (&PARAMS.0 as *const ClapPluginParams).cast(),
+            b"clap.state" => (&STATE.0 as *const ClapPluginState).cast(),
+            _ => std::ptr::null(),
+        }
     }
 
     fn made() -> ClapPlugin {
@@ -783,8 +1109,19 @@ mod tests {
         let mut sound = vec![[0.8f32, -0.4]; 1200];
         plugin.process(&mut sound);
         assert!(sound.iter().all(|f| (f[0] - 0.4).abs() < 1e-6 && (f[1] + 0.2).abs() < 1e-6));
+        let saved = plugin.save_state().expect("it saves its gain");
+        assert_eq!(saved, 0.5f64.to_le_bytes());
         drop(plugin);
+        let mut again = Plugin::open(file, "test.gain", 48_000.0).unwrap();
+        assert!(again.load_state(&saved));
+        assert_eq!(again.params()[0].value, 0.5, "and takes it back");
+        assert!(again.editor_closed() && again.open_editor("Test").is_err(), "it has no window, and says so");
+        drop(again);
         assert!(Plugin::open(file, "other.id", 48_000.0).is_err());
+        let bytes = [0u8, 1, 2, 250, 251, 252, 253];
+        assert_eq!(base64::encode(&bytes), "AAEC+vv8/Q==");
+        assert_eq!(base64::decode("AAEC+vv8/Q==").as_deref(), Some(&bytes[..]));
+        assert_eq!(base64::decode(&base64::encode(b"ab")).as_deref(), Some(&b"ab"[..]));
 
         let slots = [
             PluginSlot { path: file.to_path_buf(), id: "test.gain".to_owned(), name: "Test Gain".to_owned(), params: vec![Param { id: 7, name: "Gain".to_owned(), min: 0.0, max: 2.0, value: 1.5 }], ..PluginSlot::default() },

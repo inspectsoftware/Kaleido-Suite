@@ -1,4 +1,5 @@
 pub mod beats;
+pub mod editor;
 pub mod export;
 pub mod filters;
 pub mod frei0r;

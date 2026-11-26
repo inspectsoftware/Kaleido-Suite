@@ -202,6 +202,11 @@ impl App {
                     let _ = self.worker.tx.send(suite::SuiteAsk::LoadFilter(ask));
                     self.state.say("Loading the effect…", false);
                 }
+                Action::OpenEditor(place, index) => {
+                    if let Err(why) = self.state.suite.open_editor(place, index) {
+                        self.state.say(why, true);
+                    }
+                }
                 Action::AddPlugin(path, place) => {
                     let _ = self.worker.tx.send(suite::SuiteAsk::LoadPlugin(path, place));
                     self.state.say("Loading the plugin…", false);

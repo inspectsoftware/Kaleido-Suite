@@ -178,6 +178,7 @@ impl InsertSlots {
 /// Every chain hears every block, silent or not, so the tails of echoes and reverbs
 /// play out.
 pub struct Inserts {
+    slots: InsertSlots,
     chains: Vec<(Chain, Option<u16>)>,
     master: Chain,
     pub problems: Vec<String>,
@@ -193,7 +194,34 @@ impl Inserts {
         };
         let chains = slots.chains.iter().map(|c| (made(&c.slots), c.into)).collect();
         let master = made(&slots.master);
-        Inserts { chains, master, problems }
+        Inserts { slots: slots.clone(), chains, master, problems }
+    }
+
+    /// Takes `slots` in place, when they differ from those it was made from only in
+    /// parameter values: the plugins hear the new values and keep playing. Otherwise
+    /// it changes nothing and says so.
+    pub fn update(&mut self, slots: &InsertSlots) -> bool {
+        let same = |a: &[PluginSlot], b: &[PluginSlot]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same_but_values(y));
+        let fits = self.problems.is_empty()
+            && self.slots.chains.len() == slots.chains.len()
+            && self.slots.chains.iter().zip(&slots.chains).all(|(a, b)| a.into == b.into && same(&a.slots, &b.slots))
+            && same(&self.slots.master, &slots.master);
+        if !fits {
+            return false;
+        }
+        let apply = |chain: &mut Chain, old: &[PluginSlot], new: &[PluginSlot]| {
+            for (nth, (o, n)) in old.iter().zip(new).filter(|(o, _)| o.enabled).enumerate() {
+                for changed in o.params.iter().zip(&n.params).filter(|(before, after)| before.value != after.value).map(|(_, after)| after) {
+                    chain.set(nth, changed.id, changed.value);
+                }
+            }
+        };
+        for ((chain, _), (old, new)) in self.chains.iter_mut().zip(self.slots.chains.iter().zip(&slots.chains)) {
+            apply(chain, &old.slots, &new.slots);
+        }
+        apply(&mut self.master, &self.slots.master, &slots.master);
+        self.slots = slots.clone();
+        true
     }
 
     /// The voices' frames from `first` on, as many as `out` holds (at most a block),
@@ -285,5 +313,13 @@ mod tests {
         assert_eq!(out.len(), 1500);
         assert!(out.iter().all(|s| (s[0] - 0.625).abs() < 1e-5), "0.25 × 2 × 0.5 + 0.25 × 0.5 + 0.25: {:?}", out[700]);
         assert!(!InsertSlots::default().any());
+        let mut quieter = slots.clone();
+        quieter.chains[1].slots[0].params[0].value = 0.25;
+        assert!(inserts.update(&quieter), "a changed value is taken in place");
+        let out = inserts.render(&[voice(Some(0)), voice(Some(1)), voice(None)], 1500);
+        assert!((out[700][0] - 0.4375).abs() < 1e-5, "0.25 × 2 × 0.25 + 0.25 × 0.25 + 0.25: {:?}", out[700]);
+        let mut fewer = quieter.clone();
+        fewer.master.push(gain(1.0));
+        assert!(!inserts.update(&fewer), "another plugin needs the chain made again");
     }
 }

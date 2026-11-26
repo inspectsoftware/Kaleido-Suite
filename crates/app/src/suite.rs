@@ -303,7 +303,7 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                             let loaded = describe(&path).and_then(|(format, listed)| {
                                 let (id, name) = listed.into_iter().next().ok_or_else(|| "The file holds no plugins".to_owned())?;
                                 let params = open_plugin(format, &path, &id, 48_000.0)?.params();
-                                Ok(PluginSlot { path, format, id, name, enabled: true, params })
+                                Ok(PluginSlot { path, format, id, name, enabled: true, params, state: None })
                             });
                             let _ = tx_plugin.send(SuiteFound::PluginLoaded(place, loaded));
                             wake_plugin();
@@ -327,6 +327,10 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
 
 /// Applies results from `SuiteWorker` into `State` and schedules preview frames when dirty.
 pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
+    if !s.suite.editors.is_empty() {
+        s.suite.tend_editors(s.t);
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
     let make_tex = |name: &str, (w, h, rgba): Picture| {
         ctx.load_texture(name, ColorImage::from_rgba_unmultiplied([w, h], &rgba), TextureOptions::LINEAR)
     };
@@ -1475,6 +1479,7 @@ fn mixer_panel(ui: &mut Ui, r: Rect, s: &mut State) {
     }
     let installed = s.suite.installed_plugins.get_or_insert_with(|| installed(&plugin_folders())).clone();
     let mut want_plugin = None;
+    let mut want_window = None;
     let doc = &s.suite.project().doc;
     let tracks: Vec<TrackRef> = (0..doc.video.len()).map(|index| TrackRef { kind: TrackKind::Video, index }).chain((0..doc.audio.len()).map(|index| TrackRef { kind: TrackKind::Audio, index })).collect();
     let levels: Vec<f32> = tracks.iter().map(|t| s.suite.level(*t)).collect();
@@ -1525,7 +1530,7 @@ fn mixer_panel(ui: &mut Ui, r: Rect, s: &mut State) {
                 changed = true;
             }
             if effects_open && let Some(effects) = doc.effects_mut(place) {
-                let (edited, add) = effects_rows(ui, place, effects, &installed);
+                let (edited, add) = effects_rows(ui, place, effects, &installed, &mut want_window);
                 changed |= edited;
                 if let Some(path) = add {
                     want_plugin = Some((path, place));
@@ -1555,7 +1560,7 @@ fn mixer_panel(ui: &mut Ui, r: Rect, s: &mut State) {
                 changed = true;
             }
             if effects_open {
-                let (edited, add) = effects_rows(ui, place, &mut bus.effects, &installed);
+                let (edited, add) = effects_rows(ui, place, &mut bus.effects, &installed, &mut want_window);
                 changed |= edited;
                 if let Some(path) = add {
                     want_plugin = Some((path, place));
@@ -1583,7 +1588,7 @@ fn mixer_panel(ui: &mut Ui, r: Rect, s: &mut State) {
         }
         let (label, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
         ui.painter().text(label.left_center(), Align2::LEFT_CENTER, "Master effects", f(12.0), DIM);
-        let (edited, add) = effects_rows(ui, PluginTarget::Master, &mut doc.effects, &installed);
+        let (edited, add) = effects_rows(ui, PluginTarget::Master, &mut doc.effects, &installed, &mut want_window);
         changed |= edited;
         if let Some(path) = add {
             want_plugin = Some((path, PluginTarget::Master));
@@ -1595,6 +1600,9 @@ fn mixer_panel(ui: &mut Ui, r: Rect, s: &mut State) {
     }
     if let Some((path, place)) = want_plugin {
         s.actions.push(Action::AddPlugin(path, place));
+    }
+    if let Some((place, index)) = want_window {
+        s.actions.push(Action::OpenEditor(place, index));
     }
 }
 
@@ -1678,7 +1686,7 @@ fn filter_rows(ui: &mut Ui, filters: &mut Vec<FilterSlot>, installed: &[PathBuf]
 /// The effects at one place in the mix: each switched on or off, taken out, its
 /// settings shown by a click on its name; and the PC's CLAP plugins to add one from.
 /// Whether any changed, and the plugin file picked to add.
-fn effects_rows(ui: &mut Ui, place: PluginTarget, effects: &mut Vec<PluginSlot>, installed: &[PathBuf]) -> (bool, Option<PathBuf>) {
+fn effects_rows(ui: &mut Ui, place: PluginTarget, effects: &mut Vec<PluginSlot>, installed: &[PathBuf], opened: &mut Option<(PluginTarget, usize)>) -> (bool, Option<PathBuf>) {
     let mut changed = false;
     let mut gone = None;
     for (i, slot) in effects.iter_mut().enumerate() {
@@ -1694,6 +1702,9 @@ fn effects_rows(ui: &mut Ui, place: PluginTarget, effects: &mut Vec<PluginSlot>,
         parts.left(6.0);
         if icon_button(ui, parts.right(26.0), ("fx-remove", place, i), ico::CLOSE).on_hover_text("Take the effect out").clicked() {
             gone = Some(i);
+        }
+        if button(ui, parts.right(52.0).shrink2(vec2(0.0, 2.0)), ("fx-window", place, i), "", "Open", false, Kind::Ghost).on_hover_text("Its own window; what you change there is kept").clicked() {
+            *opened = Some((place, i));
         }
         let name_r = parts.left(parts.0.width());
         let label = format!("{}  ·  {}  ·  {} settings", slot.name, slot.format.name(), slot.params.len());

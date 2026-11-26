@@ -4,6 +4,7 @@
 use kaleido_engine::{Codec, RateControl};
 use kaleido_suite_media::{
     filters::FilterSlot,
+    plugins::{Effect, open as open_plugin},
     retime::Retime,
     export::{AudioClipSpec, ExportConfig, ExportFormat, Speed, TextClipSpec, TimelineSpec, VideoClipSpec},
     fx::{ColorGrade, Effects, SourceColour, TextOverlay, Tone, Transform},
@@ -314,7 +315,7 @@ pub struct History {
 
 const UNDO_STEPS: usize = 200;
 const PROJECT_FORMAT: &str = "kaleido-suite-project";
-const PROJECT_VERSION: u64 = 24;
+const PROJECT_VERSION: u64 = 25;
 
 /// One project: its media bin, timeline, playhead and export settings, in a tab of its
 /// own and kept in a file of its own.
@@ -1318,6 +1319,19 @@ pub enum Tool {
     Slide { before: Option<(Selection, Span)>, after: Option<(Selection, Span)> },
 }
 
+/// An audio plugin showing its own window: a copy of the plugin at `index` in `place`
+/// of project `project`, whose settings are read back into that slot as they change
+/// and whose state is kept there when the window closes.
+pub struct PluginEditor {
+    pub project: usize,
+    pub sequence: u64,
+    pub place: PluginTarget,
+    pub index: usize,
+    pub path: PathBuf,
+    pub effect: Box<dyn Effect>,
+    pub checked: f64,
+}
+
 /// A video effect to load for clip `clip`: effect `id` (empty for the first) of the
 /// plugin file at `path`, in place of the clip's effect `replace` or after the others.
 #[derive(Clone, Debug, PartialEq)]
@@ -1372,6 +1386,8 @@ pub struct SuiteState {
     pub installed_plugins: Option<Vec<PathBuf>>,
     /// The video effect plugin files found on the PC, looked for when first needed.
     pub installed_filters: Option<Vec<PathBuf>>,
+    /// Audio plugins showing their own windows.
+    pub editors: Vec<PluginEditor>,
     /// The clip whose key and matte the preview shows in grey.
     pub matte_shown: Option<u64>,
     /// The colour node the inspector shows: 0 for the clip's own grade, then its nodes.
@@ -1429,6 +1445,7 @@ impl SuiteState {
             matte_shown: None,
             installed_plugins: None,
             installed_filters: None,
+            editors: Vec::new(),
             renaming: None,
             projects_list: None,
             export_open: false,
@@ -1917,6 +1934,58 @@ impl SuiteState {
         found
     }
 
+    /// Opens the window of the plugin at `index` in `place` of the open sequence, with
+    /// the slot's state and settings.
+    pub fn open_editor(&mut self, place: PluginTarget, index: usize) -> Result<(), String> {
+        let (project, sequence) = (self.active_project, self.project().sequence);
+        if self.editors.iter().any(|e| (e.project, e.sequence, e.place, e.index) == (project, sequence, place, index)) {
+            return Ok(());
+        }
+        let slot = self.project_mut().doc.effects_mut(place).and_then(|e| e.get(index)).cloned().ok_or("That effect is gone")?;
+        let mut effect = open_plugin(slot.format, &slot.path, &slot.id, 48_000.0)?;
+        if let Some(state) = &slot.state {
+            effect.load_state(state);
+        }
+        slot.params.iter().for_each(|p| effect.set(p.id, p.value));
+        effect.open_editor(&format!("{} — Kaleido Suite", slot.name))?;
+        self.editors.push(PluginEditor { project, sequence, place, index, path: slot.path, effect, checked: 0.0 });
+        Ok(())
+    }
+
+    /// Lets the plugin windows run, copies changed settings back into their slots a few
+    /// times a second, and keeps the state of those their users closed.
+    pub fn tend_editors(&mut self, now: f64) {
+        let mut changed = false;
+        let mut open = std::mem::take(&mut self.editors);
+        open.retain_mut(|editor| {
+            editor.effect.idle();
+            let closed = editor.effect.editor_closed();
+            let due = closed || now - editor.checked >= 0.25;
+            if !due {
+                return true;
+            }
+            editor.checked = now;
+            let Some(proj) = self.projects.get_mut(editor.project).filter(|p| p.sequence == editor.sequence) else { return false };
+            let Some(slot) = proj.doc.effects_mut(editor.place).and_then(|e| e.get_mut(editor.index)).filter(|s| s.path == editor.path) else { return false };
+            for now in editor.effect.params() {
+                if let Some(p) = slot.params.iter_mut().find(|p| p.id == now.id && (p.value - now.value).abs() > 1e-9) {
+                    p.value = now.value;
+                    changed = true;
+                }
+            }
+            if closed {
+                slot.state = editor.effect.save_state();
+                editor.effect.close_editor();
+                changed = true;
+            }
+            !closed
+        });
+        self.editors = open;
+        if changed {
+            self.mark_dirty();
+        }
+    }
+
     /// Puts a loaded video effect on clip `id`, wherever that clip is: in place of
     /// its effect `replace`, or after the others.
     pub fn add_filter(&mut self, id: u64, slot: FilterSlot, replace: Option<usize>) -> bool {
@@ -2279,6 +2348,45 @@ mod tests {
     }
 
     #[test]
+    fn a_plugin_window_s_changes_are_kept_in_its_slot() {
+        struct Turned {
+            gain: f64,
+            closed: bool,
+        }
+        impl kaleido_suite_media::plugins::Effect for Turned {
+            fn params(&self) -> Vec<kaleido_suite_media::plugins::Param> {
+                vec![kaleido_suite_media::plugins::Param { id: 7, name: "Gain".to_owned(), min: 0.0, max: 2.0, value: self.gain }]
+            }
+            fn set(&mut self, _: u32, value: f64) {
+                self.gain = value;
+            }
+            fn process(&mut self, _: &mut [[f32; 2]]) {}
+            fn reset(&mut self) {}
+            fn save_state(&mut self) -> Option<Vec<u8>> {
+                Some(self.gain.to_le_bytes().to_vec())
+            }
+            fn editor_closed(&self) -> bool {
+                self.closed
+            }
+        }
+        let mut st = state();
+        let path = PathBuf::from("comp.clap");
+        let slot = kaleido_suite_media::plugins::PluginSlot { path: path.clone(), name: "Comp".to_owned(), params: vec![kaleido_suite_media::plugins::Param { id: 7, name: "Gain".to_owned(), min: 0.0, max: 2.0, value: 1.0 }], ..Default::default() };
+        st.project_mut().doc.effects.push(slot);
+        let sequence = st.project().sequence;
+        st.editors.push(PluginEditor { project: 0, sequence, place: PluginTarget::Master, index: 0, path, effect: Box::new(Turned { gain: 1.5, closed: false }), checked: 0.0 });
+        st.tend_editors(1.0);
+        assert_eq!(st.project().doc.effects[0].params[0].value, 1.5, "a turned knob is read back");
+        assert_eq!(st.editors.len(), 1);
+        st.editors[0].effect = Box::new(Turned { gain: 0.5, closed: true });
+        st.tend_editors(1.1);
+        let kept = &st.project().doc.effects[0];
+        assert_eq!((kept.params[0].value, kept.state.clone()), (0.5, Some(0.5f64.to_le_bytes().to_vec())), "closing keeps its state");
+        assert!(st.editors.is_empty());
+        assert!(st.open_editor(PluginTarget::Master, 5).is_err(), "no such effect");
+    }
+
+    #[test]
     fn a_loaded_video_effect_lands_on_its_clip_and_reaches_the_renderer() {
         let mut st = state();
         let a = st.add_media(PathBuf::from("a.mp4"), Some(4.0), (1920, 1080), 25.0, true);
@@ -2584,7 +2692,7 @@ mod tests {
         assert_eq!(project.doc.video[0].clips[0].id, 2);
         assert_eq!(project.doc.audio.iter().map(|t| t.clips.len()).collect::<Vec<_>>(), [1, 1], "overlapping sounds get a track each");
         assert!(project.save(&folder).unwrap(), "it is written again in the new form");
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 24"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 25"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

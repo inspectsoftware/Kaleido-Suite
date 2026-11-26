@@ -234,7 +234,7 @@ impl TimelineSpec {
         self.duration().to_bits().hash(&mut h);
         let chains = self.chains.iter().flat_map(|c| c.slots.iter().map(move |s| (s, c.into)));
         for (slot, into) in self.effects.iter().map(|s| (s, None)).chain(chains).filter(|(s, _)| s.enabled) {
-            (&slot.path, &slot.id, into).hash(&mut h);
+            (&slot.path, &slot.id, into, &slot.state).hash(&mut h);
             slot.params.iter().for_each(|p| (p.id, p.value.to_bits()).hash(&mut h));
         }
         for v in &self.video_clips {

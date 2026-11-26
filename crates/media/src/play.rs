@@ -125,6 +125,10 @@ struct Effects {
 
 impl Effects {
     fn set(&mut self, slots: InsertSlots) {
+        if slots != self.slots && self.inserts.as_mut().is_some_and(|inserts| inserts.update(&slots)) {
+            self.slots = slots;
+            return;
+        }
         if slots != self.slots {
             self.inserts = slots.any().then(|| Inserts::build(&slots, f64::from(RATE)));
             self.slots = slots;
