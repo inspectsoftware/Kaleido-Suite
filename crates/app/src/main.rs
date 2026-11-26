@@ -597,6 +597,25 @@ mod shots {
         assert_eq!(harness.state().suite.compare, suite_state::Compare::Off, "clicking the compared still stops comparing");
         let spec = harness.state().suite.project().to_timeline_spec();
         assert!(suite_state::ungraded(spec).video_clips.iter().all(|c| c.grade.saturation == 0.0));
+
+        harness.key_press_modifiers(Modifiers::SHIFT, Key::Num2);
+        harness.run_steps(2);
+        harness.get_by_label("Sepia").click();
+        harness.run_steps(2);
+        assert!(harness.state().suite.project().doc.video[0].clips[1].effects.sepia, "a click in the library gives the chosen clip the effect");
+        harness.get_by_label("Keep the clip's effects").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.presets.len(), 1);
+        harness.state_mut().suite.project_mut().select(doc::Selection::Video(first));
+        harness.run_steps(2);
+        harness.get_by_label("Node board").click();
+        harness.run_steps(2);
+        harness.get_by_label("Composite this clip with nodes").click();
+        harness.run_steps(2);
+        assert!(harness.state().suite.project().doc.video[0].clips[0].graph.is_some(), "the board makes the clip's graph");
+        harness.get_by_label("Timeline").click();
+        harness.run_steps(2);
+        assert!(!harness.state().suite.board_open);
         harness.key_press_modifiers(Modifiers::SHIFT, Key::Num4);
         harness.run_steps(2);
         assert_eq!(harness.state().page, state::Page::Studio);

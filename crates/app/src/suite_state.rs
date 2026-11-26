@@ -8,7 +8,8 @@ use kaleido_suite_media::{
     plugins::{Effect, open as open_plugin},
     retime::Retime,
     export::{AudioClipSpec, ExportConfig, ExportFormat, Speed, TextClipSpec, TimelineSpec, VideoClipSpec},
-    fx::{ColorGrade, Effects, Node, SourceColour, TextOverlay, Tone, Transform, load_photo},
+    fx::{ColorGrade, Effects, FILTERS, Keyer, Node, SourceColour, TextMotion, TextOverlay, Tone, Transform, Window, load_photo},
+    motion::TransitionKind,
 };
 use crate::doc::*;
 use serde::{Deserialize, Serialize};
@@ -63,6 +64,96 @@ impl GradeCopy {
     pub fn changes(&self) -> bool {
         *self != GradeCopy { grade: ColorGrade::default(), tone: Tone::default(), lut: None, lut_strength: self.lut_strength, nodes: Vec::new() }
     }
+}
+
+/// A clip's effects kept under a name, to give to other clips.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EffectPreset {
+    pub name: String,
+    #[serde(default)]
+    pub effects: Effects,
+    #[serde(default)]
+    pub filters: Vec<FilterSlot>,
+    #[serde(default)]
+    pub keyer: Option<Keyer>,
+    #[serde(default)]
+    pub matte: Option<Window>,
+    #[serde(default)]
+    pub transition: Option<Transition>,
+}
+
+/// The presets kept in `file`, or none when it cannot be read.
+pub fn read_presets(file: &Path) -> Vec<EffectPreset> {
+    std::fs::read_to_string(file).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+}
+
+/// Something from the FX page's library to give clips.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Treatment {
+    Look(usize),
+    Grayscale,
+    Sepia,
+    Vignette,
+    Blur,
+    Sharpen,
+    Denoise,
+    DenoiseOverTime,
+    FadeIn,
+    FadeOut,
+    Cutout,
+    Transition(TransitionKind),
+    Motion(TextMotion),
+    Plugin(PathBuf),
+    Preset(usize),
+}
+
+impl Treatment {
+    pub const EFFECTS: [Treatment; 10] = [
+        Treatment::Grayscale,
+        Treatment::Sepia,
+        Treatment::Vignette,
+        Treatment::Blur,
+        Treatment::Sharpen,
+        Treatment::Denoise,
+        Treatment::DenoiseOverTime,
+        Treatment::FadeIn,
+        Treatment::FadeOut,
+        Treatment::Cutout,
+    ];
+
+    pub fn name(&self, presets: &[EffectPreset]) -> String {
+        let name = match self {
+            Treatment::Look(i) => match FILTERS.get(*i) {
+                Some(("None", ..)) => "No look",
+                Some(look) => look.0,
+                None => "",
+            },
+            Treatment::Grayscale => "Grayscale",
+            Treatment::Sepia => "Sepia",
+            Treatment::Vignette => "Vignette",
+            Treatment::Blur => "Blur",
+            Treatment::Sharpen => "Sharpen",
+            Treatment::Denoise => "Noise reduction",
+            Treatment::DenoiseOverTime => "Noise reduction over time",
+            Treatment::FadeIn => "Fade in",
+            Treatment::FadeOut => "Fade out",
+            Treatment::Cutout => "Remove the background",
+            Treatment::Transition(kind) => kind.name(),
+            Treatment::Motion(motion) => motion.name(),
+            Treatment::Plugin(path) => return path.file_stem().map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
+            Treatment::Preset(i) => return presets.get(*i).map_or_else(String::new, |p| p.name.clone()),
+        };
+        name.to_owned()
+    }
+}
+
+/// What giving clips a treatment came to: how many took it, the plugin effects to load
+/// onto clips, and whether background removal needs its model.
+#[derive(Default, Debug)]
+pub struct Treated {
+    pub clips: usize,
+    pub filters: Vec<(u64, PathBuf)>,
+    pub cutout: bool,
 }
 
 /// `spec` with every clip's grade, tables and nodes left out, its source colour kept.
@@ -1560,6 +1651,13 @@ pub struct SuiteState {
     pub shown: Option<(usize, usize, Vec<u8>)>,
     /// The grade copied to paste onto other clips.
     pub copied_grade: Option<GradeCopy>,
+    /// The effect presets, and the file they are kept in.
+    pub presets: Vec<EffectPreset>,
+    pub presets_file: Option<PathBuf>,
+    /// What is being dragged from the library onto a clip.
+    pub treating: Option<Treatment>,
+    /// Whether the FX page shows the node board where the timeline was.
+    pub board_open: bool,
     /// Current rendered preview frame texture + generation counter to trigger re-render.
     pub preview: Option<eframe::egui::TextureHandle>,
     pub preview_dirty: bool,
@@ -1613,6 +1711,10 @@ impl SuiteState {
             before: None,
             shown: None,
             copied_grade: None,
+            presets: Vec::new(),
+            presets_file: None,
+            treating: None,
+            board_open: false,
             preview: None,
             preview_dirty: true,
             preview_exact: true,
@@ -1693,6 +1795,94 @@ impl SuiteState {
         let active = if self.active_project > idx || self.active_project >= self.projects.len() { self.active_project.saturating_sub(1) } else { self.active_project };
         self.show_project(active.min(self.projects.len() - 1));
         Some(closed)
+    }
+
+    /// Gives `targets` the library's `item`, and says what that came to.
+    pub fn treat(&mut self, item: &Treatment, targets: &[Selection]) -> Treated {
+        let presets = self.presets.clone();
+        let proj = self.project_mut();
+        let mut treated = Treated::default();
+        for sel in targets {
+            match (sel, item) {
+                (Selection::Text(id), Treatment::Motion(motion)) => {
+                    if let Some(tc) = proj.doc.text_clip_mut(*id) {
+                        tc.overlay.motion_in = *motion;
+                        treated.clips += 1;
+                    }
+                }
+                (Selection::Video(id), _) => {
+                    let Some(clip) = proj.doc.video_clip_mut(*id) else { continue };
+                    match item {
+                        Treatment::Look(i) => {
+                            let Some((_, grade, grey, sepia, vignette)) = FILTERS.get(*i) else { continue };
+                            clip.grade = *grade;
+                            (clip.effects.grayscale, clip.effects.sepia, clip.effects.vignette) = (*grey, *sepia, *vignette);
+                        }
+                        Treatment::Grayscale => clip.effects.grayscale = true,
+                        Treatment::Sepia => clip.effects.sepia = true,
+                        Treatment::Vignette => clip.effects.vignette = clip.effects.vignette.max(0.5),
+                        Treatment::Blur => clip.effects.blur = clip.effects.blur.max(3.0),
+                        Treatment::Sharpen => clip.effects.sharpen = clip.effects.sharpen.max(0.5),
+                        Treatment::Denoise => clip.effects.denoise = clip.effects.denoise.max(0.5),
+                        Treatment::DenoiseOverTime if clip.is_photo => continue,
+                        Treatment::DenoiseOverTime => clip.effects.denoise_time = clip.effects.denoise_time.max(0.5),
+                        Treatment::FadeIn => clip.effects.fade_in = clip.effects.fade_in.max(0.5),
+                        Treatment::FadeOut => clip.effects.fade_out = clip.effects.fade_out.max(0.5),
+                        Treatment::Cutout => {
+                            clip.cutout = true;
+                            treated.cutout = true;
+                        }
+                        Treatment::Transition(kind) => clip.transition = Some(Transition { kind: *kind, len: clip.transition.map_or(SECOND / 2, |t| t.len) }),
+                        Treatment::Plugin(path) => treated.filters.push((clip.id, path.clone())),
+                        Treatment::Preset(i) => {
+                            let Some(preset) = presets.get(*i) else { continue };
+                            clip.effects = preset.effects;
+                            clip.filters = preset.filters.clone();
+                            clip.keyer = preset.keyer.or(clip.keyer);
+                            clip.matte = preset.matte.or(clip.matte);
+                            clip.transition = preset.transition.or(clip.transition);
+                        }
+                        Treatment::Motion(_) => continue,
+                    }
+                    treated.clips += 1;
+                }
+                _ => {}
+            }
+        }
+        if treated.clips > 0 {
+            self.mark_dirty();
+        }
+        treated
+    }
+
+    /// Keeps the selected video clip's effects as a preset, and gives its name.
+    pub fn save_preset(&mut self) -> Option<String> {
+        let Some(Selection::Video(id)) = self.project().selected() else { return None };
+        let clip = self.project().doc.video_clips().find(|c| c.id == id)?;
+        let base = format!("{} effects", clip.name.rsplit_once('.').map_or(clip.name.as_str(), |(stem, _)| stem));
+        let name = (1..).map(|n| if n == 1 { base.clone() } else { format!("{base} {n}") }).find(|n| !self.presets.iter().any(|p| &p.name == n))?;
+        let preset = EffectPreset { name: name.clone(), effects: clip.effects, filters: clip.filters.clone(), keyer: clip.keyer, matte: clip.matte, transition: clip.transition };
+        self.presets.push(preset);
+        self.write_presets();
+        Some(name)
+    }
+
+    pub fn remove_preset(&mut self, index: usize) {
+        if index < self.presets.len() {
+            self.presets.remove(index);
+            self.write_presets();
+        }
+    }
+
+    fn write_presets(&self) {
+        if let Some(file) = &self.presets_file
+            && let Ok(text) = serde_json::to_string_pretty(&self.presets)
+        {
+            if let Some(folder) = file.parent() {
+                let _ = std::fs::create_dir_all(folder);
+            }
+            let _ = std::fs::write(file, text);
+        }
     }
 
     /// Copies the selected video clip's grade, and says whether there was one.
@@ -2280,6 +2470,24 @@ impl SuiteState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_library_treats_the_clips_it_is_given_and_keeps_presets() {
+        let mut suite = SuiteState::new(PathBuf::new());
+        let asset = suite.add_media(PathBuf::from("a.mp4"), Some(4.0), (1920, 1080), 30.0, true);
+        suite.add_asset_to_timeline(asset, None);
+        let clip = suite.project().doc.video[0].clips[0].id;
+        let picked = [Selection::Video(clip)];
+        assert_eq!(suite.treat(&Treatment::Blur, &picked).clips, 1);
+        let treated = suite.treat(&Treatment::Plugin(PathBuf::from("glow.ofx")), &picked);
+        assert_eq!(treated.filters, [(clip, PathBuf::from("glow.ofx"))], "a plugin effect is loaded onto the clip afterwards");
+        assert_eq!(suite.treat(&Treatment::Motion(TextMotion::Rise), &picked).clips, 0, "a text motion is for text clips");
+        suite.project_mut().select(Selection::Video(clip));
+        assert_eq!(suite.save_preset().as_deref(), Some("a effects"));
+        suite.project_mut().doc.video_clip_mut(clip).unwrap().effects = Effects::default();
+        suite.treat(&Treatment::Preset(0), &picked);
+        assert_eq!(suite.project().doc.video[0].clips[0].effects.blur, 3.0, "the preset gives back the blur");
+    }
     use kaleido_suite_media::fx::Background;
 
     fn s(secs: f64) -> Ticks {

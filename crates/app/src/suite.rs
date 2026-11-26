@@ -6,7 +6,7 @@ use crate::{
     doc::{Aspect, Clip, Doc, PluginTarget, Edge, MediaKind, Pace, SECOND, Transition, paced_drag, timecode, Selection, Span, Ticks, TrackKind, TrackRef, secs, snap_near, ticks},
     kit::*,
     state::{Action, Page, State},
-    suite_state::{BitratePreset, Compare, Drag, FilterAsk, GradeCopy, SourceView, ungraded, Tool, TrackRequest, FORMATS, FRAME_RATES, InspectorTab, JobState, PRESETS, RESOLUTIONS, SuiteState, free_path, saved_projects},
+    suite_state::{BitratePreset, Compare, Drag, FilterAsk, GradeCopy, SourceView, Treated, Treatment, ungraded, Tool, TrackRequest, FORMATS, FRAME_RATES, InspectorTab, JobState, PRESETS, RESOLUTIONS, SuiteState, free_path, saved_projects},
     win,
 };
 use eframe::egui::*;
@@ -718,10 +718,17 @@ pub fn show(ui: &mut Ui, area: Rect, s: &mut State) {
             clip_strip(ui, panes.bottom, s);
         }
         Page::Fx => {
-            let panes = panes(ui, work, s, None, (work.width() * 0.3).clamp(320.0, 440.0), (work.height() * 0.34).clamp(200.0, 265.0));
+            let panes = panes(ui, work, s, Some((work.width() * 0.17).clamp(210.0, 280.0)), (work.width() * 0.25).clamp(300.0, 380.0), (work.height() * 0.34).clamp(200.0, 265.0));
+            if let Some(left) = panes.left {
+                effects_library(ui, left, s);
+            }
             preview_panel(ui, panes.centre, s);
-            inspector_panel(ui, panes.right, s, &[InspectorTab::Effects, InspectorTab::Graph], false);
-            timeline_panel(ui, panes.bottom, s);
+            inspector_panel(ui, panes.right, s, &[InspectorTab::Effects, InspectorTab::Layer, InspectorTab::Graph], false);
+            if s.suite.board_open {
+                node_board(ui, panes.bottom, s);
+            } else {
+                timeline_panel(ui, panes.bottom, s);
+            }
         }
         Page::Focus => {
             let panes = panes(ui, work, s, None, (work.width() * 0.26).clamp(300.0, 380.0), 132.0);
@@ -742,6 +749,20 @@ pub fn show(ui: &mut Ui, area: Rect, s: &mut State) {
         }
         if !ui.input(|i| i.pointer.primary_down()) {
             s.suite.dragging_asset = None;
+        }
+    }
+
+    if let Some(item) = &s.suite.treating {
+        if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+            let label = item.name(&s.suite.presets);
+            let w = (text_w(ui, &label, sb(12.0)) + 24.0).min(240.0);
+            let ghost = Rect::from_min_size(pos + vec2(12.0, 12.0), vec2(w, 28.0));
+            let layer = ui.ctx().layer_painter(LayerId::new(Order::Tooltip, ui.scope_id().with("suite-treat-ghost")));
+            layer.rect(ghost, R, RAISED, Stroke::new(1.0, LIT), StrokeKind::Inside);
+            layer.text(ghost.center(), Align2::CENTER_CENTER, elide(ui, &label, sb(12.0), w - 16.0), sb(12.0), TEXT);
+        }
+        if !ui.input(|i| i.pointer.primary_down()) {
+            s.suite.treating = None;
         }
     }
 
@@ -924,6 +945,122 @@ fn grade_buttons(ui: &mut Ui, r: Rect, s: &mut State) {
         } else {
             s.say("Pick a video or photo clip to copy its grade", true);
         }
+    }
+}
+
+/// Queues what a treatment needs done after it: plugin effects to load, and the
+/// background removal model. Says how many clips took it.
+fn follow_treatment(actions: &mut Vec<Action>, treated: Treated) -> usize {
+    for (clip, path) in treated.filters {
+        actions.push(Action::AddFilter(FilterAsk { clip, path, id: String::new(), replace: None }));
+    }
+    if treated.cutout {
+        actions.push(Action::GetCutoutModel);
+    }
+    treated.clips
+}
+
+fn apply_treatment(s: &mut State, item: &Treatment, targets: &[Selection]) {
+    let treated = s.suite.treat(item, targets);
+    if follow_treatment(&mut s.actions, treated) == 0 {
+        let what = if matches!(item, Treatment::Motion(_)) { "text clips" } else { "video or photo clips" };
+        s.say(format!("Pick {what} on the timeline first, or drag it onto one"), true);
+    }
+}
+
+/// The FX page's library: every look, effect, transition, text motion, plugin effect
+/// and preset, given to the chosen clips by a click or to one clip by a drag.
+fn effects_library(ui: &mut Ui, r: Rect, s: &mut State) {
+    let inner = tile(ui, r, "Library", "", false);
+    let installed = s.suite.installed_filters.get_or_insert_with(|| installed_filters(&filter_folders())).clone();
+    let sections: [(&str, Vec<Treatment>); 6] = [
+        ("Presets", (0..s.suite.presets.len()).map(Treatment::Preset).collect()),
+        ("Looks", (0..FILTERS.len()).map(Treatment::Look).collect()),
+        ("Effects", Treatment::EFFECTS.to_vec()),
+        ("Transitions", TransitionKind::ALL.map(Treatment::Transition).to_vec()),
+        ("Text motion", TextMotion::ALL.into_iter().filter(|m| *m != TextMotion::None).map(Treatment::Motion).collect()),
+        ("Plugin effects", installed.into_iter().map(Treatment::Plugin).collect()),
+    ];
+    let mut picked = None;
+    let mut dragged = None;
+    let mut save = false;
+    let mut forget = None;
+    let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
+    child.spacing_mut().item_spacing.y = 2.0;
+    let presets = &s.suite.presets;
+    let faded = ScrollArea::vertical().id_salt("suite-library").auto_shrink(false).show(&mut child, |ui| {
+        ui.set_max_width((inner.width() - 10.0).max(120.0));
+        for (heading, items) in &sections {
+            ui.add_space(4.0);
+            let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+            ui.painter().text(head.left_center(), Align2::LEFT_CENTER, heading.to_uppercase(), sb(10.5), FAINT);
+            for item in items {
+                let name = item.name(presets);
+                let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click_and_drag());
+                if resp.hovered() || resp.dragged() {
+                    ui.painter().rect_filled(row, R - 2.0, RAISED);
+                }
+                resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &name));
+                ui.painter().text(row.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, elide(ui, &name, f(12.5), row.width() - 44.0), f(12.5), TEXT);
+                let forgetting = matches!(item, Treatment::Preset(_)) && resp.hovered() && icon_button(ui, Rect::from_min_size(pos2(row.right() - 30.0, row.top()), vec2(28.0, 28.0)), ("lib-forget", name.as_str()), ico::CLOSE).on_hover_text("Forget this preset").clicked();
+                if forgetting && let Treatment::Preset(i) = item {
+                    forget = Some(*i);
+                } else if resp.clicked() {
+                    picked = Some(item.clone());
+                }
+                if resp.drag_started() {
+                    dragged = Some(item.clone());
+                }
+            }
+            if items.is_empty() {
+                let none = if *heading == "Presets" { "None yet" } else { "None found on this PC" };
+                let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+                ui.painter().text(row.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, none, f(12.0), FAINT);
+            }
+            if *heading == "Presets" {
+                let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+                save = button(ui, row, "lib-save-preset", ico::PLUS, "Keep the clip's effects", false, Kind::Ghost).on_hover_text("Keep the selected clip's effects, plugin effects, key and mask as a preset").clicked();
+            }
+        }
+    });
+    fade_scroll(child.painter(), &faded, PANEL);
+    if let Some(item) = picked {
+        let targets = s.suite.project().selection.clone();
+        apply_treatment(s, &item, &targets);
+    }
+    if dragged.is_some() {
+        s.suite.treating = dragged;
+    }
+    if save {
+        match s.suite.save_preset() {
+            Some(name) => s.say(format!("Preset \u{201c}{name}\u{201d} kept"), false),
+            None => s.say("Pick a video or photo clip to keep its effects", true),
+        }
+    }
+    if let Some(i) = forget {
+        s.suite.remove_preset(i);
+    }
+}
+
+/// The selected clip's node board, as wide as the timeline it takes the place of.
+fn node_board(ui: &mut Ui, r: Rect, s: &mut State) {
+    let selected = match s.suite.project().selected() {
+        Some(Selection::Video(id)) => s.suite.project().doc.video_clips().find(|c| c.id == id).map(|c| (id, c.name.clone())),
+        _ => None,
+    };
+    let inner = tile(ui, r, "Node board", selected.as_ref().map_or("", |(_, name)| name.as_str()), false);
+    let Some((id, _)) = selected else {
+        ui.painter().text(inner.center(), Align2::CENTER_CENTER, "Pick a video or photo clip to composite it with nodes", f(12.5), FAINT);
+        return;
+    };
+    let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
+    let Some(clip) = s.suite.project_mut().doc.video_clip_mut(id) else { return };
+    let (edited, media) = graph_rows(&mut child, id, &mut clip.graph, Some((inner.height() - 72.0).max(120.0)), false);
+    if edited {
+        s.suite.mark_dirty();
+    }
+    if media {
+        s.actions.push(Action::AddGraphMedia(id));
     }
 }
 
@@ -1635,7 +1772,7 @@ fn preview_panel(ui: &mut Ui, r: Rect, s: &mut State) {
         s.suite.mixer_open = false;
         s.suite.mark_dirty();
     }
-    if s.page != Page::Spectrum && icon_button(ui, row.right(34.0), "suite-mixer", ico::SOUND).on_hover_text("Mixer: track levels, buses and the master").clicked() {
+    if !matches!(s.page, Page::Spectrum | Page::Fx) && icon_button(ui, row.right(34.0), "suite-mixer", ico::SOUND).on_hover_text("Mixer: track levels, buses and the master").clicked() {
         s.suite.mixer_open ^= true;
         s.suite.scopes_open = false;
     }
@@ -1645,6 +1782,13 @@ fn preview_panel(ui: &mut Ui, r: Rect, s: &mut State) {
     row.right(6.0);
     if s.page == Page::Spectrum {
         return compare_controls(ui, &mut row, s);
+    }
+    if s.page == Page::Fx {
+        let label = if s.suite.board_open { "Timeline" } else { "Node board" };
+        if button(ui, row.right(button_w(ui, "", label, false)), "suite-board", "", label, false, Kind::Plain).on_hover_text("Show the selected clip's node board where the timeline is, or the timeline again").clicked() {
+            s.suite.board_open ^= true;
+        }
+        row.right(6.0);
     }
     let canvas = s.suite.project().doc.canvas;
     let backgrounds = [Background::Black, Background::White, Background::Blur];
@@ -1939,7 +2083,7 @@ fn node_ports(node: &GraphNode, origin: Pos2) -> (Vec<Pos2>, Pos2) {
 /// dragging from an output (on the right) to an input (on the left), an input let go by
 /// a click on it; the picked node's settings below, a node to add, and which node is
 /// the output. Whether the graph changed, and whether a media file is wanted.
-fn graph_rows(ui: &mut Ui, clip: u64, graph: &mut Option<Graph>) -> (bool, bool) {
+fn graph_rows(ui: &mut Ui, clip: u64, graph: &mut Option<Graph>, board_h: Option<f32>, settings: bool) -> (bool, bool) {
     let Some(g) = graph else {
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
         if button(ui, row, "gr-make", ico::PLUS, "Composite this clip with nodes", false, Kind::Plain).on_hover_text("A graph of nodes whose output becomes the clip's picture").clicked() {
@@ -1950,97 +2094,99 @@ fn graph_rows(ui: &mut Ui, clip: u64, graph: &mut Option<Graph>) -> (bool, bool)
     };
     let mut changed = false;
     let mut want_media = false;
-    let picked_id = ui.scope_id().with(("gr-picked", clip));
-    let wire_id = ui.scope_id().with(("gr-wire", clip));
+    let picked_id = Id::unique(("gr-picked", clip));
+    let wire_id = Id::unique(("gr-wire", clip));
     let mut picked = ui.data(|d| d.get_temp::<u32>(picked_id)).unwrap_or(g.output);
-    let (board, _) = ui.allocate_exact_size(vec2(ui.available_width(), 260.0), Sense::hover());
-    card(ui, board, SUNK);
-    let origin = board.min;
-    let pointer = ui.input(|i| i.pointer.interact_pos());
-    for node in &g.nodes {
-        let (inputs, _) = node_ports(node, origin);
-        for (port, from) in inputs.iter().zip(&node.inputs) {
-            if let Some(source) = from.and_then(|f| g.node(f)) {
-                let (_, out) = node_ports(source, origin);
-                let bend = vec2(((port.x - out.x).abs() * 0.5).max(20.0), 0.0);
-                let curve = eframe::egui::epaint::CubicBezierShape::from_points_stroke([out, out + bend, *port - bend, *port], false, Color32::TRANSPARENT, Stroke::new(1.5, DIM));
-                ui.painter().add(curve);
-            }
-        }
-    }
-    let mut moved: Option<(u32, Vec2)> = None;
-    let mut wire_from: Option<u32> = ui.data(|d| d.get_temp::<u32>(wire_id));
-    let mut connect: Option<(u32, u32, usize)> = None;
-    let mut cut: Option<(u32, usize)> = None;
-    for node in &g.nodes {
-        let rect = Rect::from_min_size(origin + vec2(node.pos[0], node.pos[1]), NODE_SIZE);
-        let body = ui.interact(rect, ui.scope_id().with(("gr-node", clip, node.id)), Sense::click_and_drag());
-        if body.clicked() || body.drag_started() {
-            picked = node.id;
-        }
-        if body.dragged() {
-            moved = Some((node.id, body.drag_delta()));
-        }
-        let fill = if node.id == picked { LIFTED } else { RAISED };
-        card(ui, rect, fill);
-        if node.id == g.output {
-            outline(ui.painter(), rect, R, 1.5, ACCENT);
-        }
-        ui.painter().text(rect.center(), Align2::CENTER_CENTER, node.kind.name(), sb(11.5), TEXT);
-        let (inputs, out) = node_ports(node, origin);
-        for (i, port) in inputs.iter().enumerate() {
-            ui.painter().circle_filled(*port, 4.5, if node.inputs.get(i).copied().flatten().is_some() { TEXT } else { FAINT });
-            let hit = ui.interact(Rect::from_center_size(*port, vec2(12.0, 12.0)), ui.scope_id().with(("gr-in", clip, node.id, i)), Sense::click());
-            if hit.clicked() {
-                cut = Some((node.id, i));
-            }
-        }
-        ui.painter().circle_filled(out, 4.5, ACCENT);
-        let drag = ui.interact(Rect::from_center_size(out, vec2(14.0, 14.0)), ui.scope_id().with(("gr-out", clip, node.id)), Sense::drag());
-        if drag.drag_started() {
-            wire_from = Some(node.id);
-        }
-    }
-    if let (Some(from), Some(at)) = (wire_from, pointer) {
-        if let Some(source) = g.node(from) {
-            ui.painter().line_segment([node_ports(source, origin).1, at], Stroke::new(1.5, ACCENT));
-        }
-        if ui.input(|i| i.pointer.any_released()) {
-            for node in &g.nodes {
-                let (inputs, _) = node_ports(node, origin);
-                if let Some(i) = inputs.iter().position(|p| p.distance(at) < 10.0) {
-                    connect = Some((from, node.id, i));
+    if let Some(board_h) = board_h {
+        let (board, _) = ui.allocate_exact_size(vec2(ui.available_width(), board_h), Sense::hover());
+        card(ui, board, SUNK);
+        let origin = board.min;
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        for node in &g.nodes {
+            let (inputs, _) = node_ports(node, origin);
+            for (port, from) in inputs.iter().zip(&node.inputs) {
+                if let Some(source) = from.and_then(|f| g.node(f)) {
+                    let (_, out) = node_ports(source, origin);
+                    let bend = vec2(((port.x - out.x).abs() * 0.5).max(20.0), 0.0);
+                    let curve = eframe::egui::epaint::CubicBezierShape::from_points_stroke([out, out + bend, *port - bend, *port], false, Color32::TRANSPARENT, Stroke::new(1.5, DIM));
+                    ui.painter().add(curve);
                 }
             }
-            wire_from = None;
         }
-    }
-    ui.data_mut(|d| match wire_from {
-        Some(from) => {
-            d.insert_temp(wire_id, from);
+        let mut moved: Option<(u32, Vec2)> = None;
+        let mut wire_from: Option<u32> = ui.data(|d| d.get_temp::<u32>(wire_id));
+        let mut connect: Option<(u32, u32, usize)> = None;
+        let mut cut: Option<(u32, usize)> = None;
+        for node in &g.nodes {
+            let rect = Rect::from_min_size(origin + vec2(node.pos[0], node.pos[1]), NODE_SIZE);
+            let body = ui.interact(rect, ui.scope_id().with(("gr-node", clip, node.id)), Sense::click_and_drag());
+            if body.clicked() || body.drag_started() {
+                picked = node.id;
+            }
+            if body.dragged() {
+                moved = Some((node.id, body.drag_delta()));
+            }
+            let fill = if node.id == picked { LIFTED } else { RAISED };
+            card(ui, rect, fill);
+            if node.id == g.output {
+                outline(ui.painter(), rect, R, 1.5, ACCENT);
+            }
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, node.kind.name(), sb(11.5), TEXT);
+            let (inputs, out) = node_ports(node, origin);
+            for (i, port) in inputs.iter().enumerate() {
+                ui.painter().circle_filled(*port, 4.5, if node.inputs.get(i).copied().flatten().is_some() { TEXT } else { FAINT });
+                let hit = ui.interact(Rect::from_center_size(*port, vec2(12.0, 12.0)), ui.scope_id().with(("gr-in", clip, node.id, i)), Sense::click());
+                if hit.clicked() {
+                    cut = Some((node.id, i));
+                }
+            }
+            ui.painter().circle_filled(out, 4.5, ACCENT);
+            let drag = ui.interact(Rect::from_center_size(out, vec2(14.0, 14.0)), ui.scope_id().with(("gr-out", clip, node.id)), Sense::drag());
+            if drag.drag_started() {
+                wire_from = Some(node.id);
+            }
         }
-        None => d.remove::<u32>(wire_id),
-    });
-    if let Some((id, delta)) = moved
-        && let Some(node) = g.nodes.iter_mut().find(|n| n.id == id)
-    {
-        node.pos = [(node.pos[0] + delta.x).clamp(0.0, board.width() - NODE_SIZE.x), (node.pos[1] + delta.y).clamp(0.0, board.height() - NODE_SIZE.y)];
-        changed = true;
-    }
-    if let Some((from, to, i)) = connect
-        && from != to
-        && !g.would_loop(from, to)
-        && let Some(node) = g.nodes.iter_mut().find(|n| n.id == to)
-    {
-        node.inputs.resize(node.kind.inputs(), None);
-        node.inputs[i] = Some(from);
-        changed = true;
-    }
-    if let Some((id, i)) = cut
-        && let Some(slot) = g.nodes.iter_mut().find(|n| n.id == id).and_then(|n| n.inputs.get_mut(i))
-    {
-        *slot = None;
-        changed = true;
+        if let (Some(from), Some(at)) = (wire_from, pointer) {
+            if let Some(source) = g.node(from) {
+                ui.painter().line_segment([node_ports(source, origin).1, at], Stroke::new(1.5, ACCENT));
+            }
+            if ui.input(|i| i.pointer.any_released()) {
+                for node in &g.nodes {
+                    let (inputs, _) = node_ports(node, origin);
+                    if let Some(i) = inputs.iter().position(|p| p.distance(at) < 10.0) {
+                        connect = Some((from, node.id, i));
+                    }
+                }
+                wire_from = None;
+            }
+        }
+        ui.data_mut(|d| match wire_from {
+            Some(from) => {
+                d.insert_temp(wire_id, from);
+            }
+            None => d.remove::<u32>(wire_id),
+        });
+        if let Some((id, delta)) = moved
+            && let Some(node) = g.nodes.iter_mut().find(|n| n.id == id)
+        {
+            node.pos = [(node.pos[0] + delta.x).clamp(0.0, board.width() - NODE_SIZE.x), (node.pos[1] + delta.y).clamp(0.0, board.height() - NODE_SIZE.y)];
+            changed = true;
+        }
+        if let Some((from, to, i)) = connect
+            && from != to
+            && !g.would_loop(from, to)
+            && let Some(node) = g.nodes.iter_mut().find(|n| n.id == to)
+        {
+            node.inputs.resize(node.kind.inputs(), None);
+            node.inputs[i] = Some(from);
+            changed = true;
+        }
+        if let Some((id, i)) = cut
+            && let Some(slot) = g.nodes.iter_mut().find(|n| n.id == id).and_then(|n| n.inputs.get_mut(i))
+        {
+            *slot = None;
+            changed = true;
+        }
     }
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
     let mut buttons = Row(row);
@@ -2073,7 +2219,7 @@ fn graph_rows(ui: &mut Ui, clip: u64, graph: &mut Option<Graph>) -> (bool, bool)
         picked = g.output;
         changed = true;
     }
-    if let Some(node) = g.nodes.iter_mut().find(|n| n.id == picked) {
+    if settings && let Some(node) = g.nodes.iter_mut().find(|n| n.id == picked) {
         changed |= node_settings(ui, clip, &mut node.kind);
     }
     let (drop_r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
@@ -2715,6 +2861,7 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64, tabs: &[Ins
     let mut want_track = None;
     let mut want_cutout_model = false;
     let mut want_graph_media = false;
+    let board_elsewhere = s.page == Page::Fx && s.suite.board_open;
     let mut aces_project = s.suite.project().doc.aces;
     let installed_filters = s.suite.installed_filters.get_or_insert_with(|| installed_filters(&filter_folders())).clone();
     let mut want_filter = None;
@@ -2758,7 +2905,7 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64, tabs: &[Ins
             }
             want_cutout_model |= clip.cutout && !cut_before;
         } else if tab == InspectorTab::Graph {
-            let (edited, media) = graph_rows(ui, clip.id, &mut clip.graph);
+            let (edited, media) = graph_rows(ui, clip.id, &mut clip.graph, (!board_elsewhere).then_some(260.0), true);
             dirty |= edited;
             want_graph_media |= media;
         } else if tab == InspectorTab::Speed {
@@ -3522,6 +3669,9 @@ fn lane_clips(ui: &Ui, canvas: Rect, order: &[TrackRef], zoom: f32, s: &mut Stat
     let mut clicked = None;
     let mut opened = None;
     let mut began = None;
+    let dropping = suite.treating.is_some() && ui.input(|i| i.pointer.primary_released());
+    let pointer = ui.input(|i| i.pointer.hover_pos());
+    let mut dropped = None;
     for (i, lane) in order.iter().enumerate() {
         let y = lane_y(canvas.top(), i);
         if y > visible.bottom() || y + TRACK_H < visible.top() {
@@ -3532,6 +3682,9 @@ fn lane_clips(ui: &Ui, canvas: Rect, order: &[TrackRef], zoom: f32, s: &mut Stat
         for view in clip_views(&suite.project().doc, *lane, &suite.missing, &suite.waveforms, |span, id| (span.end() >= lo && span.start <= hi) || held.contains(&id)) {
             let rect = clip_rect(canvas.left(), y, TRACK_H, zoom, view.span.start, view.span.len);
             let hit = clip_ui(ui, rect, ("clip", view.sel.id()), view.fill, suite.project().is_selected(view.sel), view.missing, &view.label);
+            if dropping && pointer.is_some_and(|p| rect.contains(p)) {
+                dropped = Some(view.sel);
+            }
             if let Some((peaks, from)) = &view.wave {
                 let shown = rect.shrink2(vec2(2.0, 4.0)).intersect(ui.clip_rect());
                 let painter = ui.painter().with_clip_rect(shown);
@@ -3569,6 +3722,12 @@ fn lane_clips(ui: &Ui, canvas: Rect, order: &[TrackRef], zoom: f32, s: &mut Stat
                 began = Some((view.sel, edge));
             }
         }
+    }
+    if let Some(sel) = dropped
+        && let Some(item) = suite.treating.take()
+    {
+        let treated = suite.treat(&item, &[sel]);
+        follow_treatment(&mut s.actions, treated);
     }
     if let Some(sequence) = opened {
         suite.open_sequence(sequence);

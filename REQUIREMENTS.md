@@ -30,8 +30,11 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       clip; a dot marks graded clips
 - [x] Spectrum: stills of the viewer kept with the project, and a wipe in the viewer
       between the picture and a still or the same frame before the grade
-- [ ] FX: a library of every effect to drag onto clips, the board full size, effect
-      presets
+- [x] FX: a library of every look, effect, transition, text motion, plugin effect
+      and preset, given to the chosen clips by a click or to one clip by dragging it
+      onto the timeline; the node board as wide as the timeline, in its place
+- [x] Effect presets: a clip's effects, plugin effects, key, mask and transition kept
+      under a name beside the settings, and given to other clips from the library
 - [ ] Focus: photo projects; crop, straighten, perspective and lens; auto enhance;
       clarity and dehaze; healing and clone; AI upscaling; stabilisation; deflicker
 - [ ] An audio page

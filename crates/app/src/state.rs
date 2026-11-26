@@ -101,6 +101,9 @@ impl State {
         let setting = |key: &'static str| text.lines().filter_map(move |line| line.strip_prefix(key)).filter(|value| !value.is_empty());
         let folder = setting("export.folder=").next().map_or(default_folder, PathBuf::from);
         let mut state = Self::new(folder, projects_folder);
+        let presets = file.with_file_name("effect-presets.json");
+        state.suite.presets = crate::suite_state::read_presets(&presets);
+        state.suite.presets_file = Some(presets);
         state.suite.snapping = setting("snap=").next() != Some("off");
         state.keys = Keymap::read(&text);
         for page in Page::ALL {

@@ -468,7 +468,13 @@ every codec.
    wanted, and go to the Recycle Bin with the project. The comparison "before the
    grade" is a second picture the worker draws from the same timeline with every
    grade, table and node left out and source colour kept, only while it is shown.
-45. **The installer has no `AppMutex`.** The updater runs the setup with
+45. **Effect presets live beside the settings, not in a project.** A preset is
+   for any project, so the presets are one JSON file next to `settings.txt`,
+   written whenever one is kept or forgotten. A preset replaces a clip's effects
+   and plugin effects, and its key, mask and transition when it has them; the
+   plugin effects in it are their saved settings and state, loaded again on the
+   clip as any plugin effect is.
+46. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 
