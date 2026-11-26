@@ -17,6 +17,21 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - **What is seen is what is exported.** The preview and the export draw with the same
   code.
 
+## Pages
+
+- [x] Four pages on the same project, selection and playhead, switched from the bar
+      at the bottom or with Shift+1 to 4: Spectrum (colour, with the scopes and a
+      strip of the timeline's clips), FX (effects and node compositing over the full
+      timeline), Focus (sharpening, noise reduction, retiming and background removal,
+      with the clip strip) and Studio (the whole editor, as before)
+- [x] Each page keeps its own panel sizes, and the page open at closing comes back
+- [ ] Spectrum: grade copying and stills to compare against
+- [ ] FX: a library of every effect to drag onto clips, the board full size, effect
+      presets
+- [ ] Focus: photo projects; crop, straighten, perspective and lens; auto enhance;
+      clarity and dehaze; healing and clone; AI upscaling; stabilisation; deflicker
+- [ ] An audio page
+
 ## Projects
 
 - [x] Several projects at once, one tab each, each with its own media bin, timeline,

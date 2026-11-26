@@ -551,6 +551,36 @@ mod shots {
     }
 
     #[test]
+    fn shift_and_a_number_open_a_page_whose_clip_strip_picks_clips() {
+        let mut state = State::new(PathBuf::new(), PathBuf::new());
+        let one = state.suite.add_media(PathBuf::from("one.mp4"), Some(4.0), (1920, 1080), 30.0, true);
+        let two = state.suite.add_media(PathBuf::from("two.mp4"), Some(3.0), (1920, 1080), 30.0, true);
+        state.suite.add_asset_to_timeline(one, None);
+        state.suite.add_asset_to_timeline(two, None);
+        state.suite.project_mut().selection.clear();
+        let second = state.suite.project().doc.video[0].clips[1].clone();
+        let mut harness = egui_kittest::Harness::builder().with_size(DESIGN).build_ui_state(
+            |ui, state: &mut State| {
+                kit::install(ui.ctx());
+                draw(ui, state);
+                state.actions.clear();
+            },
+            state,
+        );
+        harness.run_steps(2);
+        harness.key_press_modifiers(Modifiers::SHIFT, Key::Num1);
+        harness.run_steps(2);
+        assert_eq!(harness.state().page, state::Page::Spectrum);
+        harness.get_by_label("2  two.mp4").click();
+        harness.run_steps(2);
+        let proj = harness.state().suite.project();
+        assert_eq!((proj.selected(), proj.playhead), (Some(doc::Selection::Video(second.id)), second.timeline_start), "the strip picks the clip and goes to it");
+        harness.key_press_modifiers(Modifiers::SHIFT, Key::Num4);
+        harness.run_steps(2);
+        assert_eq!(harness.state().page, state::Page::Studio);
+    }
+
+    #[test]
     fn render_suite() {
         let _one_at_a_time = GPU.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shots");
@@ -645,7 +675,7 @@ mod shots {
             let state = &mut state.borrow_mut();
             state.shortcuts_open = true;
             state.capturing = Some(keys::Command::Marker);
-            state.layout = [Some(300.0), Some(300.0), Some(230.0)];
+            state.layouts[3] = [Some(300.0), Some(300.0), Some(230.0)];
         }
         shot_at(vec2(1280.0, 800.0), 1.5, "suite-shortcuts.png");
         {
@@ -714,5 +744,17 @@ mod shots {
             suite.project_mut().doc.video_clip_mut(first).unwrap().graph = Some(graph);
         }
         shot_at(vec2(1280.0, 1500.0), 1.0, "suite-graph.png");
+        {
+            let state = &mut *state.borrow_mut();
+            let first = state.suite.project().doc.video[0].clips[0].id;
+            state.suite.project_mut().doc.video_clip_mut(first).unwrap().graph = None;
+            state.suite.project_mut().select(doc::Selection::Video(first));
+            state.page = state::Page::Spectrum;
+        }
+        shot_at(vec2(1280.0, 800.0), 1.5, "suite-spectrum.png");
+        state.borrow_mut().page = state::Page::Fx;
+        shot_at(vec2(1280.0, 800.0), 1.5, "suite-fx.png");
+        state.borrow_mut().page = state::Page::Focus;
+        shot_at(vec2(1280.0, 800.0), 1.5, "suite-focus.png");
     }
 }

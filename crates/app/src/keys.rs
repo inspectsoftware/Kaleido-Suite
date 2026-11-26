@@ -28,10 +28,11 @@ pub enum Command {
     Overwrite,
     CloseSource,
     Angle(u8),
+    Page(u8),
 }
 
 impl Command {
-    pub const ALL: [Command; 31] = [
+    pub const ALL: [Command; 35] = [
         Command::Play,
         Command::Split,
         Command::Delete,
@@ -63,11 +64,16 @@ impl Command {
         Command::Angle(7),
         Command::Angle(8),
         Command::Angle(9),
+        Command::Page(1),
+        Command::Page(2),
+        Command::Page(3),
+        Command::Page(4),
     ];
 
     pub fn name(self) -> String {
         let name = match self {
             Command::Angle(n) => return format!("Multicam: cut to angle {n}"),
+            Command::Page(n) => return format!("Go to the {} page", ["Spectrum", "FX", "Focus", "Studio"].get(usize::from(n).wrapping_sub(1)).unwrap_or(&"")),
             Command::Play => "Play and pause",
             Command::Split => "Split at the playhead",
             Command::Delete => "Delete the selected clips",
@@ -97,6 +103,7 @@ impl Command {
     fn setting(self) -> String {
         match self {
             Command::Angle(n) => format!("key.Angle{n}"),
+            Command::Page(n) => format!("key.Page{n}"),
             _ => format!("key.{self:?}"),
         }
     }
@@ -129,6 +136,7 @@ impl Command {
             Command::Overwrite => vec![plain(Key::Period)],
             Command::CloseSource => vec![plain(Key::Escape)],
             Command::Angle(n) => [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9].get(usize::from(n).wrapping_sub(1)).map(|k| plain(*k)).into_iter().collect(),
+            Command::Page(n) => [Key::Num1, Key::Num2, Key::Num3, Key::Num4].get(usize::from(n).wrapping_sub(1)).map(|k| shift(*k)).into_iter().collect(),
         }
     }
 }

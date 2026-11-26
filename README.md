@@ -15,6 +15,9 @@ Library, which gains an "Open in Kaleido Suite" button in its next release.
   playhead and export settings. Projects save themselves within a second of a change,
   the tabs open at closing come back at the next start, and the Projects window opens
   the others. Undo and redo (Ctrl+Z, Ctrl+Shift+Z) go back 200 steps.
+- **Pages.** Spectrum for colour, FX for effects and compositing, Focus for
+  sharpening, noise reduction and clean-up, and Studio for the whole edit, all on
+  the same project, switched from the bar at the bottom or with Shift+1 to 4.
 - **Media bin.** Videos, photos and audio picked from the PC, with a thumbnail for
   each. Files given on the command line or by a second start of Kaleido Suite go into
   the open project's bin, and so will those from Kaleido's "Open in Kaleido Suite"

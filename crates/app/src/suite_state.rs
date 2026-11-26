@@ -27,6 +27,21 @@ pub enum InspectorTab {
     Speed,
     Text,
     Graph,
+    Focus,
+}
+
+impl InspectorTab {
+    pub fn label(self) -> &'static str {
+        match self {
+            InspectorTab::Color => "Color",
+            InspectorTab::Effects => "Effects",
+            InspectorTab::Layer => "Layer",
+            InspectorTab::Speed => "Speed",
+            InspectorTab::Text => "Text",
+            InspectorTab::Graph => "Graph",
+            InspectorTab::Focus => "Focus",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]

@@ -450,7 +450,12 @@ every codec.
    is fast enough at preview size; the tracks under a clip are not one of its
    inputs, since they are composited after it, so a graph brings in other files as
    Media nodes instead.
-43. **The installer has no `AppMutex`.** The updater runs the setup with
+43. **Pages are layouts, not modes.** Spectrum, FX, Focus and Studio show the same
+   project through the same parts (viewer, timeline, clip strip, inspector), each
+   with the inspector tabs that fit it, so a page holds no state of its own beyond
+   its panel sizes, and work done on one shows on the others at once. Studio keeps
+   every tab, so nothing has to be found on another page to finish an edit.
+44. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 
