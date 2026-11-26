@@ -20,7 +20,10 @@ Library, which gains an "Open in Kaleido Suite" button in its next release.
   the same project, switched from the bar at the bottom or with Shift+1 to 4.
   Spectrum copies grades between clips and wipes between the picture and a still
   or the frame before its grade. FX has a library of every effect to click or drag
-  onto clips, effect presets, and the node board as wide as the timeline.
+  onto clips, effect presets, and the node board as wide as the timeline. Focus
+  opens a photo as a project of its own, and crops, straightens, sets upright,
+  fixes lens distortion, enhances, adds clarity, takes away haze and mends spots,
+  on photos and videos.
 - **Media bin.** Videos, photos and audio picked from the PC, with a thumbnail for
   each. Files given on the command line or by a second start of Kaleido Suite go into
   the open project's bin, and so will those from Kaleido's "Open in Kaleido Suite"

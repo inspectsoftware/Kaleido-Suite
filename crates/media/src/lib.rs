@@ -1,5 +1,6 @@
 pub mod beats;
 pub mod composite;
+pub mod correct;
 pub mod cutout;
 pub mod downloads;
 pub mod editor;

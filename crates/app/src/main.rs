@@ -151,6 +151,13 @@ impl App {
         for action in std::mem::take(&mut self.state.actions) {
             match action {
                 Action::ImportMedia => self.add_media(win::pick_media_files()),
+                Action::OpenPhoto => {
+                    if let Some(photo) = win::pick_photo() {
+                        self.state.suite.new_photo_project(photo.clone(), (1920, 1080));
+                        self.state.page = state::Page::Focus;
+                        let _ = self.worker.tx.send(suite::SuiteAsk::LoadAsset(photo));
+                    }
+                }
                 Action::AddFiles(paths) => self.add_media(paths),
                 Action::LoadMedia(path) => {
                     let _ = self.worker.tx.send(suite::SuiteAsk::LoadAsset(path));
@@ -602,6 +609,18 @@ mod shots {
         harness.run_steps(2);
         harness.get_by_label("Sepia").click();
         harness.run_steps(2);
+        let (from, to) = (harness.get_by_label("Blur").rect().center(), harness.get_by_label("one.mp4").rect().center());
+        harness.hover_at(from);
+        harness.run_steps(1);
+        harness.drag_at(from);
+        harness.run_steps(1);
+        for step in 1..=4 {
+            harness.hover_at(from + (to - from) * step as f32 / 4.0);
+            harness.run_steps(1);
+        }
+        harness.drop_at(to);
+        harness.run_steps(3);
+        assert_eq!(harness.state().suite.project().doc.video[0].clips[0].effects.blur, 3.0, "Blur dragged onto the first clip blurs it");
         assert!(harness.state().suite.project().doc.video[0].clips[1].effects.sepia, "a click in the library gives the chosen clip the effect");
         harness.get_by_label("Keep the clip's effects").click();
         harness.run_steps(2);
@@ -616,6 +635,18 @@ mod shots {
         harness.get_by_label("Timeline").click();
         harness.run_steps(2);
         assert!(!harness.state().suite.board_open);
+
+        harness.key_press_modifiers(Modifiers::SHIFT, Key::Num3);
+        harness.run_steps(2);
+        let texture = harness.ctx.load_texture("test-preview", ColorImage::new([160, 90], vec![Color32::GRAY; 160 * 90]), TextureOptions::LINEAR);
+        harness.state_mut().suite.preview = Some(texture);
+        harness.state_mut().suite.mending = true;
+        harness.run_steps(2);
+        harness.get_by_label("Click a spot to mend it").click();
+        harness.run_steps(2);
+        let spots = harness.state().suite.project().doc.video[0].clips[0].correction.spots.clone();
+        assert_eq!(spots.len(), 1, "a click in the viewer mends a spot there");
+        assert!((spots[0].at[0] - 0.5).abs() < 0.05 && spots[0].heal);
         harness.key_press_modifiers(Modifiers::SHIFT, Key::Num4);
         harness.run_steps(2);
         assert_eq!(harness.state().page, state::Page::Studio);

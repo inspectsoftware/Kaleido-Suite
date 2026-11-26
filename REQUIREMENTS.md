@@ -35,8 +35,15 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       onto the timeline; the node board as wide as the timeline, in its place
 - [x] Effect presets: a clip's effects, plugin effects, key, mask and transition kept
       under a name beside the settings, and given to other clips from the library
-- [ ] Focus: photo projects; crop, straighten, perspective and lens; auto enhance;
-      clarity and dehaze; healing and clone; AI upscaling; stabilisation; deflicker
+- [x] Focus: a photo opened as a project of its own (Open a photo), on the Focus
+      page, its canvas the photo as cropped and its export a full-size JPEG
+- [x] Focus: crop, straighten (enlarged so no corner is empty), upright and level
+      perspective, and lens distortion; on photos and videos alike
+- [x] Focus: Auto enhance (levels, contrast and white balance from the picture),
+      clarity and dehaze
+- [x] Focus: spots healed or cloned with a click in the viewer, their sources dragged
+      into place
+- [ ] Focus: AI upscaling; stabilisation; deflicker
 - [ ] An audio page
 
 ## Projects

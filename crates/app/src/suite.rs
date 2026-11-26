@@ -13,6 +13,7 @@ use eframe::egui::*;
 use kaleido_engine::{Codec, RateControl};
 use kaleido_suite_media::{
     composite::{Graph, GraphNode, NodeKind},
+    correct::{Spot, auto_grade},
     filters::{FilterFormat, FilterSlot, folders as filter_folders, installed as installed_filters, slot_for},
     plugins::{PluginFormat, PluginSlot, describe, folders as plugin_folders, installed, open as open_plugin},
     retime::Retime,
@@ -1329,9 +1330,10 @@ fn project_tabs_bar(ui: &mut Ui, r: Rect, s: &mut State) {
     let mut rename_done = false;
 
     let new_w = button_w(ui, ico::PLUS, "New project", false);
+    let photo_w = button_w(ui, ico::CAMERA, "Open a photo", false);
     let list_w = button_w(ui, ico::FOLDER, "Projects", false);
     let undo_w = 2.0 * 30.0 + 4.0;
-    let max_tabs_right = inner.right() - new_w - list_w - undo_w - 20.0;
+    let max_tabs_right = inner.right() - new_w - photo_w - list_w - undo_w - 24.0;
 
     for i in 0..count {
         let proj = &s.suite.projects[i];
@@ -1409,6 +1411,10 @@ fn project_tabs_bar(ui: &mut Ui, r: Rect, s: &mut State) {
     let new_r = Rect::from_min_size(pos2(x.min(max_tabs_right + 4.0), inner.top()), vec2(new_w, inner.height()));
     if button(ui, new_r, "suite-new-proj", ico::PLUS, "New project", false, Kind::Ghost).on_hover_text("Start a new project in a tab of its own").clicked() {
         want_new = true;
+    }
+    let photo_r = Rect::from_min_size(pos2(new_r.right() + 4.0, inner.top()), vec2(photo_w, inner.height()));
+    if button(ui, photo_r, "suite-open-photo", ico::CAMERA, "Open a photo", false, Kind::Ghost).on_hover_text("Work on a photo in a project of its own, on the Focus page").clicked() {
+        s.actions.push(Action::OpenPhoto);
     }
     let mut row = Row(inner);
     let can_redo = s.suite.project().can_redo();
@@ -1703,7 +1709,14 @@ fn preview_panel(ui: &mut Ui, r: Rect, s: &mut State) {
     } else if let Some(tex) = &s.suite.preview {
         let shown = picture(ui, view.shrink(2.0), tex, 0.0);
         let drag = ui.interact(shown, ui.scope_id().with("suite-preview-drag"), Sense::drag());
-        match s.suite.project().selected() {
+        let mend_on = match s.suite.project().selected() {
+            Some(Selection::Video(vid)) if s.page == Page::Focus => Some(vid),
+            _ => None,
+        };
+        if let Some(vid) = mend_on {
+            mend_in_viewer(ui, shown, s, vid);
+        }
+        match s.suite.project().selected().filter(|_| mend_on.is_none() || !s.suite.mending) {
             Some(Selection::Text(tid)) => {
                 if let (true, Some(pos)) = (drag.dragged(), drag.interact_pointer_pos())
                     && let Some(tc) = s.suite.project_mut().doc.text_clip_mut(tid)
@@ -1819,6 +1832,71 @@ fn still_textures(ctx: &Context, s: &mut State) -> Vec<TextureHandle> {
             still.texture.get_or_insert_with(|| ctx.load_texture(format!("suite-still-{n}"), ColorImage::from_rgba_unmultiplied([*w, *h], rgba), TextureOptions::LINEAR)).clone()
         })
         .collect()
+}
+
+fn section_label(ui: &mut Ui, text: &str) {
+    ui.add_space(4.0);
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    ui.painter().text(row.left_center(), Align2::LEFT_CENTER, text.to_uppercase(), sb(10.5), FAINT);
+}
+
+/// The selected clip's spots over the viewer, their sources dragged into place, and a
+/// new spot where the viewer is clicked while mending.
+fn mend_in_viewer(ui: &Ui, shown: Rect, s: &mut State, vid: u64) {
+    let proj = s.suite.project();
+    let Some(clip) = proj.doc.video_clips().find(|c| c.id == vid) else { return };
+    let Some(size) = proj.doc.media.iter().find(|m| m.id == clip.asset_id).map(|m| m.size).filter(|s| s.0 > 1 && s.1 > 1) else { return };
+    let (cw, ch) = clip.correction.shaped_size(size.0 as usize, size.1 as usize);
+    let place = clip.transform_at(clip.source_at(proj.playhead));
+    let fit = (shown.width() / cw as f32).min(shown.height() / ch as f32) * place.scale;
+    let picture = Rect::from_center_size(pos2(shown.left() + shown.width() * place.x, shown.top() + shown.height() * place.y), vec2(cw as f32 * fit, ch as f32 * fit));
+    let to_screen = |at: [f32; 2]| pos2(picture.left() + at[0] * picture.width(), picture.top() + at[1] * picture.height());
+    let spots = clip.correction.spots.clone();
+    let p = ui.painter().with_clip_rect(shown);
+    let mut moved = None;
+    for (i, spot) in spots.iter().enumerate() {
+        let r = spot.radius * picture.width();
+        let (at, from) = (to_screen(spot.at), to_screen(spot.from));
+        p.line_segment([at, from], Stroke::new(1.0, Color32::from_white_alpha(90)));
+        p.circle_stroke(from, r, Stroke::new(1.0, DIM));
+        p.circle_stroke(at, r, Stroke::new(1.5, LIT));
+        if s.suite.mending {
+            let handle = ui.interact(Rect::from_center_size(from, Vec2::splat((r * 2.0).max(14.0))), ui.scope_id().with(("suite-spot-from", i)), Sense::drag());
+            if handle.hovered() || handle.dragged() {
+                ui.ctx().set_cursor_icon(CursorIcon::Grab);
+            }
+            if handle.dragged() {
+                let d = handle.drag_delta() / picture.size().max(vec2(1.0, 1.0));
+                moved = Some((i, [(spot.from[0] + d.x).clamp(0.0, 1.0), (spot.from[1] + d.y).clamp(0.0, 1.0)]));
+            }
+        }
+    }
+    let mut added = None;
+    if s.suite.mending {
+        let click = ui.interact(picture.intersect(shown), ui.scope_id().with("suite-mend"), Sense::click());
+        click.widget_info(|| WidgetInfo::labeled(Role::Image, true, "Click a spot to mend it"));
+        if click.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        }
+        if let (true, Some(pos)) = (click.clicked(), click.interact_pointer_pos()) {
+            let at = [((pos.x - picture.left()) / picture.width()).clamp(0.0, 1.0), ((pos.y - picture.top()) / picture.height()).clamp(0.0, 1.0)];
+            let radius = s.suite.spot_radius;
+            let step = radius * 2.5;
+            let across = if at[0] + step + radius <= 1.0 { at[0] + step } else { (at[0] - step).max(0.0) };
+            added = Some(Spot { at, from: [across, at[1]], radius, heal: s.suite.spot_heal });
+        }
+    }
+    if moved.is_some() || added.is_some() {
+        if let Some(clip) = s.suite.project_mut().doc.video_clip_mut(vid) {
+            if let Some((i, from)) = moved
+                && let Some(spot) = clip.correction.spots.get_mut(i)
+            {
+                spot.from = from;
+            }
+            clip.correction.spots.extend(added);
+        }
+        s.suite.mark_dirty();
+    }
 }
 
 /// The comparison left of the wipe, over the picture `shown`, and the wipe's handle.
@@ -2861,6 +2939,8 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64, tabs: &[Ins
     let mut want_track = None;
     let mut want_cutout_model = false;
     let mut want_graph_media = false;
+    let mut want_auto = false;
+    let (mut mending, mut spot_heal, mut spot_radius) = (s.suite.mending, s.suite.spot_heal, s.suite.spot_radius);
     let board_elsewhere = s.page == Page::Fx && s.suite.board_open;
     let mut aces_project = s.suite.project().doc.aces;
     let installed_filters = s.suite.installed_filters.get_or_insert_with(|| installed_filters(&filter_folders())).clone();
@@ -2887,6 +2967,52 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64, tabs: &[Ins
             ui.add_space(6.0);
         }
         if tab == InspectorTab::Focus {
+            let pct = |v: f32| format!("{:.0}%", v * 100.0);
+            let signed = |v: f32| format!("{:+.0}", v * 100.0);
+            let fixed = &mut clip.correction;
+            section_label(ui, "Shape");
+            let [mut left, mut top, right, bottom] = fixed.crop;
+            let (mut right_in, mut bottom_in) = (1.0 - right, 1.0 - bottom);
+            let mut cropped = slider_row(ui, "fo-crop-l", "Crop left", &mut left, 0.0, 0.45, pct);
+            cropped |= slider_row(ui, "fo-crop-t", "Crop top", &mut top, 0.0, 0.45, pct);
+            cropped |= slider_row(ui, "fo-crop-r", "Crop right", &mut right_in, 0.0, 0.45, pct);
+            cropped |= slider_row(ui, "fo-crop-b", "Crop bottom", &mut bottom_in, 0.0, 0.45, pct);
+            if cropped {
+                fixed.crop = [left, top, 1.0 - right_in, 1.0 - bottom_in];
+                dirty = true;
+            }
+            dirty |= slider_row(ui, "fo-straighten", "Straighten", &mut fixed.straighten, -45.0, 45.0, |v| format!("{v:+.1}°"));
+            dirty |= slider_row(ui, "fo-upright", "Upright", &mut fixed.vertical, -1.0, 1.0, signed);
+            dirty |= slider_row(ui, "fo-level", "Level across", &mut fixed.horizontal, -1.0, 1.0, signed);
+            dirty |= slider_row(ui, "fo-lens", "Lens", &mut fixed.lens, -1.0, 1.0, signed);
+            section_label(ui, "Light and detail");
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+            if button(ui, row, "fo-auto", "", "Auto enhance", false, Kind::Plain).on_hover_text("Sets the levels, contrast and white balance from the picture").clicked() {
+                want_auto = true;
+            }
+            dirty |= slider_row(ui, "fo-clarity", "Clarity", &mut fixed.clarity, -1.0, 1.0, signed);
+            dirty |= slider_row(ui, "fo-dehaze", "Dehaze", &mut fixed.dehaze, 0.0, 1.0, pct);
+            section_label(ui, "Spots");
+            toggle_row(ui, "fo-mending", "Mend spots with a click in the viewer", &mut mending);
+            let ways = ["Heal", "Clone"];
+            if let Some(pick) = choice_row(ui, "fo-spot-kind", "Mend by", &ways, if spot_heal { 0 } else { 1 }) {
+                spot_heal = pick == 0;
+            }
+            slider_row(ui, "fo-spot-size", "Spot size", &mut spot_radius, 0.005, 0.15, pct);
+            if !fixed.spots.is_empty() {
+                let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+                let label = format!("Clear {} spot{}", fixed.spots.len(), if fixed.spots.len() == 1 { "" } else { "s" });
+                if button(ui, row, "fo-spots-clear", "", &label, false, Kind::Ghost).clicked() {
+                    fixed.spots.clear();
+                    dirty = true;
+                }
+            }
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+            if !fixed.is_neutral() && button(ui, row, "fo-reset", "", "Reset corrections", false, Kind::Ghost).clicked() {
+                *fixed = Default::default();
+                dirty = true;
+            }
+            section_label(ui, "Clean-up");
             dirty |= slider_row(ui, "fo-sharp", "Sharpen", &mut clip.effects.sharpen, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
             dirty |= slider_row(ui, "fo-denoise", "Noise reduction", &mut clip.effects.denoise, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
             if !clip.is_photo {
@@ -3097,6 +3223,15 @@ fn video_inspector(ui: &mut Ui, inner: Rect, s: &mut State, id: u64, tabs: &[Ins
     }
     if want_graph_media {
         s.actions.push(Action::AddGraphMedia(id));
+    }
+    (s.suite.mending, s.suite.spot_heal, s.suite.spot_radius) = (mending, spot_heal, spot_radius);
+    if want_auto {
+        let shown = s.suite.shown.take();
+        if let (Some(picture), Some(clip)) = (&shown, s.suite.project_mut().doc.video_clip_mut(id)) {
+            clip.grade = auto_grade(&picture.2, clip.grade);
+            s.suite.mark_dirty();
+        }
+        s.suite.shown = shown;
     }
     if want_cutout_model {
         s.actions.push(Action::GetCutoutModel);

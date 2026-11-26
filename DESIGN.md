@@ -474,7 +474,20 @@ every codec.
    and plugin effects, and its key, mask and transition when it has them; the
    plugin effects in it are their saved settings and state, loaded again on the
    clip as any plugin effect is.
-46. **The installer has no `AppMutex`.** The updater runs the setup with
+46. **Corrections run on the processor, first.** Crop, straighten, perspective and
+   lens are one inverse mapping of each output pixel to the file's picture,
+   sampled bilinearly; dehaze (a dark-channel estimate through a box mean) and
+   clarity (local contrast against a box mean, weighted to the middle tones) use
+   summed-area tables, so their cost does not grow with their radius; spots are
+   mended last, in the corrected picture's coordinates, so the viewer places them
+   where they are seen. They come before plugin effects and everything after,
+   which then work on the corrected picture. A clip with corrections is read at
+   8 bits, as other processor stages are. Auto enhance is worked out from the
+   picture the viewer shows and sets the grade, so it can be changed afterwards.
+47. **A photo project is a project with one photo clip.** It keeps the timeline
+   model, so every page works on it, but it opens on Focus, its canvas is the photo
+   as cropped, and its export is a full-size JPEG of the frame.
+48. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

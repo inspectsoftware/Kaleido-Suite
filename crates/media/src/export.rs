@@ -3,6 +3,7 @@
 //! audio tracks into MP4, MOV, PNG, JPG, or WAV.
 use crate::{
     composite::{Graph, Picture as GraphPicture},
+    correct::Correction,
     cutout::Cutout,
     ffmpeg::{Hdr, Intermediate, Writer},
     filters::{Filter, FilterSlot, open as open_filter},
@@ -137,6 +138,8 @@ pub struct VideoClipSpec {
     pub cutout: Option<PathBuf>,
     /// Its compositing graph, whose output is its picture.
     pub graph: Option<Graph>,
+    /// The photographer's corrections, before everything else on its picture.
+    pub correction: Correction,
     /// The chain of plugins its sound goes through first, by its place in `chains`.
     pub route: Option<u16>,
     /// Its file's frames a second (0 when not known).
@@ -536,7 +539,7 @@ impl Renderer {
     /// A frame of `clip`'s file at 16 bits a channel, when it is log or HDR footage
     /// read for an export and nothing worked out on the processor needs it at 8.
     fn deep_frame(&mut self, clip: &VideoClipSpec, at: f32, most: (u32, u32), exact: bool) -> Option<(usize, usize, Vec<u16>)> {
-        let worked_on_processor = clip.filters.iter().any(|s| s.enabled) || clip.cutout.is_some() || clip.graph.is_some() || clip.effects.denoise_time > 0.0 || (exact && clip.retime != Retime::Nearest);
+        let worked_on_processor = !clip.correction.is_neutral() || clip.filters.iter().any(|s| s.enabled) || clip.cutout.is_some() || clip.graph.is_some() || clip.effects.denoise_time > 0.0 || (exact && clip.retime != Retime::Nearest);
         if !self.deep || clip.source_colour == SourceColour::Rec709 || clip.is_photo || clip.nested.is_some() || worked_on_processor {
             return None;
         }
@@ -578,6 +581,10 @@ impl Renderer {
                 } else {
                     found
                 }
+            };
+            let raw = match raw {
+                Some((w, h, rgba)) if !clip.correction.is_neutral() => Some(clip.correction.apply(w, h, &rgba)),
+                raw => raw,
             };
             let (w, h, mut frame) = match (deep, raw) {
                 (Some((w, h, words)), _) => (w, h, Frame::Wide(words)),
@@ -867,6 +874,7 @@ mod tests {
             filters: Vec::new(),
             cutout: None,
             graph: None,
+            correction: Correction::default(),
             fps: 0.0,
             route: None,
             audio_streams: 1,
@@ -918,7 +926,7 @@ mod tests {
         }
         let photo = dir.join("figure.png");
         save_picture(&photo, w as u32, h as u32, &picture, false).unwrap();
-        let clip = VideoClipSpec { path: photo, is_photo: true, timeline_start: 0.0, source_start: 0.0, duration: 1.0, audio_linked: false, volume: 1.0, muted: false, grade: ColorGrade::default(), effects: Effects::default(), transform: Transform::default(), track: 0, keys: Vec::new(), transition: None, lut: None, lut_strength: 1.0, tone: Tone::default(), nodes: Vec::new(), show_mask: None, source_colour: SourceColour::Rec709, keyer: None, matte: None, show_matte: false, retime: Retime::Nearest, filters: Vec::new(), cutout: Some(model), graph: None, fps: 0.0, route: None, audio_streams: 1, speed: Speed::default(), proxy: None, nested: None };
+        let clip = VideoClipSpec { path: photo, is_photo: true, timeline_start: 0.0, source_start: 0.0, duration: 1.0, audio_linked: false, volume: 1.0, muted: false, grade: ColorGrade::default(), effects: Effects::default(), transform: Transform::default(), track: 0, keys: Vec::new(), transition: None, lut: None, lut_strength: 1.0, tone: Tone::default(), nodes: Vec::new(), show_mask: None, source_colour: SourceColour::Rec709, keyer: None, matte: None, show_matte: false, retime: Retime::Nearest, filters: Vec::new(), cutout: Some(model), graph: None, correction: Correction::default(), fps: 0.0, route: None, audio_streams: 1, speed: Speed::default(), proxy: None, nested: None };
         let timeline = TimelineSpec { video_clips: vec![clip], background: Background::Black, ..TimelineSpec::default() };
         let (rgba, _) = Renderer::default().render(&timeline, 0.5, w, h, true).unwrap();
         let at = |x: usize, y: usize| rgba[(y * w + x) * 4..][..3].iter().map(|v| u32::from(*v)).sum::<u32>();
@@ -937,7 +945,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let photo = dir.join("green.png");
         save_picture(&photo, 64, 36, &[0, 200, 0, 255].repeat(64 * 36), false).unwrap();
-        let still = VideoClipSpec { path: photo, is_photo: true, timeline_start: 0.0, source_start: 0.0, duration: 0.5, audio_linked: false, volume: 1.0, muted: false, grade: ColorGrade::default(), effects: Effects::default(), transform: Transform::default(), track: 0, keys: Vec::new(), transition: None, lut: None, lut_strength: 1.0, tone: Tone::default(), nodes: Vec::new(), show_mask: None, source_colour: SourceColour::Rec709, keyer: None, matte: None, show_matte: false, retime: Retime::Nearest, filters: Vec::new(), cutout: None, graph: None, fps: 0.0, route: None, audio_streams: 1, speed: Speed::default(), proxy: None, nested: None };
+        let still = VideoClipSpec { path: photo, is_photo: true, timeline_start: 0.0, source_start: 0.0, duration: 0.5, audio_linked: false, volume: 1.0, muted: false, grade: ColorGrade::default(), effects: Effects::default(), transform: Transform::default(), track: 0, keys: Vec::new(), transition: None, lut: None, lut_strength: 1.0, tone: Tone::default(), nodes: Vec::new(), show_mask: None, source_colour: SourceColour::Rec709, keyer: None, matte: None, show_matte: false, retime: Retime::Nearest, filters: Vec::new(), cutout: None, graph: None, correction: Correction::default(), fps: 0.0, route: None, audio_streams: 1, speed: Speed::default(), proxy: None, nested: None };
         let timeline = TimelineSpec { video_clips: vec![still.clone()], background: Background::Black, ..TimelineSpec::default() };
         let out = dir.join("master.mov");
         let config = ExportConfig { output_path: out.clone(), include_video: true, width: 128, height: 72, bitrate_kbps: 0, rate_control: RateControl::Vbr, codec: Codec::H264, format: ExportFormat::ProRes, fps: 25, loudness_target: None };
@@ -997,6 +1005,7 @@ mod tests {
             filters: Vec::new(),
             cutout: None,
             graph: None,
+            correction: Correction::default(),
             fps: 0.0,
             route: None,
             audio_streams: 1,

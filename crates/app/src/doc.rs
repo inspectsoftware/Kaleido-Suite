@@ -8,6 +8,7 @@ use kaleido_suite_media::{
     mix::ChainSpec,
     plugins::PluginSlot,
     retime::Retime,
+    correct::Correction,
     fx::{Background, ColorGrade, Effects, Keyer, Node, SourceColour, TextOverlay, Tone, Transform, Window},
     motion::{Ease, Key, SpeedCurve, TransitionKind, source_offset, transform_at},
 };
@@ -219,6 +220,9 @@ pub struct VideoClip {
     /// Its compositing graph, whose output is its picture.
     #[serde(default)]
     pub graph: Option<Graph>,
+    /// The photographer's corrections of its picture.
+    #[serde(default)]
+    pub correction: Correction,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -1643,6 +1647,7 @@ mod tests {
             filters: Vec::new(),
             cutout: false,
             graph: None,
+            correction: Default::default(),
         }
     }
 

@@ -491,7 +491,16 @@ pub struct History {
 
 const UNDO_STEPS: usize = 200;
 const PROJECT_FORMAT: &str = "kaleido-suite-project";
-const PROJECT_VERSION: u64 = 29;
+const PROJECT_VERSION: u64 = 30;
+
+/// What a project is for: an edit, or one photo worked on the Focus page and exported
+/// as an image.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum ProjectKind {
+    #[default]
+    Video,
+    Photo,
+}
 
 /// One project: its media bin, timeline, playhead and export settings, in a tab of its
 /// own and kept in a file of its own.
@@ -500,6 +509,8 @@ pub struct SuiteProject {
     #[serde(skip)]
     pub id: u64,
     pub name: String,
+    #[serde(default)]
+    pub kind: ProjectKind,
     /// The open sequence.
     pub doc: Doc,
     #[serde(default)]
@@ -541,6 +552,7 @@ impl SuiteProject {
         Self {
             id,
             name,
+            kind: ProjectKind::Video,
             doc: Doc::default(),
             sequence: 0,
             sequence_name: first_sequence(),
@@ -1028,6 +1040,13 @@ impl SuiteProject {
     /// The size of the picture the timeline makes at the size of its sources: the
     /// canvas's shape, with the first video's or photo's short side.
     pub fn canvas_size(&self) -> (u32, u32) {
+        if self.kind == ProjectKind::Photo
+            && let Some(clip) = self.doc.video_clips().next()
+            && let Some(asset) = self.doc.media.iter().find(|m| m.id == clip.asset_id).filter(|m| m.size.0 >= 2 && m.size.1 >= 2)
+        {
+            let (w, h) = clip.correction.shaped_size(asset.size.0 as usize, asset.size.1 as usize);
+            return (w as u32, h as u32);
+        }
         let source = self
             .doc
             .video_clips()
@@ -1207,6 +1226,7 @@ impl SuiteProject {
             filters: Vec::new(),
             cutout: false,
             graph: None,
+            correction: Default::default(),
         };
         match lowest {
             Some(0) => self.doc.place_video(0, nested, start, true),
@@ -1295,6 +1315,7 @@ impl SuiteProject {
             filters: Vec::new(),
             cutout: false,
             graph: None,
+            correction: Default::default(),
         };
         self.doc.place_video(at.index, multicam, first.timeline_start, at.index == 0);
         self.select(Selection::Video(id));
@@ -1371,6 +1392,7 @@ impl SuiteProject {
                 filters: c.filters.clone(),
                 cutout: c.cutout.then(|| cutout_model_path()),
                 graph: c.graph.clone(),
+                correction: c.correction.clone(),
                 route: route(TrackKind::Video, track),
                 fps: doc.media.iter().find(|m| m.id == c.asset_id).map_or(0.0, |m| m.fps),
                 effects: c.effects,
@@ -1459,6 +1481,7 @@ fn picture_of(asset: &MediaAsset, id: u64, source: Ticks, len: Ticks) -> VideoCl
         filters: Vec::new(),
         cutout: false,
         graph: None,
+        correction: Default::default(),
     }
 }
 
@@ -1658,6 +1681,11 @@ pub struct SuiteState {
     pub treating: Option<Treatment>,
     /// Whether the FX page shows the node board where the timeline was.
     pub board_open: bool,
+    /// Whether a click in the viewer mends a spot, on the Focus page; healing it or
+    /// cloning, and how big, as a share of the picture's width.
+    pub mending: bool,
+    pub spot_heal: bool,
+    pub spot_radius: f32,
     /// Current rendered preview frame texture + generation counter to trigger re-render.
     pub preview: Option<eframe::egui::TextureHandle>,
     pub preview_dirty: bool,
@@ -1715,6 +1743,9 @@ impl SuiteState {
             presets_file: None,
             treating: None,
             board_open: false,
+            mending: false,
+            spot_heal: true,
+            spot_radius: 0.03,
             preview: None,
             preview_dirty: true,
             preview_exact: true,
@@ -1740,6 +1771,26 @@ impl SuiteState {
 
     /// Creates a new empty project tab and switches to it. Returns its index. `taken`
     /// holds the names of saved projects, so a new one is not named like one of them.
+    /// Opens `photo` as a photo project of its own, its one clip on the timeline and
+    /// its export a full-size JPEG.
+    pub fn new_photo_project(&mut self, photo: PathBuf, size: (u32, u32)) -> usize {
+        let name = photo.file_stem().map_or_else(|| "Photo".to_owned(), |n| n.to_string_lossy().into_owned());
+        let id = self.next_project_id;
+        self.next_project_id += 1;
+        let mut project = SuiteProject::new(id, name, self.default_export_folder.clone());
+        project.kind = ProjectKind::Photo;
+        project.export.format = FORMATS.iter().position(|f| f.1 == ExportFormat::Jpg).unwrap_or(0);
+        project.export.resolution = 0;
+        self.projects.push(project);
+        self.show_project(self.projects.len() - 1);
+        let asset = self.add_media(photo, None, size, 0.0, false);
+        if let Some(clip) = self.add_asset(asset, 0, None) {
+            self.project_mut().select(Selection::Video(clip));
+        }
+        self.mark_dirty();
+        self.active_project
+    }
+
     pub fn new_project(&mut self, taken: &[String]) -> usize {
         let name = self.fresh_name(taken);
         let id = self.next_project_id;
@@ -2075,6 +2126,7 @@ impl SuiteState {
                 filters: Vec::new(),
                 cutout: None,
                 graph: None,
+                correction: Default::default(),
                 fps: 0.0,
             route: None,
                 audio_streams: 0,
@@ -2201,6 +2253,7 @@ impl SuiteState {
             filters: Vec::new(),
             cutout: None,
             graph: None,
+            correction: Default::default(),
             fps: 0.0,
             route: None,
             audio_streams: 1,
@@ -2470,6 +2523,22 @@ impl SuiteState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_photo_opens_as_a_project_of_its_own_whose_canvas_is_its_crop() {
+        let mut suite = SuiteState::new(PathBuf::new());
+        suite.new_photo_project(PathBuf::from("Harbour.jpg"), (4000, 3000));
+        let proj = suite.project();
+        assert_eq!((proj.kind, proj.name.as_str(), proj.doc.video_clips().count()), (ProjectKind::Photo, "Harbour", 1));
+        assert_eq!(FORMATS[proj.export.format].1, ExportFormat::Jpg);
+        assert_eq!(proj.selected().map(|s| s.kind()), Some(TrackKind::Video));
+        assert_eq!(suite.canvas_size(), (4000, 3000));
+        let clip = suite.project().doc.video[0].clips[0].id;
+        suite.project_mut().doc.video_clip_mut(clip).unwrap().correction.crop = [0.0, 0.0, 0.5, 1.0];
+        assert_eq!(suite.canvas_size(), (2000, 3000), "the canvas follows the crop");
+        let saved = suite.project().to_json();
+        assert!(saved.contains("\"Photo\"") && saved.contains("\"crop\""));
+    }
 
     #[test]
     fn the_library_treats_the_clips_it_is_given_and_keeps_presets() {
@@ -3129,7 +3198,7 @@ mod tests {
         assert_eq!(project.doc.video[0].clips[0].id, 2);
         assert_eq!(project.doc.audio.iter().map(|t| t.clips.len()).collect::<Vec<_>>(), [1, 1], "overlapping sounds get a track each");
         assert!(project.save(&folder).unwrap(), "it is written again in the new form");
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 29"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 30"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

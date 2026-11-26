@@ -135,6 +135,18 @@ pub fn pick_media_files() -> Vec<PathBuf> {
     }
 }
 
+/// Asks for one photo.
+pub fn pick_photo() -> Option<PathBuf> {
+    unsafe {
+        let dialog = CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+        let kinds = [COMDLG_FILTERSPEC { pszName: w!("Photos"), pszSpec: w!("*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp;*.tif;*.tiff;*.heic") }];
+        let _ = dialog.SetFileTypes(&kinds);
+        dialog.Show(None).ok()?;
+        let item = dialog.GetResult().ok()?;
+        item.GetDisplayName(SIGDN_FILESYSPATH).ok().and_then(|path| owned(path)).map(PathBuf::from)
+    }
+}
+
 /// Asks for a colour look-up table file.
 pub fn pick_lut() -> Option<PathBuf> {
     unsafe {
