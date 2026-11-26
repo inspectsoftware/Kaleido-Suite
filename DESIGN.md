@@ -462,7 +462,13 @@ every codec.
    with the inspector tabs that fit it, so a page holds no state of its own beyond
    its panel sizes, and work done on one shows on the others at once. Studio keeps
    every tab, so nothing has to be found on another page to finish an edit.
-44. **The installer has no `AppMutex`.** The updater runs the setup with
+44. **Stills are PNG files beside the project.** A still is the preview's picture as
+   it was, kept in a `.stills` folder next to the project file so the project file
+   stays small and saves fast; they are read when the project's stills are first
+   wanted, and go to the Recycle Bin with the project. The comparison "before the
+   grade" is a second picture the worker draws from the same timeline with every
+   grade, table and node left out and source colour kept, only while it is shown.
+45. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
 

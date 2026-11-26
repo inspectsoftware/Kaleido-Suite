@@ -25,7 +25,11 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       timeline), Focus (sharpening, noise reduction, retiming and background removal,
       with the clip strip) and Studio (the whole editor, as before)
 - [x] Each page keeps its own panel sizes, and the page open at closing comes back
-- [ ] Spectrum: grade copying and stills to compare against
+- [x] Spectrum: copy a clip's grade (its wheels, curves, tables and nodes) and paste
+      it onto the clips chosen in the strip (Ctrl+click for more) or onto every
+      clip; a dot marks graded clips
+- [x] Spectrum: stills of the viewer kept with the project, and a wipe in the viewer
+      between the picture and a still or the same frame before the grade
 - [ ] FX: a library of every effect to drag onto clips, the board full size, effect
       presets
 - [ ] Focus: photo projects; crop, straighten, perspective and lens; auto enhance;

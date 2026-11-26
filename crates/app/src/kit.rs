@@ -260,6 +260,7 @@ pub fn button_w(ui: &Ui, glyph: &str, label: &str, chevron: bool) -> f32 {
 
 pub fn button(ui: &Ui, r: Rect, salt: impl Salt, glyph: &str, label: &str, chevron: bool, kind: Kind) -> Response {
     let resp = ui.interact(r, ui.scope_id().with(salt), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
     let p = ui.painter();
     let fg = TEXT;
     match kind {

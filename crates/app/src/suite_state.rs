@@ -8,7 +8,7 @@ use kaleido_suite_media::{
     plugins::{Effect, open as open_plugin},
     retime::Retime,
     export::{AudioClipSpec, ExportConfig, ExportFormat, Speed, TextClipSpec, TimelineSpec, VideoClipSpec},
-    fx::{ColorGrade, Effects, SourceColour, TextOverlay, Tone, Transform},
+    fx::{ColorGrade, Effects, Node, SourceColour, TextOverlay, Tone, Transform, load_photo},
 };
 use crate::doc::*;
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,67 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
+
+/// What the viewer sets beside the picture, left of the wipe.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Compare {
+    #[default]
+    Off,
+    /// The same frame with every grade left out.
+    Before,
+    /// One of the project's stills, by its place in the gallery.
+    Still(usize),
+}
+
+/// A picture kept to compare grades against, with the file it is kept in.
+pub struct Still {
+    pub picture: (usize, usize, Vec<u8>),
+    pub file: Option<PathBuf>,
+    pub texture: Option<eframe::egui::TextureHandle>,
+}
+
+/// A clip's grade as copied, to paste onto other clips.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GradeCopy {
+    pub grade: ColorGrade,
+    pub tone: Tone,
+    pub lut: Option<PathBuf>,
+    pub lut_strength: f32,
+    pub nodes: Vec<Node>,
+}
+
+impl GradeCopy {
+    pub fn of(clip: &VideoClip) -> GradeCopy {
+        GradeCopy { grade: clip.grade, tone: clip.tone.clone(), lut: clip.lut.clone(), lut_strength: clip.lut_strength, nodes: clip.nodes.clone() }
+    }
+
+    pub fn onto(&self, clip: &mut VideoClip) {
+        clip.grade = self.grade;
+        clip.tone = self.tone.clone();
+        clip.lut = self.lut.clone();
+        clip.lut_strength = self.lut_strength;
+        clip.nodes = self.nodes.clone();
+    }
+
+    /// Whether a clip with this grade looks other than it was shot.
+    pub fn changes(&self) -> bool {
+        *self != GradeCopy { grade: ColorGrade::default(), tone: Tone::default(), lut: None, lut_strength: self.lut_strength, nodes: Vec::new() }
+    }
+}
+
+/// `spec` with every clip's grade, tables and nodes left out, its source colour kept.
+pub fn ungraded(mut spec: TimelineSpec) -> TimelineSpec {
+    for clip in &mut spec.video_clips {
+        clip.grade = ColorGrade::default();
+        clip.tone = Tone::default();
+        clip.lut = None;
+        clip.nodes.clear();
+        if let Some(inner) = clip.nested.take() {
+            clip.nested = Some(Box::new(ungraded(*inner)));
+        }
+    }
+    spec
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum InspectorTab {
@@ -377,6 +438,10 @@ pub struct SuiteProject {
     pub file: Option<PathBuf>,
     #[serde(skip)]
     saved: String,
+    /// The stills grabbed to compare against, read from beside the file when first
+    /// wanted.
+    #[serde(skip)]
+    stills: Option<Vec<Still>>,
 }
 
 impl SuiteProject {
@@ -399,6 +464,45 @@ impl SuiteProject {
             history: History::default(),
             file: None,
             saved: String::new(),
+            stills: None,
+        }
+    }
+
+    /// The folder beside the project's file that keeps its stills.
+    pub fn stills_folder(&self) -> Option<PathBuf> {
+        self.file.as_ref().map(|file| file.with_extension("stills"))
+    }
+
+    /// The project's stills, oldest first.
+    pub fn stills(&mut self) -> &mut Vec<Still> {
+        let folder = self.stills_folder();
+        self.stills.get_or_insert_with(|| {
+            let mut files: Vec<PathBuf> = folder.and_then(|f| std::fs::read_dir(f).ok()).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "png")).collect();
+            files.sort();
+            files.into_iter().filter_map(|file| load_photo(&file, None).ok().map(|picture| Still { picture, file: Some(file), texture: None })).collect()
+        })
+    }
+
+    /// Keeps `picture` as a still, in the project's stills folder when it has a file.
+    pub fn grab_still(&mut self, picture: (usize, usize, Vec<u8>)) {
+        let folder = self.stills_folder();
+        let stills = self.stills();
+        let file = folder.and_then(|folder| {
+            std::fs::create_dir_all(&folder).ok()?;
+            let file = (stills.len() + 1..).map(|n| folder.join(format!("still-{n:04}.png"))).find(|f| !f.exists())?;
+            kaleido_engine::save_picture(&file, picture.0 as u32, picture.1 as u32, &picture.2, false).ok()?;
+            Some(file)
+        });
+        stills.push(Still { picture, file, texture: None });
+    }
+
+    pub fn remove_still(&mut self, index: usize) {
+        let stills = self.stills();
+        if index < stills.len() {
+            let still = stills.remove(index);
+            if let Some(file) = still.file {
+                let _ = std::fs::remove_file(file);
+            }
         }
     }
 
@@ -1446,6 +1550,16 @@ pub struct SuiteState {
     /// The last mix measured: its sound's fingerprint and its loudness.
     pub measured: Option<(u64, kaleido_suite_media::loudness::Loudness)>,
     next_job: u64,
+    /// What the viewer compares the picture with, on the Spectrum page.
+    pub compare: Compare,
+    /// Where the wipe between the comparison and the picture is, from 0 to 1 across.
+    pub wipe: f32,
+    /// The picture with its grades left out, while the viewer compares with it.
+    pub before: Option<eframe::egui::TextureHandle>,
+    /// The last preview picture's pixels, kept for a still.
+    pub shown: Option<(usize, usize, Vec<u8>)>,
+    /// The grade copied to paste onto other clips.
+    pub copied_grade: Option<GradeCopy>,
     /// Current rendered preview frame texture + generation counter to trigger re-render.
     pub preview: Option<eframe::egui::TextureHandle>,
     pub preview_dirty: bool,
@@ -1494,6 +1608,11 @@ impl SuiteState {
             scopes: None,
             jobs_anchor: eframe::egui::Pos2::ZERO,
             next_job: 1,
+            compare: Compare::Off,
+            wipe: 0.5,
+            before: None,
+            shown: None,
+            copied_grade: None,
             preview: None,
             preview_dirty: true,
             preview_exact: true,
@@ -1574,6 +1693,34 @@ impl SuiteState {
         let active = if self.active_project > idx || self.active_project >= self.projects.len() { self.active_project.saturating_sub(1) } else { self.active_project };
         self.show_project(active.min(self.projects.len() - 1));
         Some(closed)
+    }
+
+    /// Copies the selected video clip's grade, and says whether there was one.
+    pub fn copy_grade(&mut self) -> bool {
+        let proj = self.project();
+        let Some(Selection::Video(id)) = proj.selected() else { return false };
+        let copied = proj.doc.video_clips().find(|c| c.id == id).map(GradeCopy::of);
+        self.copied_grade = copied;
+        self.copied_grade.is_some()
+    }
+
+    /// Pastes the copied grade onto the selected video clips, or onto every video clip
+    /// of the sequence, and says onto how many.
+    pub fn paste_grade(&mut self, everywhere: bool) -> usize {
+        let Some(copied) = self.copied_grade.clone() else { return 0 };
+        let proj = self.project_mut();
+        let chosen: Vec<u64> = proj.selection.iter().filter_map(|s| if let Selection::Video(id) = s { Some(*id) } else { None }).collect();
+        let mut pasted = 0;
+        for clip in proj.doc.video.iter_mut().flat_map(|t| t.clips.iter_mut()) {
+            if everywhere || chosen.contains(&clip.id) {
+                copied.onto(clip);
+                pasted += 1;
+            }
+        }
+        if pasted > 0 {
+            self.mark_dirty();
+        }
+        pasted
     }
 
     pub fn mark_dirty(&mut self) {

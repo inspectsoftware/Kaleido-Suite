@@ -559,6 +559,9 @@ mod shots {
         state.suite.add_asset_to_timeline(two, None);
         state.suite.project_mut().selection.clear();
         let second = state.suite.project().doc.video[0].clips[1].clone();
+        let first = state.suite.project().doc.video[0].clips[0].id;
+        state.suite.project_mut().doc.video_clip_mut(first).unwrap().grade.saturation = 0.4;
+        state.suite.shown = Some((4, 2, vec![90; 32]));
         let mut harness = egui_kittest::Harness::builder().with_size(DESIGN).build_ui_state(
             |ui, state: &mut State| {
                 kit::install(ui.ctx());
@@ -575,6 +578,25 @@ mod shots {
         harness.run_steps(2);
         let proj = harness.state().suite.project();
         assert_eq!((proj.selected(), proj.playhead), (Some(doc::Selection::Video(second.id)), second.timeline_start), "the strip picks the clip and goes to it");
+
+        harness.get_by_label("1  one.mp4").click();
+        harness.run_steps(2);
+        harness.get_by_label("Copy grade").click();
+        harness.run_steps(2);
+        harness.get_by_label("2  two.mp4").click();
+        harness.run_steps(2);
+        harness.get_by_label("Paste grade").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.project().doc.video[0].clips[1].grade.saturation, 0.4, "the first clip's grade is pasted onto the second");
+        harness.get_by_label("Still").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state_mut().suite.project_mut().stills().len(), 1);
+        assert_eq!(harness.state().suite.compare, suite_state::Compare::Still(0), "a new still is compared at once");
+        harness.get_by_label("Still 1").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.compare, suite_state::Compare::Off, "clicking the compared still stops comparing");
+        let spec = harness.state().suite.project().to_timeline_spec();
+        assert!(suite_state::ungraded(spec).video_clips.iter().all(|c| c.grade.saturation == 0.0));
         harness.key_press_modifiers(Modifiers::SHIFT, Key::Num4);
         harness.run_steps(2);
         assert_eq!(harness.state().page, state::Page::Studio);
@@ -750,6 +772,10 @@ mod shots {
             state.suite.project_mut().doc.video_clip_mut(first).unwrap().graph = None;
             state.suite.project_mut().select(doc::Selection::Video(first));
             state.page = state::Page::Spectrum;
+            let gradient: Vec<u8> = (0..320 * 180).flat_map(|i| { let v = (i % 320 * 255 / 320) as u8; [v, v / 2, 255 - v, 255] }).collect();
+            state.suite.project_mut().grab_still((320, 180, gradient));
+            state.suite.compare = suite_state::Compare::Still(0);
+            state.suite.wipe = 0.4;
         }
         shot_at(vec2(1280.0, 800.0), 1.5, "suite-spectrum.png");
         state.borrow_mut().page = state::Page::Fx;

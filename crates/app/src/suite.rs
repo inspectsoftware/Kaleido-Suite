@@ -6,7 +6,7 @@ use crate::{
     doc::{Aspect, Clip, Doc, PluginTarget, Edge, MediaKind, Pace, SECOND, Transition, paced_drag, timecode, Selection, Span, Ticks, TrackKind, TrackRef, secs, snap_near, ticks},
     kit::*,
     state::{Action, Page, State},
-    suite_state::{BitratePreset, Drag, FilterAsk, SourceView, Tool, TrackRequest, FORMATS, FRAME_RATES, InspectorTab, JobState, PRESETS, RESOLUTIONS, SuiteState, free_path, saved_projects},
+    suite_state::{BitratePreset, Compare, Drag, FilterAsk, GradeCopy, SourceView, ungraded, Tool, TrackRequest, FORMATS, FRAME_RATES, InspectorTab, JobState, PRESETS, RESOLUTIONS, SuiteState, free_path, saved_projects},
     win,
 };
 use eframe::egui::*;
@@ -41,7 +41,7 @@ type Picture = (usize, usize, Vec<u8>);
 
 pub enum SuiteAsk {
     LoadAsset(PathBuf),
-    RenderPreview { t: f32, exact: bool, timeline: TimelineSpec, size: (usize, usize), scopes: bool },
+    RenderPreview { t: f32, exact: bool, timeline: TimelineSpec, size: (usize, usize), scopes: bool, before: Option<TimelineSpec> },
     Export { job: u64, timeline: TimelineSpec, config: ExportConfig, at_secs: f32, cancel: Arc<AtomicBool> },
     ExportFrame { timeline: TimelineSpec, at_secs: f32, width: u32, height: u32, output: PathBuf, jpeg: bool },
     TrackWindow(TrackRequest),
@@ -67,7 +67,7 @@ pub enum SuiteFound {
     Peaks { path: PathBuf, stream: usize, peaks: Arc<[f32]> },
     Beats { path: PathBuf, beats: Vec<f32> },
     Measured(u64, Loudness),
-    Preview { picture: Picture, undecodable: bool, scopes: Option<[Picture; 3]> },
+    Preview { picture: Picture, undecodable: bool, scopes: Option<[Picture; 3]>, before: Option<Picture> },
     JobProgress(u64, f32),
     JobDone(u64, Result<PathBuf, String>),
     FrameDone(Result<PathBuf, String>),
@@ -266,10 +266,11 @@ pub fn worker(wake: impl Fn() + Send + Sync + 'static) -> SuiteWorker {
                         let _ = tx_out.send(SuiteFound::AssetLoaded { path, found, duration, size, fps, audio_tracks, thumb });
                         wake();
                     }
-                    SuiteAsk::RenderPreview { t, exact, timeline, size: (pw, ph), scopes } => {
+                    SuiteAsk::RenderPreview { t, exact, timeline, size: (pw, ph), scopes, before } => {
                         let (rgba, undecodable) = renderer.render(&timeline, t, pw, ph, exact).unwrap_or_else(|why| (vec![0; pw * ph * 4], Some(PathBuf::from(why))));
                         let scopes = scopes.then(|| [waveform(&rgba, pw, ph), vectorscope(&rgba), histogram(&rgba)]);
-                        let _ = tx_out.send(SuiteFound::Preview { picture: (pw, ph, rgba), undecodable: undecodable.is_some(), scopes });
+                        let before = before.and_then(|spec| renderer.render(&spec, t, pw, ph, exact).ok()).map(|(pixels, _)| (pw, ph, pixels));
+                        let _ = tx_out.send(SuiteFound::Preview { picture: (pw, ph, rgba), undecodable: undecodable.is_some(), scopes, before });
                         wake();
                     }
                     SuiteAsk::Export { job, timeline, config, at_secs, cancel } => {
@@ -388,17 +389,19 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
                     proj.learn_file(&path, length, size, fps, audio_tracks);
                 }
             }
-            SuiteFound::Preview { picture, undecodable, scopes } => {
+            SuiteFound::Preview { picture, undecodable, scopes, before } => {
                 s.suite.preview_undecodable = undecodable;
                 if let Some(pictures) = scopes {
                     s.suite.scopes = Some(pictures.map(|picture| make_tex("suite-scope", picture)));
                 }
+                s.suite.before = before.map(|picture| make_tex("suite-before", picture));
                 let image = ColorImage::from_rgba_unmultiplied([picture.0, picture.1], &picture.2);
                 match &mut s.suite.preview {
                     Some(tex) if tex.size() == image.size => tex.set_partial([0, 0], image, TextureOptions::LINEAR),
                     Some(tex) => tex.set(image, TextureOptions::LINEAR),
                     None => s.suite.preview = Some(ctx.load_texture("suite-preview", image, TextureOptions::LINEAR)),
                 }
+                s.suite.shown = Some(picture);
             }
             SuiteFound::Codecs(codecs) => s.codecs = codecs,
             SuiteFound::JobProgress(id, p) => {
@@ -580,12 +583,14 @@ pub fn take(worker: &mut SuiteWorker, s: &mut State, ctx: &Context) {
         let mask = s.suite.mask_shown.filter(|(id, _)| selected == Some(Selection::Video(*id)));
         let matte = s.suite.matte_shown.filter(|id| selected == Some(Selection::Video(*id)));
         let (timeline, t) = s.suite.source_spec().unwrap_or_else(|| (s.suite.project().preview_spec_showing(mask, matte), secs(s.suite.project().playhead)));
+        let before = (s.page == Page::Spectrum && s.suite.compare == Compare::Before && s.suite.source.is_none()).then(|| ungraded(timeline.clone()));
         let _ = worker.tx.send(SuiteAsk::RenderPreview {
             t,
             exact: s.suite.preview_exact,
             timeline,
             size: (((w as f32 * fit) as usize).max(2), ((h as f32 * fit) as usize).max(2)),
             scopes: s.suite.scopes_open || s.page == Page::Spectrum,
+            before,
         });
     }
 }
@@ -813,16 +818,22 @@ fn pages_bar(ui: &mut Ui, r: Rect, s: &mut State) {
 /// takes the playhead to its start.
 fn clip_strip(ui: &mut Ui, r: Rect, s: &mut State) {
     let inner = tile(ui, r, "Clips", "", false);
-    let mut clips: Vec<(u64, Ticks, String, PathBuf)> = s.suite.project().doc.video_clips().filter(|c| c.sequence.is_none() || c.angle.is_some()).map(|c| (c.id, c.timeline_start, c.name.clone(), c.path.clone())).collect();
+    if s.page == Page::Spectrum {
+        grade_buttons(ui, r, s);
+    }
+    let mut clips: Vec<(u64, Ticks, String, PathBuf, bool)> = s.suite.project().doc.video_clips().filter(|c| c.sequence.is_none() || c.angle.is_some()).map(|c| (c.id, c.timeline_start, c.name.clone(), c.path.clone(), GradeCopy::of(c).changes())).collect();
     clips.sort_by_key(|c| c.1);
-    let picked = s.suite.project().selected();
+    let stills = if s.page == Page::Spectrum { still_textures(ui.ctx(), s) } else { Vec::new() };
+    let adding = ui.input(|i| i.modifiers.ctrl || i.modifiers.shift);
     let mut pick = None;
+    let mut compare = None;
+    let mut forget = None;
     let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
     ScrollArea::horizontal().id_salt("suite-clip-strip").auto_shrink(false).show(&mut child, |ui| {
         ui.horizontal(|ui| {
-            for (n, (id, start, name, path)) in clips.iter().enumerate() {
+            for (n, (id, start, name, path, graded)) in clips.iter().enumerate() {
                 let (cell, resp) = ui.allocate_exact_size(vec2(132.0, inner.height() - 4.0), Sense::click());
-                let chosen = picked == Some(Selection::Video(*id));
+                let chosen = s.suite.project().is_selected(Selection::Video(*id));
                 card(ui, cell, if chosen { LIFTED } else if resp.hovered() { RAISED } else { INSET });
                 let thumb = Rect::from_min_max(cell.min + vec2(6.0, 6.0), pos2(cell.right() - 6.0, cell.bottom() - 22.0));
                 match s.suite.thumbs.get(path) {
@@ -832,6 +843,9 @@ fn clip_strip(ui: &mut Ui, r: Rect, s: &mut State) {
                     None => {
                         ui.painter().rect_filled(thumb, R - 3.0, SUNK);
                     }
+                }
+                if *graded {
+                    ui.painter().circle_filled(thumb.right_top() + vec2(-8.0, 8.0), 4.0, LIT);
                 }
                 if chosen {
                     outline(ui.painter(), cell, R, 1.5, ACCENT);
@@ -846,13 +860,70 @@ fn clip_strip(ui: &mut Ui, r: Rect, s: &mut State) {
             if clips.is_empty() {
                 ui.label(eframe::egui::RichText::new("The timeline has no video or photo clips yet").color(FAINT));
             }
+            if !stills.is_empty() {
+                let (gap, _) = ui.allocate_exact_size(vec2(17.0, inner.height() - 4.0), Sense::hover());
+                ui.painter().line_segment([gap.center_top() + vec2(0.0, 6.0), gap.center_bottom() - vec2(0.0, 6.0)], Stroke::new(1.0, LINE));
+            }
+            for (n, texture) in stills.iter().enumerate() {
+                let (cell, resp) = ui.allocate_exact_size(vec2(132.0, inner.height() - 4.0), Sense::click());
+                let chosen = s.suite.compare == Compare::Still(n);
+                card(ui, cell, if chosen { LIFTED } else if resp.hovered() { RAISED } else { INSET });
+                let thumb = Rect::from_min_max(cell.min + vec2(6.0, 6.0), pos2(cell.right() - 6.0, cell.bottom() - 22.0));
+                picture(ui, thumb, texture, R - 3.0);
+                if chosen {
+                    outline(ui.painter(), cell, R, 1.5, LIT);
+                }
+                let label = format!("Still {}", n + 1);
+                resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
+                ui.painter().text(pos2(cell.left() + 8.0, cell.bottom() - 11.0), Align2::LEFT_CENTER, &label, f(11.5), if chosen { TEXT } else { DIM });
+                if resp.hovered() && icon_button(ui, Rect::from_min_size(pos2(cell.right() - 30.0, cell.bottom() - 24.0), vec2(26.0, 22.0)), ("suite-still-forget", n), ico::DELETE).on_hover_text("Forget this still").clicked() {
+                    forget = Some(n);
+                } else if resp.clicked() {
+                    compare = Some(n);
+                }
+            }
         });
     });
     if let Some((id, start)) = pick {
         let proj = s.suite.project_mut();
-        proj.select(Selection::Video(id));
-        proj.set_playhead(start);
+        if adding {
+            proj.toggle_selected(Selection::Video(id));
+        } else {
+            proj.select(Selection::Video(id));
+            proj.set_playhead(start);
+        }
         s.suite.mark_dirty();
+    }
+    if let Some(n) = compare {
+        s.suite.compare = if s.suite.compare == Compare::Still(n) { Compare::Off } else { Compare::Still(n) };
+    }
+    if let Some(n) = forget {
+        s.suite.project_mut().remove_still(n);
+        s.suite.compare = Compare::Off;
+    }
+}
+
+/// Copying the selected clip's grade, and pasting it onto the chosen clips or all.
+fn grade_buttons(ui: &mut Ui, r: Rect, s: &mut State) {
+    let mut row = Row(Rect::from_min_max(pos2(r.left() + 120.0, r.top() + 6.0), pos2(r.right() - 10.0, r.top() + 36.0)));
+    let all_w = button_w(ui, "", "Paste to all", false);
+    let pasting = s.suite.copied_grade.is_some();
+    if pasting && button(ui, row.right(all_w), "suite-paste-all", "", "Paste to all", false, Kind::Ghost).on_hover_text("Give every clip of the sequence the copied grade").clicked() {
+        let n = s.suite.paste_grade(true);
+        s.say(format!("Grade pasted onto {n} clips"), false);
+    }
+    let paste_w = button_w(ui, "", "Paste grade", false);
+    if pasting && button(ui, row.right(paste_w), "suite-paste-grade", "", "Paste grade", false, Kind::Ghost).on_hover_text("Give the chosen clips the copied grade (Ctrl+click clips to choose more)").clicked() {
+        let n = s.suite.paste_grade(false);
+        s.say(if n == 1 { "Grade pasted".to_owned() } else { format!("Grade pasted onto {n} clips") }, n == 0);
+    }
+    let copy_w = button_w(ui, "", "Copy grade", false);
+    if button(ui, row.right(copy_w), "suite-copy-grade", "", "Copy grade", false, Kind::Ghost).on_hover_text("Copy this clip's grade, tables and nodes").clicked() {
+        if s.suite.copy_grade() {
+            s.say("Grade copied", false);
+        } else {
+            s.say("Pick a video or photo clip to copy its grade", true);
+        }
     }
 }
 
@@ -1092,6 +1163,10 @@ fn projects_modal(ui: &mut Ui, full: Rect, s: &mut State) {
             s.suite.close_project(idx);
         }
         if win::recycle(&file) {
+            let stills = file.with_extension("stills");
+            if stills.is_dir() {
+                win::recycle(&stills);
+            }
             s.say("Project moved to the Recycle Bin", false);
         } else {
             s.say("Could not move the project to the Recycle Bin", true);
@@ -1521,6 +1596,9 @@ fn preview_panel(ui: &mut Ui, r: Rect, s: &mut State) {
             }
             _ => {}
         }
+        if s.page == Page::Spectrum {
+            compare_wipe(ui, shown, s);
+        }
         if s.suite.preview_undecodable {
             let why = "A clip here cannot be shown: its file is missing, or Windows has no decoder for its codec (HEVC and AV1 need the Windows Video Extensions).";
             let text = p.layout(why.to_owned(), f(12.0), TEXT, shown.width() - 24.0);
@@ -1552,12 +1630,12 @@ fn preview_panel(ui: &mut Ui, r: Rect, s: &mut State) {
         s.suite.project_mut().export.sync_preset_bitrate(src);
         s.suite.export_open = true;
     }
-    if icon_button(ui, row.right(34.0), "suite-scopes", ico::SCOPES).on_hover_text("Scopes: waveform, vectorscope and histogram").clicked() {
+    if s.page != Page::Spectrum && icon_button(ui, row.right(34.0), "suite-scopes", ico::SCOPES).on_hover_text("Scopes: waveform, vectorscope and histogram").clicked() {
         s.suite.scopes_open ^= true;
         s.suite.mixer_open = false;
         s.suite.mark_dirty();
     }
-    if icon_button(ui, row.right(34.0), "suite-mixer", ico::SOUND).on_hover_text("Mixer: track levels, buses and the master").clicked() {
+    if s.page != Page::Spectrum && icon_button(ui, row.right(34.0), "suite-mixer", ico::SOUND).on_hover_text("Mixer: track levels, buses and the master").clicked() {
         s.suite.mixer_open ^= true;
         s.suite.scopes_open = false;
     }
@@ -1565,6 +1643,9 @@ fn preview_panel(ui: &mut Ui, r: Rect, s: &mut State) {
         s.actions.push(Action::ExportFrame);
     }
     row.right(6.0);
+    if s.page == Page::Spectrum {
+        return compare_controls(ui, &mut row, s);
+    }
     let canvas = s.suite.project().doc.canvas;
     let backgrounds = [Background::Black, Background::White, Background::Blur];
     let back_at = backgrounds.iter().position(|b| *b == canvas.background).unwrap_or(0);
@@ -1579,6 +1660,84 @@ fn preview_panel(ui: &mut Ui, r: Rect, s: &mut State) {
     }
     if let Some(pick) = shape {
         s.suite.project_mut().doc.canvas.aspect = Aspect::ALL[pick];
+        s.suite.mark_dirty();
+    }
+}
+
+fn still_textures(ctx: &Context, s: &mut State) -> Vec<TextureHandle> {
+    s.suite
+        .project_mut()
+        .stills()
+        .iter_mut()
+        .enumerate()
+        .map(|(n, still)| {
+            let (w, h, rgba) = &still.picture;
+            still.texture.get_or_insert_with(|| ctx.load_texture(format!("suite-still-{n}"), ColorImage::from_rgba_unmultiplied([*w, *h], rgba), TextureOptions::LINEAR)).clone()
+        })
+        .collect()
+}
+
+/// The comparison left of the wipe, over the picture `shown`, and the wipe's handle.
+fn compare_wipe(ui: &Ui, shown: Rect, s: &mut State) {
+    let (reference, name) = match s.suite.compare {
+        Compare::Off => return,
+        Compare::Before => (s.suite.before.clone(), "Before".to_owned()),
+        Compare::Still(n) => (still_textures(ui.ctx(), s).get(n).cloned(), format!("Still {}", n + 1)),
+    };
+    let Some(reference) = reference else { return };
+    let x = shown.left() + shown.width() * s.suite.wipe.clamp(0.0, 1.0);
+    let left = Rect::from_min_max(shown.min, pos2(x, shown.bottom()));
+    let p = ui.painter();
+    p.add(epaint::RectShape::filled(left, 0.0, Color32::WHITE).with_texture(reference.id(), Rect::from_min_max(pos2(0.0, 0.0), pos2(s.suite.wipe.clamp(0.0, 1.0), 1.0))));
+    p.line_segment([pos2(x, shown.top()), pos2(x, shown.bottom())], Stroke::new(1.5, LIT));
+    let label = |at: Pos2, align: Align2, text: &str| {
+        let galley = p.layout_no_wrap(text.to_owned(), f(11.5), TEXT);
+        let back = align.anchor_size(at, galley.size() + vec2(12.0, 6.0));
+        p.rect_filled(back, R - 3.0, Color32::from_black_alpha(170));
+        p.galley(back.min + vec2(6.0, 3.0), galley, TEXT);
+    };
+    label(shown.left_top() + vec2(8.0, 8.0), Align2::LEFT_TOP, &name);
+    label(shown.right_top() + vec2(-8.0, 8.0), Align2::RIGHT_TOP, "Now");
+    let grip = Rect::from_center_size(pos2(x, shown.center().y), vec2(16.0, shown.height()));
+    let handle = ui.interact(grip, ui.scope_id().with("suite-wipe"), Sense::drag());
+    handle.widget_info(|| WidgetInfo::labeled(Role::Slider, true, "Wipe"));
+    if handle.hovered() || handle.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+    }
+    if let (true, Some(pos)) = (handle.dragged(), handle.interact_pointer_pos()) {
+        s.suite.wipe = ((pos.x - shown.left()) / shown.width().max(1.0)).clamp(0.0, 1.0);
+    }
+    ui.painter().circle_filled(pos2(x, shown.center().y), 6.0, LIT);
+}
+
+/// The Spectrum page's viewer controls: what to compare with, and a still to keep.
+fn compare_controls(ui: &mut Ui, row: &mut Row, s: &mut State) {
+    let still_w = button_w(ui, ico::PLUS, "Still", false);
+    if button(ui, row.right(still_w), "suite-grab-still", ico::PLUS, "Still", false, Kind::Plain).on_hover_text("Keep this picture as a still, to compare grades against").clicked() {
+        if let Some(picture) = s.suite.shown.clone() {
+            s.suite.project_mut().grab_still(picture);
+            let count = s.suite.project_mut().stills().len();
+            s.suite.compare = Compare::Still(count - 1);
+            s.say(&format!("Still {count} kept"), false);
+        }
+    }
+    row.right(6.0);
+    let count = s.suite.project_mut().stills().len();
+    let mut names = vec!["No comparison".to_owned(), "Before the grade".to_owned()];
+    names.extend((1..=count).map(|n| format!("Still {n}")));
+    let at = match s.suite.compare {
+        Compare::Off => 0,
+        Compare::Before => 1,
+        Compare::Still(n) if n < count => n + 2,
+        Compare::Still(_) => 0,
+    };
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    if let Some(pick) = dropdown(ui, row.right(176.0).shrink2(vec2(0.0, 1.0)), "suite-compare", &names, at) {
+        s.suite.compare = match pick {
+            0 => Compare::Off,
+            1 => Compare::Before,
+            n => Compare::Still(n - 2),
+        };
         s.suite.mark_dirty();
     }
 }
