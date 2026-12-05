@@ -66,6 +66,7 @@ beside it.
 | Compositor | `gpu.rs` | Direct3D 11, on the graphics card or, without one, on Windows' software renderer (WARP). Each layer is uploaded as a texture and drawn as a quad, fitted inside the canvas and then moved, scaled and turned, at its opacity, premultiplied, with one blend state per blend mode, inside its crop (a scissor rectangle, for wipes), its pixels graded, sharpened or blurred and looked up in its table on the way. A blurred background is the bottom picture drawn to cover an eighth-size target and blurred there in two directions, twice. The canvas is read back as RGBA. Shaders are compiled when it starts (`D3DCompile`). Tested on WARP. |
 | Beats | `beats.rs` | A song's beats: how much louder each hundredth of a second gets (low sound counted twice), the tempo as the shortest strong period of that between 60 and 180 beats a minute, and a grid at that tempo placed where the onsets line up best. Tested on a click track. |
 | Tracking | `track.rs` | Follows a window's patch through a clip: the file decoded small and in grey, around the playhead up to thirty seconds each way, each frame's patch found in the next by the least sum of differences within ten pixels. Tested on a moving square, and on a real file in the hardware test. |
+| Filmstrips | `strip.rs` | A video's small pictures at even steps for the frames on its clips (`strip_step`: a quarter of a second up to four seconds, a four-hundredth of its length between), each from the nearest keyframe on, through the same readers as the export. Tested in the hardware test on an exported file. |
 | Retiming | `retime.rs` | The picture between two frames: blended, or by optical flow — block motion on a quarter-size grey picture (8 × 8 blocks, six steps each way, a nudge toward no motion, a 3 × 3 median after), interpolated per pixel, both frames sampled along it to the moment and mixed. Tested on a moving square. |
 | Plugins | `plugins.rs` | A CLAP host written against the C ABI: finding `.clap` files, loading each once (its entry kept until its last plugin goes), listing its plugins, making one at 48 kHz, reading and setting its parameters (as events with the next block), and running it over stereo sound in blocks of 512. A chain is the slots of a timeline made into plugins. Tested with a gain plugin built into the tests. |
 | VST3 | `vst3.rs` | A VST3 host written against the SDK's COM-style interfaces: the module loaded once (`InitDll`, `GetPluginFactory`, `ExitDll`), its audio effect classes listed, a component made with its processor and its controller (the same object, or a separate one connected to it), stereo buses set up, parameter changes handed over in each block as queues the host owns. Tested with a gain plugin built into the tests whose controller is separate. |
@@ -153,10 +154,13 @@ The app's files:
 | `state.rs` | The window's plain data, the actions it queues, and the settings file (`export.folder=`). |
 | `doc.rs` | What an edit is made of, with no window code: time in whole ticks, 705,600,000 a second (flicks), which every common frame rate and sound rate divides exactly, and a frame rate for each timeline; the media bin; the tracks (`Track<C>` for each kind of clip, with one set of operations for all three kinds: overwrite, close up, insert into the main track, ripple remove, split); adding and removing tracks, moving a clip between them, snapping targets, relinking, and bringing a version 1 project up to date. Unit tested. |
 | `suite_state.rs` | Projects (one tab each) and the edits a user makes on them: add media to a track, split at the playhead, detach audio, delete or ripple delete the selection, what reading a file teaches; the selection (several clips), undo and redo, the project files, the export dialog's choices and what they come to. Unit tested. |
-| `suite.rs` | Drawing it: the project tabs, the media bin, the preview, the timeline, the inspector (colour, effects, text, sound) and the export dialog. The timeline is one widget for any number of tracks: it draws only the clips in view, and a drag moves or trims, snaps, and changes track by the lane under the pointer. A worker thread (`suite-media`) probes files, makes thumbnails and renders the preview, and passes each export to a thread that runs them one after another (`suite-export`), reporting each job's progress by its number, so the window never waits on a file. At its start it asks the engine which codecs have a hardware encoder. |
+| `suite.rs` | Drawing it: the page dispatch, the project tabs, the viewer of Spectrum, FX and Focus, the timeline (toolbar, track heads, lanes, filmstrip clips, the curve band), the inspector tabs of Spectrum, FX and Focus, and the export dialog; Studio's frame and inspector live in `suite/studio.rs` and `suite/inspector.rs`. The timeline is one widget for any number of tracks: it draws only the clips in view, and a drag moves or trims, snaps, and changes track by the lane under the pointer. A worker thread (`suite-media`) probes files, makes thumbnails and renders the preview, and passes each export to a thread that runs them one after another (`suite-export`), reporting each job's progress by its number, so the window never waits on a file; a second thread (`suite-strip`) makes the clips' filmstrips (decision 52). At its start it asks the engine which codecs have a hardware encoder. |
+| `suite/studio.rs` | Studio's docked frame: where each part goes, the panels, the chrome and the rules that drag, the folded left rail, the row under the panels with the folding chevrons, and the status bar; the left panel's Media tab (search, kind chips, sortable columns, the files as a table or a grid, a drop zone); the viewer with the Source monitor, the program meter and the transport. |
+| `suite/inspector.rs` | The inspector's sections (Transform, Crop, Graph, Composite, Picture, Speed, Color, Effects, Transitions, Captions and Sound for a video; Sound, Speed, Beats and Captions for audio; Text, Style, Position and Motion for text): which a clip has, their titles, glyphs and row words, whether the clip has changed each, and the rows that draw each. Studio's inspector lists them all: the rail, the clip's header, Find a control and the scrolling sections. Spectrum, FX and Focus show a few under each tab (Layer is Transform and Composite, Effects is Effects and Transitions, Focus is Crop and Picture); the rows ask for what lies beyond the clip through `Wants`, carried out once they are drawn. |
 | `interchange.rs` | The edit for other editors: a CMX 3600 EDL (the main track and the first audio track, in timecode at the timeline's rate) and an OpenTimelineIO timeline (every video and audio track, gaps between clips, the markers). |
 | `keys.rs` | The shortcuts: each `Command`, its shipped chords, the user's own (`Keymap`, kept in the settings as `key.Command=Ctrl+K` lines for the changed ones only), and whether one was pressed with exactly its modifiers. |
-| `kit.rs` | The look: colours, fonts and the painted widgets, copied from Kaleido and trimmed to what Suite draws. |
+| `kit.rs` | The look: colours, fonts and the painted widgets, copied from Kaleido and trimmed to what Suite draws. `Skin` says which look they draw in: the wall's, or Studio's, which `suite::show` switches on for the Studio page only. |
+| `kit/studio.rs` | Studio's skin: its tokens (greys, rules, teal, sizes) and its widgets (buttons, segmented, dropdown and popup, slider, checkbox, rules and spaced capitals, a flat panel, the scroll bar, tabs and filter chips, a search well, key chips, the program meter, painted transport and viewer glyphs), which `kit`'s widgets hand over to while the skin is Studio. |
 | `host.rs` | The hidden host window and its messages, above. |
 | `win.rs` | The Windows calls the window needs: the data folder, Downloads, the file and folder pickers, opening a file or a link, showing a file in its folder, thumbnails, whether the window is covered. |
 | `updater.rs` | Updates, above. |
@@ -171,10 +175,20 @@ The app's files:
 - **The timeline under the pointer**: a test drives the real window off screen with
   pointer and key events (`egui_kittest`), finding clips by their accessible labels:
   it reorders the main track, moves a clip up onto V2, snaps it, trims an edge, and
-  deletes a selection of two.
+  deletes a selection of two. Others turn snapping off by the magnet, fold Studio's panels by their chevrons, step
+  the transport to the ends, scale the chosen clip by a corner of its box in the viewer, clear the program meter's clip lights, fill the screen with the viewer (F) and leave it by Esc without closing the Source monitor, mark the program's In and Out and turn Loop on and
+  off from the keys and the transport, filter and choose files in Studio's media panel, and
+  give a clip an effect from Studio's Effects tab and open and close its Mixer tab,
+  lock V1 and find its clip can be neither dragged, trimmed, cut nor deleted,
+  filter Studio's inspector by Find a control, go to a section by Alt and a
+  number or by the rail, dip a clip's end to black from its Transitions, and
+  separate a clip's sound onto an audio track from its Sound and choose it again,
+  and normalize a clip, whose button then waits for its measure, and lay the main
+  track's shots on a song's beats from the toolbar, and grow the chosen clip's
+  track with Graph and drag a key's value up its curve.
 - **Window**: `cargo test -p kaleido-suite` draws the real window from made-up
   projects, off screen, to `target/shots/suite.png`, the export dialog to
-  `suite-export.png`, the Projects window to `suite-projects.png`, the Layer tab on a 9:16 canvas to `suite-layer.png`, the Speed tab to `suite-speed.png`, the Exports list to `suite-exports.png`, the scopes to `suite-scopes.png`, the Source monitor to `suite-source.png`, the mixer to `suite-mixer.png`, the Shortcuts window to `suite-shortcuts.png`, the window at its design size to `suite-view.png`, and at that
+  `suite-export.png`, the Projects window to `suite-projects.png`, the Layer tab on a 9:16 canvas to `suite-layer.png`, the Speed tab to `suite-speed.png`, the Exports list to `suite-exports.png`, the scopes to `suite-scopes.png`, the Source monitor to `suite-source.png`, the mixer to `suite-mixer.png`, the Shortcuts window to `suite-shortcuts.png`, Studio with its media panel as a grid, the program marked and looping and V2 locked to `suite-studio.png`, Studio's Effects tab to `suite-effects.png`, Studio's inspector at Transitions to `suite-transitions.png`, at Sound with the clip ducked halfway and being measured to `suite-sound.png`, searched for "fade" with the toolbar laying shots on every 2 beats to `suite-find.png`, at Transitions with the clip's end dipped to white to `suite-dip.png`, the chosen clip's keyframe curves under it in the timeline to `suite-curves.png`, the window at its design size to `suite-view.png`, with the chosen clip's box in the viewer to `suite-box.png`, with the viewer's thirds and safe areas to `suite-guides.png`, and at that
   size with 0.6 pixels per point to `suite-zoom-small.png`. Look at them when the
   window changes.
 - **Export on real hardware**: `export_synthetic_mp4_succeeds`, marked ignored, writes
@@ -266,7 +280,13 @@ every codec.
 15. **Beats belong to the file.** They are found once per file, kept on its media bin
    entry by times of the file (like keyframes, they stay on the music when a clip is
    trimmed or slowed), drawn on every clip of it, and added to the snapping targets.
-   Project files went to version 7.
+   Project files went to version 7. A video playing its own sound has its file's
+   beats as a song does. Lay shots on beats walks the shots in time order, each
+   lasting to the first beat of the grid (every 1 to 16 beats, the `beats.every=`
+   setting) a quarter second on, or as far as its source goes; main track clips left
+   out between them keep their length and place. One chosen shot is cut on the beats
+   instead. Join undoes a cut that changed nothing, so the two pieces must be the same
+   clip either side with their source running on. Neither needed a new file version.
 16. **Exports are a queue.** The dialog closes once an export is queued, and editing
    goes on: the job holds a copy of the timeline as it was. Jobs run one at a time,
    since two exports at once would share the hardware encoder and the processor
@@ -283,7 +303,9 @@ every codec.
    on the wall clock and are silent except at normal forward speed.
 18. **The Source monitor is the preview's other face.** A file opened from the media
    bin is drawn by the same worker and compositor, as a timeline of one clip, so it
-   needs no second viewer. Its In and Out and where it is are not part of the project
+   needs no second viewer. Studio switches between them in the transport, whose
+   buttons then mark, step and go to the ends of the file instead of the timeline,
+   and offer Insert, Overwrite and Append. Its In and Out and where it is are not part of the project
    (they are not saved and not undone). Inserting at the playhead splits the clip
    there and moves what follows; overwriting covers what is there, as on any track;
    the main track closes up afterwards either way (`Doc::place_video`, `place_audio`).
@@ -307,13 +329,17 @@ every codec.
    master's (`Doc::routed_gain`), worked out when the timeline is turned into a spec,
    so playback (remixed at once), the export and the loudness measure all hear the
    mixer the same way. The meters read the waveform peaks at the playhead through those
-   levels, so they need nothing from the audio thread. Project files went to version 11.
+   levels, so they need nothing from the audio thread. Studio's program meter is the
+   loudest track that way while playing, the same left and right until the mix
+   gives its peaks per channel. Project files went to version 11.
 22. **Shortcuts are commands, panels have sizes, not places.** Every key the window
    answers to goes through the keymap, so the Shortcuts window lists all of them and a
-   rebinding is the whole story. Panels keep the one layout (media, preview,
-   inspector over the timeline) with the sizes the user dragged, kept in the settings;
-   moving panels to other places (docking) waits for a docking library that matches
-   the egui release.
+   rebinding is the whole story. Each page keeps its one layout with the sizes the
+   user dragged, kept in the settings as `layout.<Page>=`; Studio's are its frame's:
+   the left panel's width, the inspector's width and the timeline's height
+   (`layout.Studio=236,268,319` at the design size), and the 6.x `layout=` line is
+   dropped. Moving panels to other places (docking) waits for a docking library that
+   matches the egui release.
 23. **A multicam clip is a nested clip that shows one track.** Making one puts each
    angle on a track of a new sequence, lined up by the cross-correlation of the
    files' loudness envelopes (the waveforms the timeline already draws), and the clip
@@ -461,7 +487,8 @@ every codec.
    project through the same parts (viewer, timeline, clip strip, inspector), each
    with the inspector tabs that fit it, so a page holds no state of its own beyond
    its panel sizes, and work done on one shows on the others at once. Studio keeps
-   every tab, so nothing has to be found on another page to finish an edit.
+   every section, as one list of sections rather than tabs (decision 53), so nothing
+   has to be found on another page to finish an edit.
 44. **Stills are PNG files beside the project.** A still is the preview's picture as
    it was, kept in a `.stills` folder next to the project file so the project file
    stays small and saves fast; they are read when the project's stills are first
@@ -496,12 +523,22 @@ every codec.
    needed, so it costs nothing on the processor at play time; evening the light is
    a change of exposure in the grade. Both follow the source's time, so trims and
    speed keep them. Only shifts are held, not turns.
-49. **Studio has one viewer, and drawers.** Source and Program share one large
-   viewer, switched in its header; the Source monitor's file waits while Program is
-   shown, and the worker draws its picture from its own timeline of the one file.
-   The media bin (or the mixer) and the inspector (or the scopes) are drawers on
-   either side of the viewer, closed to a named tab, so a newcomer sees a picture
-   and a timeline and opens the rest when it is wanted. The timeline runs the full
+49. **Studio has one viewer in a docked frame.** Source and Program share one large
+   viewer with no header, switched in the transport under it (or in the viewer's
+   corner when the transport has no room); the Source monitor's file waits while
+   Program is shown, and the worker draws its picture from its own timeline of the
+   one file. The viewer's shape, background, scopes and mixer are in its right-click
+   menu, and the program meter beside it opens the mixer.
+   The frame fills the window under the top bar, edge to edge: the left panel (its
+   Media and Effects tabs, and a Mixer tab while the mixer is open) on the left, the viewer with the master meter, the inspector's rail
+   and the inspector (or the scopes) on the right, split by 1px rules that drag. A
+   row under them holds what Media has and a chevron that folds the left panel to
+   a rail, the transport, and the chevron that folds the inspector. A status bar
+   at the bottom shows the last message (the recent ones behind its menu) and how
+   many clips are chosen, so Studio has no floating messages. The open sides and
+   the sizes are kept in the settings (`studio.panels=`, `layout.Studio=`), and so
+   is the left panel's tab (`studio.left=effects`); 6.x
+   drawer sizes are dropped. The timeline runs the full
    width under them, with its tools (select, blade, roll, slip, slide, text) in its
    header; what its buttons used to do is in each clip's right-click menu and keys.
    Bars that cannot fit drop their least needed controls first, the ones with keys
@@ -516,6 +553,87 @@ every codec.
 51. **The installer has no `AppMutex`.** The updater runs the setup with
    `/VERYSILENT /SUPPRESSMSGBOXES`, and a mutex found in silent mode can stop the
    install. The updater's script waits for Suite to exit instead.
+52. **Filmstrips come from their own thread, one atlas per file.** The first time a
+   video's clip is drawn, a `suite-strip` thread opens the video (its proxy when it
+   has one) and decodes small pictures of it (104 × 58 at most) at even steps, four
+   a second for short videos and one every four seconds at most for long ones, in
+   batches of eight, one file at a time, so a long video never holds up the
+   preview's worker. Each file's pictures go into one texture, 32 across, filled as
+   they come; a frame on a clip shows the picture nearest its moment of the source,
+   and the file's thumbnail until that picture has come. A relink, or the file going
+   missing or changing length, drops the filmstrip and the timeline asks again.
+53. **Studio's inspector is sections with a rail.** Every section of the chosen clip
+   is in one scrolling list, each folding by its head, with a rail of their icons
+   beside it: a click or Alt and a number scrolls to one, the rail lights the one at
+   the top and dots those the clip has changed, and Find a control keeps only the
+   sections and rows whose names hold what is typed. The other pages keep their
+   tabs; a tab chosen there is the section Studio's inspector goes to, and the
+   section Studio shows is the tab they open on. Sections scrolled out of view are
+   laid out but not drawn.
+54. **The program has an In and an Out of its own.** Each sequence's doc keeps them,
+   so undo takes them back and a nested sequence starts without them; I and O mark
+   the program while no Source monitor file is open, the same frame again takes a
+   mark away, and a mark that would cross the other takes that one. The ruler shows
+   the part between them in teal. Play starts at the In when the playhead is outside
+   that part or at its end; with Loop on (Ctrl+L, kept in the settings as
+   `loop=on`) it jumps back to the In at the Out, and without it plays on to the end
+   as before. Project files went to version 32 for the program marks.
+55. **Studio's viewer zooms in the app, not in the project.** Auto fits the picture;
+   25 % to 400 % are of the canvas's own pixels, Ctrl+wheel zooms about the pointer
+   and the middle button pans, never past the picture's edges. The zoom, the pan and
+   full screen (F) are the window's, not saved; the guides (thirds, safe areas, the
+   centre) are kept in the settings as `guides=` with the kinds shown. A settled
+   picture in Studio is drawn with as many pixels as it takes on screen, from 800 up
+   to the canvas's own; while it plays or is scrubbed, and on the other pages, it
+   stays at 800 on its long side. Full screen leaves the top bar and the frame out,
+   and goes when Esc (before the Source monitor's Esc), another page or another
+   project comes.
+56. **A locked track is enforced by the doc, not the timeline.** `Track::locked` is
+   checked where an edit lands: `delete` passes locked tracks over (so a ripple
+   never moves them), `split`, `set_span` (and so roll, slip, slide and a pace
+   change) and `settle_clip` leave their clips be, `move_to_track` refuses one as
+   source or target, and `free_track`, `place_video`/`place_audio` and `add_asset`
+   go on to the next unlocked track. The timeline only mirrors it: a locked track's
+   clips take clicks but no drags, the blade and a media drop pass them by, its
+   lane is hatched and its clips are drawn at 60 %. The lock is part of the doc, so
+   undo covers it. Project files went to version 33 for the lock.
+57. **A clip's end dips to a colour in the shader.** `Effects::dip` holds black or
+   white and a length; the compositor mixes the layer toward that colour after its
+   grade, tables and nodes and before its opacity and blend, so a dip to black over
+   a white background ends black, where a fade out would show the white. White is 1,
+   diffuse white, on the 8-bit and the floating-point paths alike. The preview and
+   the export ask `dip_at` for the amount at the frame. Transitions in Studio and on
+   FX hold In (only where a clip meets it on the left), Out (None, Black, White)
+   and the picture's fades. Project files went to version 34 for the dip.
+58. **A video's sound fades apart from its picture.** `VideoClip::sound_fades` holds
+   the fade in and out of its sound, in seconds; the mix reads it, not the picture's
+   `Effects` fades, and separating the sound gives the audio clip the same fades. A
+   project from before version 35 copies its picture's fades into its sound's on
+   opening, in every sequence, so it plays as it did. Sound in Studio holds Separate
+   audio (or, once separated, where its sound is and Select its sound), Gain in dB
+   from -40 to +12 over the clip's volume (silence reads -∞ dB, a double-click
+   goes back to 0), Mute, and the sound's fades. Captions from transcript hears that
+   one clip only (`spec_of_clip`, the timeline with only it, where it is) and waits
+   while a transcript is being made. Project files went to version 35 for the
+   sound's fades.
+59. **Ducking is a gain envelope made in `voices()`.** A video or audio clip's `duck`
+   (Off, or down to -6, -12 or -18 dB) is turned into one envelope a hundredth of a
+   second apart, shared by the voices that duck as far: the key is the clips that do
+   not duck, their peaks summed each step and heard above -40 dBFS, and the gain
+   goes down over 50 ms, holds 250 ms after the key stops and comes back over 400 ms.
+   The voice multiplies its gain by the envelope at the timeline frame, so playback,
+   the remix and the export hear the same ducking, and a nested sequence's voices
+   take the outer clip's duck. Sound in Studio holds "Lower under other audio" as a
+   dropdown under its label. Project files went to version 36 for ducking.
+60. **A clip is normalized through the mix's own measure.** Normalize sends
+   `AudioAsk::Measure` the timeline with only that clip at its file's own loudness
+   (`spec_of_clip` with `unity`: the clip, its track and the master at 1, unmuted,
+   no bus), and remembers the clip with that timeline's sound fingerprint. The
+   measure that comes back with the same fingerprint sets the clip's volume to reach
+   the target (-14, -16 or -23 LUFS, the export's targets too) short of -1 dBFS and
+   within the gain slider's -40 to +12 dB; any other measure is the mix's, for the
+   export dialog. The target is a setting (`loudness.clip=`), not the project's, and
+   the button waits while a clip is measured.
 
 ## Known limits
 
@@ -557,8 +675,8 @@ DESIGN.md, in `crates/app/src/kit.rs` and `suite.rs`:
   and snaps to pixels like the outline on them. No mesh fills under an outline: their
   edges are left jagged, which shows on a small window. Outlines are never thinner
   than one screen pixel (`kit::outline`).
-- **Black, greys and white.** White is what is on or chosen; red is what went wrong,
-  nothing else.
+- **Black, greys and white.** On every page but Studio, white is what is on or
+  chosen; red is what went wrong, nothing else. Studio's on is teal (below).
 - **Alpha borders.** Outlines are white at a low alpha (`kit::BORDER`, `BORDER_HI`,
   `BORDER_HOT`), so one reads the same on the page, a panel or a picture.
 - **Concentric corners.** A shape inside another has the outer radius minus the gap
@@ -566,21 +684,87 @@ DESIGN.md, in `crates/app/src/kit.rs` and `suite.rs`:
 - **Higher is lighter.** Page 6, panel 18, chips 28 to 40, dialogs 26 (`MODAL`) with
   lighter rows and buttons in them, popups, menus and tooltips 30 (`FLOAT`). Wells,
   things you type or drag in, are darker than what holds them. No glow for depth.
-- **Masked edges.** A row or list that goes on past what is shown fades out at that
-  edge (`kit::fade`, `kit::fade_scroll`) instead of cutting a card in half.
-- No rail bars: nothing marks a row or a panel with a bar on its edge, and nothing
-  marks the open page or tab with an underline. What is open or chosen is framed: a
-  lighter fill and a 1.5 px white outline round the whole button.
+- **Masked edges.** Outside Studio, a row or list that goes on past what is shown
+  fades out at that edge (`kit::fade`, `kit::fade_scroll`) instead of cutting a card
+  in half.
+- No rail bars outside Studio: nothing marks a row or a panel with a bar on its edge,
+  and nothing marks the open page or tab with an underline. What is open or chosen is
+  framed: a lighter fill and a 1.5 px white outline round the whole button. The top
+  bar keeps this over Studio too.
 - The pages sit in the middle of the top bar, the page's name on its left and the
   project and Export on its right; each page has one place in the window.
-- Timeline clips are drawn as the thing they hold, flat and without shading: a tape
-  for a video, a cassette for a sound, a case for a photo, a sticker for a title.
-  Paper is the one light surface on the timeline, so the eye reads names there.
+- Timeline clips are filmstrips on every page that shows the timeline (Studio and
+  FX); the Studio section below says how they are drawn.
 - Labels in spaced capitals, numbers in Bahnschrift, icons from Segoe MDL2 Assets.
 - The icon is the optics lens: a polished barrel and domed glass with a kaleidoscope of
   coloured glass behind it, Kaleido's lens drawn as a finer optic. Each Windows icon
   size is drawn at its own size, from a simpler master at 64 px and below. It is the
   one place with a full spectrum. Sources in `reference/logo`.
+
+### Studio
+
+Studio has its own skin (`kit::studio`, switched on by `kit::set_skin` for the Studio
+page only); Home, Media, Spectrum, FX and Focus keep the wall look above, and so
+does the top bar over Studio.
+
+- **Teal is on.** Teal (`#3fb8a5`) marks what is on, chosen or live. Red stays the
+  colour of missing media, errors and an overloaded meter, as on every page.
+- **Flat, square, full bleed.** Panels fill the window under the top bar edge to edge,
+  without corners or gaps, and 1 px `#333` rules part them. Controls have a 2 to 3 px
+  corner, tool cells 4.
+- **Underlines and bars mark what is open.** The open tab and the selected segment
+  carry a teal underline; the inspector rail marks its open section with a teal bar
+  on its edge and its changed sections with teal dots.
+- **No masked fades.** Lists in Studio stop at their edge and show a thin scroll bar.
+- **Mono numbers.** Values, timecodes, counts and the status cells are in Cascadia
+  Mono; labels in Segoe UI, section heads in spaced semibold capitals.
+- **The viewer has no header.** The picture sits in a darker well with no title or
+  controls over it; the chosen clip shows a teal box with square corner handles, and
+  the guides are thin white lines and dashed safe areas. Beside it, the program meter
+  is a dB scale from 0 to -48 with two bars, teal up to -6, amber to -1 and red
+  over, clip lights on top and the level under "L R".
+- **The transport is one row under the viewer.** The timecode in mono, bright, then
+  the length dim; painted cells in the middle (mark in, start, step back, play, step
+  forward, end, mark out, then loop, teal while on); on the right the viewer's zoom
+  ("Auto"), the guides and full screen. The rows either side of it hold what Media
+  has and how many sections the inspector has and changed, each with its folding
+  chevron.
+- **The timeline is flat** (on FX too): 55 pt lanes split by 1 px rules, the chosen
+  clip's lane a shade lighter, a locked track's lane hatched, a 2 px rule above the
+  first audio track, 112 pt track heads (name, eye or speaker, padlock), a mono ruler labelled every step that leaves 110 pt, a teal playhead with a
+  pentagon head, and a scroll bar across the full width.
+- **The timeline's toolbar holds the editing actions** (on FX too): the select and
+  blade cells in a dark well (the rarer tools behind the select cell's right-click),
+  the snap magnet with its menu, split, join and marker, Add text with its presets,
+  Find beats, Lay shots on beats on every 1 to 16 beats, and on the right Graph,
+  zoom out, a zoom slider, zoom in and fit, parted by 1 px rules. Graph grows the chosen
+  video clip's track by 96 pt for its keyframe curves (across, down, scale, rotation,
+  opacity in muted colours, the one edited in teal, picked in its head).
+  Glyphs Segoe MDL2 lacks are painted (`kit::studio::glyph`).
+- **Clips are filmstrips.** A video or photo is a row of 16:9 frames from its left
+  edge, over a sage waveform band when it plays its own sound; a sound clip is all
+  waveform on slate, grey when muted; a title is flat violet, a nested sequence flat
+  slate. Every clip carries its name on a dark plate at its top left, a teal outline
+  when chosen, red when its file is missing, and teal marks for beats, keyframes
+  and transitions.
+- **The media panel is a table.** Strong tabs (MEDIA, EFFECTS) in spaced capitals with
+  their counts and a teal underline on the rule; under them a search well, import, the
+  list and grid switch and a "more" menu; filter chips with a thin grey underline;
+  then one 32 pt row a file (picture, name, uses, length, format), the chosen ones a
+  teal-grey, over a dashed drop zone that names the import key. The EFFECTS tab is
+  the FX library flat: a search well, chips for its sections, one 30 pt row an item
+  with its section's name at the right. The mixer opens as a third tab, MIXER, with
+  a × that closes it; the folded panel's rail opens any of the three.
+- **The inspector is one list of sections.** A 29 pt rail of section icons beside it
+  (a teal bar on the one at the top of the list, teal dots on the changed ones, the
+  scopes at its foot); over the list the clip's icon, name, track, In and length,
+  and the Find a control well with its "/" key chip; each section a 31 pt head
+  (chevron, spaced capitals) over its rows: sliders with the label above and the
+  mono value at the right, teal checkboxes, segments with a teal-tinted chosen cell,
+  dropdowns, and buttons as wide as their labels, dashed while they cannot be used.
+- **The status bar says what happened.** The last message (red for an error, faint
+  once it is old) after a menu of the recent ones, and how many clips are chosen at
+  the right.
 
 ## Layout
 

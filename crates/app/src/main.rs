@@ -34,7 +34,7 @@ fn draw(root: &mut Ui, state: &mut State) {
     suite::show(ui, Rect::from_min_max(full.min + MARGIN, full.max - MARGIN), state);
     updater::show_modal(ui, full, state);
 
-    let Some((text, since, bad)) = &state.toast else { return };
+    let Some((text, since, bad)) = state.toast.as_ref().filter(|_| state.page != state::Page::Studio) else { return };
     if state.t - since > if *bad { 7.0 } else { 3.0 } {
         return;
     }
@@ -201,10 +201,15 @@ impl App {
                         self.state.suite.mark_dirty();
                     }
                 }
-                Action::MakeCaptions => {
+                Action::MakeCaptions(clip) => {
                     let models = win::projects_folder().with_file_name("Models");
                     let first = !models.join(kaleido_suite_media::whisper::MODEL.0).is_file();
-                    let _ = self.worker.tx.send(suite::SuiteAsk::Captions(self.state.suite.to_timeline_spec(), models));
+                    let timeline = match clip {
+                        Some(sel) => self.state.suite.project().spec_of_clip(sel, false),
+                        None => self.state.suite.to_timeline_spec(),
+                    };
+                    self.state.suite.captioning = true;
+                    let _ = self.worker.tx.send(suite::SuiteAsk::Captions(timeline, models));
                     self.state.say(if first { "Getting the speech model (142 MB) once, then listening…" } else { "Listening for speech…" }, false);
                 }
                 Action::MakeProxies => {
@@ -226,8 +231,19 @@ impl App {
                 Action::MeasureLoudness => {
                     let _ = self.worker.audio_tx.send(suite::AudioAsk::Measure(self.state.suite.to_timeline_spec()));
                 }
+                Action::NormalizeClip(sel) => {
+                    let _ = self.worker.audio_tx.send(suite::AudioAsk::Measure(self.state.suite.normalize_clip(sel)));
+                    self.state.say("Measuring the clip…", false);
+                }
                 Action::FindBeats(path) => {
+                    self.state.suite.finding_beats = Some(path.clone());
                     let _ = self.worker.audio_tx.send(suite::AudioAsk::FindBeats(path));
+                }
+                Action::Filmstrip(path) => {
+                    if let Some(asset) = self.state.suite.project().doc.media.iter().find(|m| m.path == path) {
+                        let decode_from = asset.proxy.clone().filter(|proxy| proxy.is_file()).unwrap_or_else(|| path.clone());
+                        let _ = self.worker.strip_tx.send(suite::StripAsk { len_secs: doc::secs(asset.duration), decode_from, path });
+                    }
                 }
                 Action::AddFilter(ask) => {
                     let _ = self.worker.tx.send(suite::SuiteAsk::LoadFilter(ask));
@@ -431,7 +447,7 @@ mod shots {
         state.suite.add_track(doc::TrackKind::Video);
         state.suite.add_asset(cover, 1, Some(doc::ticks(3.0)));
         state.suite.project_mut().set_playhead(doc::ticks(4.0));
-        state.suite.add_text_clip();
+        state.suite.add_text_clip(suite_state::TextPreset::Caption);
         let first = state.suite.project().doc.video[0].clips[0].id;
         state.suite.project_mut().select(doc::Selection::Video(first));
         state.suite.detach_audio();
@@ -444,6 +460,9 @@ mod shots {
         state.suite.missing.insert(PathBuf::from("D:\\Videos\\Kaleido\\Cover.png"));
         let beat: std::sync::Arc<[f32]> = (0..900).map(|i| ((i as f32 * 0.21).sin() * (i as f32 * 0.013).cos()).abs() * 0.9).collect();
         state.suite.waveforms.insert((PathBuf::from("D:\\Music\\Night Drive.mp3"), 0), beat);
+        let voice: std::sync::Arc<[f32]> = (0..1200).map(|i| if i < 150 { 0.0 } else { 0.3 + 0.5 * ((i as f32 * 0.37).sin() * (i as f32 * 0.051).sin()).abs() }).collect();
+        state.suite.waveforms.insert((PathBuf::from("D:\\Videos\\Kaleido\\Starfall Clip.mp4"), 0), voice);
+        state.suite.project_mut().doc.video[0].clips[0].audio_linked = true;
         state.suite.project_mut().doc.audio[1].volume = 0.7;
         state.suite.project_mut().doc.media[2].beats = (0..18).map(|i| doc::ticks(i as f64 * 0.5)).collect();
         state
@@ -717,6 +736,571 @@ mod shots {
         assert!(harness.state().suite.project().doc.video[0].clips[0].keys.is_empty(), "removing the only keyframe leaves the clip without one, and the program running");
     }
 
+    fn one_clip_chosen() -> egui_kittest::Harness<'static, State> {
+        let mut state = State::new(PathBuf::new(), PathBuf::new());
+        let one = state.suite.add_media(PathBuf::from("one.mp4"), Some(4.0), (1920, 1080), 30.0, true);
+        state.suite.add_asset_to_timeline(one, None);
+        let clip = state.suite.project().doc.video[0].clips[0].id;
+        state.suite.project_mut().select(doc::Selection::Video(clip));
+        egui_kittest::Harness::builder().with_size(DESIGN).build_ui_state(
+            |ui, state: &mut State| {
+                kit::install(ui.ctx());
+                draw(ui, state);
+                state.actions.clear();
+            },
+            state,
+        )
+    }
+
+    #[test]
+    fn find_a_control_filters_the_inspector() {
+        let mut harness = one_clip_chosen();
+        let asset = harness.state().suite.project().doc.media[0].id;
+        harness.state_mut().suite.source = Some(suite_state::SourceView { asset, at: 0, mark_in: Some(0), mark_out: None });
+        harness.run_steps(2);
+        harness.get_by_label("Color section");
+        harness.get_by_label("Find a control").click();
+        harness.run_steps(1);
+        harness.get_by_label("Find a control").type_text("fade");
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.inspector_find, "fade");
+        harness.get_by_label("Transitions section");
+        assert!(harness.query_by_label("Color section").is_none(), "a section without a fade is left out");
+        harness.key_press(Key::Escape);
+        harness.run_steps(2);
+        assert!(harness.state().suite.inspector_find.is_empty(), "Esc empties the search");
+        assert!(harness.state().suite.source.is_some(), "and leaves the Source monitor open");
+        harness.get_by_label("Color section");
+    }
+
+    #[test]
+    fn fx_keeps_its_clean_up_sliders_on_its_effects_tab() {
+        let mut harness = one_clip_chosen();
+        harness.state_mut().page = state::Page::Fx;
+        harness.state_mut().suite.project_mut().inspector_tab = suite_state::InspectorTab::Effects;
+        harness.run_steps(2);
+        for label in ["Sharpen", "Noise reduction", "Noise reduction over time"] {
+            harness.get_by_label(label);
+        }
+    }
+
+    #[test]
+    fn alt_and_a_number_jumps_to_a_section() {
+        let mut harness = one_clip_chosen();
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.inspector_active, Some(suite::Section::Transform), "a newly chosen clip opens the inspector at its top");
+        harness.key_press_modifiers(Modifiers::ALT, Key::Num9);
+        let mut active = Vec::new();
+        for _ in 0..3 {
+            harness.run_steps(1);
+            active.push(harness.state().suite.inspector_active);
+        }
+        assert!(active.contains(&Some(suite::Section::Transitions)), "{active:?}");
+        harness.get_by_label("Go to Speed").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.inspector_active, Some(suite::Section::Speed), "a click on the rail goes to its section");
+    }
+
+    #[test]
+    fn the_end_of_a_clip_dips_to_black_from_its_transitions() {
+        let mut harness = one_clip_chosen();
+        harness.run_steps(2);
+        harness.get_by_label("one.mp4").click();
+        harness.run_steps(2);
+        harness.get_by_label("Go to Transitions").click();
+        harness.run_steps(3);
+        harness.get_by_label("Black").click();
+        harness.run_steps(2);
+        let dip = harness.state().suite.project().doc.video[0].clips[0].effects.dip;
+        assert_eq!(dip.map(|d| (d.colour, d.secs)), Some((kaleido_suite_media::fx::DipColour::Black, 0.5)));
+        harness.get_by_label("None").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.project().doc.video[0].clips[0].effects.dip, None, "None takes the dip away");
+    }
+
+    #[test]
+    fn separate_audio_puts_a_clip_s_sound_on_an_audio_track_and_finds_it_again() {
+        let mut harness = one_clip_chosen();
+        harness.run_steps(2);
+        harness.get_by_label("one.mp4").click();
+        harness.run_steps(2);
+        harness.get_by_label("Go to Sound").click();
+        harness.run_steps(3);
+        harness.get_by_label("Separate audio").click();
+        harness.run_steps(2);
+        let doc = &harness.state().suite.project().doc;
+        let sound: Vec<doc::Selection> = doc.audio_clips().map(|c| doc::Selection::Audio(c.id)).collect();
+        assert_eq!(sound.len(), 1, "the clip's sound went onto an audio track");
+        assert!(!doc.video[0].clips[0].audio_linked);
+        assert_eq!(harness.state().suite.project().selection, sound);
+        harness.get_by_label("one.mp4 · no sound").click();
+        harness.run_steps(2);
+        harness.get_by_label("Go to Sound").click();
+        harness.run_steps(3);
+        harness.get_by_label("Select its sound").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.project().selection, sound, "its sound is chosen again from the video");
+    }
+
+    #[test]
+    fn normalize_measures_the_chosen_clip_and_waits_for_it() {
+        let mut state = State::new(PathBuf::new(), PathBuf::new());
+        let one = state.suite.add_media(PathBuf::from("one.mp4"), Some(4.0), (1920, 1080), 30.0, true);
+        state.suite.add_asset_to_timeline(one, None);
+        let mut harness = egui_kittest::Harness::builder().with_size(DESIGN).build_ui_state(
+            |ui, state: &mut State| {
+                kit::install(ui.ctx());
+                draw(ui, state);
+                state.actions.retain(|a| matches!(a, Action::NormalizeClip(_)));
+                if let Some(Action::NormalizeClip(sel)) = state.actions.last() {
+                    let sel = *sel;
+                    state.suite.normalize_clip(sel);
+                }
+            },
+            state,
+        );
+        harness.run_steps(2);
+        harness.get_by_label("one.mp4").click();
+        harness.run_steps(2);
+        harness.get_by_label("Go to Sound").click();
+        harness.run_steps(3);
+        harness.get_by_label("Normalize to \u{2212}14 LUFS").click();
+        harness.run_steps(2);
+        let clip = harness.state().suite.project().doc.video[0].clips[0].id;
+        assert_eq!(harness.state().suite.normalizing.map(|(sel, _)| sel), Some(doc::Selection::Video(clip)));
+        assert!(matches!(harness.state().actions[..], [Action::NormalizeClip(doc::Selection::Video(id))] if id == clip));
+        harness.get_by_label("Normalize to \u{2212}14 LUFS").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().actions.len(), 1, "the button waits while the clip is measured");
+    }
+
+    #[test]
+    fn studio_panels_collapse_and_reopen_by_their_chevrons() {
+        let mut state = State::new(PathBuf::new(), PathBuf::new());
+        let one = state.suite.add_media(PathBuf::from("one.mp4"), Some(4.0), (1920, 1080), 30.0, true);
+        state.suite.add_asset_to_timeline(one, None);
+        let mut harness = egui_kittest::Harness::builder().with_size(DESIGN).build_ui_state(
+            |ui, state: &mut State| {
+                kit::install(ui.ctx());
+                draw(ui, state);
+                state.actions.clear();
+            },
+            state,
+        );
+        harness.run_steps(2);
+        let mut open = Vec::new();
+        for label in ["Hide the media panel", "Show the media panel", "Hide the inspector", "Show the inspector"] {
+            harness.get_by_label(label).click();
+            harness.run_steps(2);
+            open.push((harness.state().suite.media_panel_open, harness.state().suite.inspector_panel_open));
+        }
+        assert_eq!(open, [(false, true), (true, true), (true, false), (true, true)]);
+    }
+
+    #[test]
+    fn a_locked_track_keeps_its_clips_from_drags_the_blade_and_delete() {
+        let mut state = State::new(PathBuf::new(), PathBuf::new());
+        let one = state.suite.add_media(PathBuf::from("one.mp4"), Some(4.0), (1920, 1080), 30.0, true);
+        state.suite.add_asset_to_timeline(one, None);
+        state.suite.add_track(doc::TrackKind::Video);
+        let mut harness = egui_kittest::Harness::builder().with_size(DESIGN).build_ui_state(
+            |ui, state: &mut State| {
+                kit::install(ui.ctx());
+                draw(ui, state);
+                state.actions.clear();
+            },
+            state,
+        );
+        harness.run_steps(3);
+        let drag = |harness: &mut egui_kittest::Harness<State>, label: &str, by: Vec2| {
+            let from = harness.get_by_label(label).rect().center();
+            harness.hover_at(from);
+            harness.run_steps(1);
+            harness.drag_at(from);
+            harness.run_steps(1);
+            for step in 1..=4 {
+                harness.hover_at(from + by * step as f32 / 4.0);
+                harness.run_steps(1);
+            }
+            harness.drop_at(from + by);
+            harness.run_steps(3);
+        };
+        let s = doc::ticks;
+        let tracks = |state: &State| state.suite.project().doc.video.iter().map(|t| t.clips.iter().map(|c| (c.timeline_start, c.duration)).collect::<Vec<_>>()).collect::<Vec<_>>();
+        let whole = vec![vec![(0, s(4.0))], vec![]];
+
+        harness.get_by_label("V1 lock").click();
+        harness.run_steps(2);
+        assert!(harness.state().suite.project().doc.video[0].locked);
+        drag(&mut harness, "one.mp4", vec2(0.0, -40.0));
+        drag(&mut harness, "one.mp4 end", vec2(-60.0, 0.0));
+        assert_eq!(tracks(harness.state()), whole, "a locked clip is neither moved nor trimmed");
+
+        harness.get_by_label("Blade tool").click();
+        harness.run_steps(2);
+        harness.get_by_label("one.mp4").click();
+        harness.run_steps(2);
+        harness.key_press(Key::Delete);
+        harness.run_steps(2);
+        assert_eq!(tracks(harness.state()), whole, "nor cut nor deleted");
+
+        harness.get_by_label("V1 lock").click();
+        harness.run_steps(2);
+        harness.get_by_label("Select tool").click();
+        harness.run_steps(2);
+        drag(&mut harness, "one.mp4 end", vec2(-60.0, 0.0));
+        assert_eq!(tracks(harness.state()), vec![vec![(0, s(3.0))], vec![]], "unlocked, it trims again");
+    }
+
+    #[test]
+    fn lay_shots_on_beats_puts_the_main_track_s_cuts_on_the_song_s_beats() {
+        let mut state = made_up_state();
+        state.suite.project_mut().selection.clear();
+        let mut harness = egui_kittest::Harness::builder().with_size(DESIGN).build_ui_state(
+            |ui, state: &mut State| {
+                kit::install(ui.ctx());
+                draw(ui, state);
+                state.actions.clear();
+            },
+            state,
+        );
+        harness.run_steps(2);
+        harness.get_by_label("Lay shots on beats").click();
+        harness.run_steps(2);
+        let doc = &harness.state().suite.project().doc;
+        let beats = doc.beat_grid(1, &[]);
+        let cuts: Vec<doc::Ticks> = doc.video[0].clips.iter().map(|c| c.timeline_start + c.duration).collect();
+        assert_eq!(doc.video[0].clips.len(), 2);
+        assert!(doc.video[0].clips[1..].iter().all(|c| beats.contains(&c.timeline_start)) && cuts.iter().all(|t| beats.contains(t)), "clips start and end on the beat: {cuts:?}");
+        assert!(harness.state().suite.project().can_undo());
+    }
+
+    #[test]
+    fn graph_grows_the_chosen_clip_s_track_with_its_keyframe_curves_and_a_key_drags_its_value() {
+        let mut state = made_up_state();
+        state.layouts[state::Page::Studio.index()][2] = Some(560.0);
+        let mut harness = egui_kittest::Harness::builder().with_size(DESIGN).build_ui_state(
+            |ui, state: &mut State| {
+                kit::install(ui.ctx());
+                draw(ui, state);
+                state.actions.clear();
+            },
+            state,
+        );
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Scale curve").is_none());
+        let below = harness.get_by_label("A1 sound").rect().top();
+        harness.get_by_label("Graph").click();
+        harness.run_steps(2);
+        assert!(harness.state().suite.curves_open);
+        assert!((harness.get_by_label("A1 sound").rect().top() - below - 96.0).abs() < 0.5, "V1's head grows by the graph");
+        harness.get_by_label("Opacity curve").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.curve, suite_state::KeyChannel::Opacity);
+        harness.get_by_label("Scale curve").click();
+        harness.run_steps(2);
+
+        let band = harness.get_by_label("Keyframe curves").rect();
+        let key = pos2(band.left() + 2.0 * 60.0, band.bottom() - 7.0 - 0.25 * (band.height() - 14.0));
+        harness.hover_at(key);
+        harness.run_steps(1);
+        harness.drag_at(key);
+        harness.run_steps(1);
+        let up = vec2(0.0, -0.25 * (band.height() - 14.0));
+        for step in 1..=4 {
+            harness.hover_at(key + up * step as f32 / 4.0);
+            harness.run_steps(1);
+        }
+        harness.drop_at(key + up);
+        harness.run_steps(2);
+        let clip = &harness.state().suite.project().doc.video[0].clips[0];
+        assert_eq!(clip.keys[0].at, doc::ticks(2.0), "dragged straight up, the key stays at its time");
+        assert!((clip.keys[0].transform.scale - 2.0).abs() < 0.05, "a quarter of the graph up is 100 % more: {}", clip.keys[0].transform.scale);
+        assert!(harness.state().suite.project().can_undo());
+
+        let scale = harness.state().suite.project().doc.video[0].clips[0].keys[0].transform.scale;
+        let lifted = key + up;
+        harness.drag_at(lifted);
+        harness.run_steps(1);
+        for step in 1..=4 {
+            harness.hover_at(lifted + vec2(15.0 * step as f32, if step % 2 == 0 { 1.0 } else { -1.0 }));
+            harness.run_steps(1);
+        }
+        harness.drop_at(lifted + vec2(60.0, 1.0));
+        harness.run_steps(2);
+        let clip = &harness.state().suite.project().doc.video[0].clips[0];
+        assert_eq!(clip.keys[0].at, doc::ticks(3.0), "dragged sideways, the key moves a second on");
+        assert_eq!(clip.keys[0].transform.scale, scale, "a sideways drag keeps the value through a jittery pointer");
+
+        harness.get_by_label("Graph").click();
+        harness.run_steps(2);
+        assert!((harness.get_by_label("A1 sound").rect().top() - below).abs() < 0.5);
+    }
+
+    #[test]
+    fn the_magnet_turns_snapping_off() {
+        let mut state = State::new(PathBuf::new(), PathBuf::new());
+        let one = state.suite.add_media(PathBuf::from("one.mp4"), Some(4.0), (1920, 1080), 30.0, true);
+        state.suite.add_asset_to_timeline(one, None);
+        let mut harness = egui_kittest::Harness::builder().with_size(DESIGN).build_ui_state(
+            |ui, state: &mut State| {
+                kit::install(ui.ctx());
+                draw(ui, state);
+                state.actions.clear();
+            },
+            state,
+        );
+        harness.run_steps(2);
+        assert!(harness.state().suite.snapping);
+        harness.get_by_label("Snap").click();
+        harness.run_steps(2);
+        assert!(!harness.state().suite.snapping);
+    }
+
+    #[test]
+    fn the_transport_steps_and_goes_to_the_ends() {
+        let mut state = State::new(PathBuf::new(), PathBuf::new());
+        let one = state.suite.add_media(PathBuf::from("one.mp4"), Some(4.0), (1920, 1080), 30.0, true);
+        state.suite.add_asset_to_timeline(one, None);
+        let mut harness = egui_kittest::Harness::builder().with_size(DESIGN).build_ui_state(
+            |ui, state: &mut State| {
+                kit::install(ui.ctx());
+                draw(ui, state);
+                state.actions.clear();
+            },
+            state,
+        );
+        harness.run_steps(2);
+        let frame = harness.state().suite.project().doc.rate.frame();
+        let end = harness.state().suite.duration() - frame;
+        harness.get_by_label("Go to end").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.project().playhead, end);
+        harness.get_by_label("Step back").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.project().playhead, end - frame);
+        harness.key_press(Key::Home);
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.project().playhead, 0);
+    }
+
+    #[test]
+    fn the_clip_lights_stay_on_until_clicked() {
+        let mut state = State::new(PathBuf::new(), PathBuf::new());
+        state.suite.meter_hold.tend([0.5, 1.0], 0.0);
+        let mut harness = egui_kittest::Harness::builder().with_size(DESIGN).build_ui_state(
+            |ui, state: &mut State| {
+                kit::install(ui.ctx());
+                draw(ui, state);
+                state.actions.clear();
+            },
+            state,
+        );
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.meter_hold.clipped(), [false, true]);
+        harness.get_by_label("Clear the clip lights").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.meter_hold.clipped(), [false; 2]);
+        assert!(harness.query_by_label("Clear the clip lights").is_none());
+        assert!(!harness.state().suite.mixer_open, "the click is the lights', not the mixer's");
+    }
+
+    #[test]
+    fn f_fills_the_screen_with_the_viewer_and_esc_leaves_it_keeping_the_source() {
+        let mut harness = one_clip_chosen();
+        harness.run_steps(2);
+        harness.key_press(Key::F);
+        harness.run_steps(2);
+        assert!(harness.state().suite.viewer_full);
+        assert!(harness.query_by_label("Blade tool").is_none(), "only the viewer and the transport show");
+        harness.get_by_label("Leave full screen");
+        harness.key_press(Key::Escape);
+        harness.run_steps(2);
+        assert!(!harness.state().suite.viewer_full);
+        harness.get_by_label("Blade tool");
+
+        let one = harness.state().suite.project().doc.media[0].id;
+        let source = Some(suite_state::SourceView { asset: one, at: 0, mark_in: None, mark_out: None });
+        harness.state_mut().suite.source = source;
+        harness.get_by_label("Full screen").click();
+        harness.run_steps(2);
+        assert!(harness.state().suite.viewer_full);
+        harness.key_press(Key::Escape);
+        harness.run_steps(2);
+        assert!(!harness.state().suite.viewer_full);
+        assert_eq!(harness.state().suite.source, source, "Esc leaves full screen before it closes the Source monitor");
+
+        harness.key_press(Key::F);
+        harness.run_steps(2);
+        harness.state_mut().page = state::Page::Spectrum;
+        harness.run_steps(2);
+        assert!(!harness.state().suite.viewer_full, "another page leaves full screen");
+    }
+
+    #[test]
+    fn a_corner_of_the_chosen_clip_scales_it_in_the_viewer() {
+        let mut state = State::new(PathBuf::new(), PathBuf::new());
+        let one = state.suite.add_media(PathBuf::from("one.mp4"), Some(4.0), (1920, 1080), 30.0, true);
+        state.suite.add_asset_to_timeline(one, None);
+        state.suite.project_mut().selection.clear();
+        state.suite.project_mut().set_playhead(doc::ticks(1.0));
+        let mut harness = egui_kittest::Harness::builder().with_size(DESIGN).build_ui_state(
+            |ui, state: &mut State| {
+                kit::install(ui.ctx());
+                draw(ui, state);
+                state.actions.clear();
+            },
+            state,
+        );
+        let texture = harness.ctx.load_texture("test-preview", ColorImage::new([160, 90], vec![Color32::GRAY; 160 * 90]), TextureOptions::LINEAR);
+        harness.state_mut().suite.preview = Some(texture);
+        harness.run_steps(2);
+        assert!(harness.query_by_label("Scale from bottom-right corner").is_none(), "no box without a chosen clip");
+        harness.get_by_label("one.mp4").click();
+        harness.run_steps(2);
+        harness.state_mut().suite.settle(false);
+        let from = harness.get_by_label("Scale from bottom-right corner").rect().center();
+        harness.hover_at(from);
+        harness.run_steps(1);
+        harness.drag_at(from);
+        harness.run_steps(1);
+        for step in 1..=4 {
+            harness.hover_at(from + vec2(80.0, 45.0) * step as f32 / 4.0);
+            harness.run_steps(1);
+        }
+        harness.drop_at(from + vec2(80.0, 45.0));
+        harness.run_steps(3);
+        let scale = |harness: &egui_kittest::Harness<State>| harness.state().suite.project().doc.video[0].clips[0].transform.scale;
+        assert!(scale(&harness) > 1.0, "pulled out from the middle, the clip grows: {}", scale(&harness));
+        assert!(harness.state().suite.preview_exact, "the drop asks for an exact render");
+        harness.key_press_modifiers(Modifiers::CTRL, Key::Z);
+        harness.run_steps(2);
+        assert_eq!(scale(&harness), 1.0);
+    }
+
+    #[test]
+    fn program_marks_and_loop_come_from_the_keys_and_the_transport() {
+        let mut state = State::new(PathBuf::new(), PathBuf::new());
+        let one = state.suite.add_media(PathBuf::from("one.mp4"), Some(4.0), (1920, 1080), 30.0, true);
+        state.suite.add_asset_to_timeline(one, None);
+        let mut harness = egui_kittest::Harness::builder().with_size(DESIGN).build_ui_state(
+            |ui, state: &mut State| {
+                kit::install(ui.ctx());
+                draw(ui, state);
+                state.actions.clear();
+            },
+            state,
+        );
+        harness.run_steps(2);
+        let frame = harness.state().suite.project().doc.rate.frame();
+        harness.state_mut().suite.project_mut().set_playhead(frame * 10);
+        harness.key_press(Key::I);
+        harness.run_steps(2);
+        harness.state_mut().suite.project_mut().set_playhead(frame * 40);
+        harness.get_by_label("Mark Out").click();
+        harness.run_steps(2);
+        let doc = &harness.state().suite.project().doc;
+        assert_eq!((doc.mark_in, doc.mark_out), (Some(frame * 10), Some(frame * 40)));
+        harness.key_press(Key::O);
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.project().doc.mark_out, None, "the Out again takes it away");
+
+        harness.key_press_modifiers(Modifiers::CTRL, Key::L);
+        harness.run_steps(2);
+        assert!(harness.state().suite.looping);
+        harness.get_by_label("Loop").click();
+        harness.run_steps(2);
+        assert!(!harness.state().suite.looping);
+    }
+
+    #[test]
+    fn the_studio_media_list_filters_and_picks() {
+        let mut state = State::new(PathBuf::new(), PathBuf::new());
+        let one = state.suite.add_media(PathBuf::from("one.mp4"), Some(4.0), (1920, 1080), 30.0, true);
+        let two = state.suite.add_media(PathBuf::from("two.mp4"), Some(2.0), (1920, 1080), 30.0, true);
+        state.suite.add_media(PathBuf::from("cover.png"), Some(5.0), (1920, 1080), 0.0, false);
+        state.suite.add_media(PathBuf::from("song.mp3"), Some(9.0), (0, 0), 0.0, true);
+        state.suite.add_asset_to_timeline(one, None);
+        state.suite.add_asset_to_timeline(two, None);
+        state.suite.missing.insert(PathBuf::from("cover.png"));
+        let mut harness = egui_kittest::Harness::builder().with_size(DESIGN).build_ui_state(
+            |ui, state: &mut State| {
+                kit::install(ui.ctx());
+                draw(ui, state);
+                state.actions.clear();
+            },
+            state,
+        );
+        harness.run_steps(2);
+        harness.get_by_label("Missing files").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.media_filter, suite_state::MediaFilter::Missing, "Missing keeps its chip when the kinds fill the row");
+        harness.get_by_label("cover.png in Media");
+        assert!(harness.query_by_label("one.mp4 in Media").is_none(), "only the missing file is listed");
+        harness.get_by_label("All files").click();
+        harness.run_steps(2);
+        harness.get_by_label("Video files").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.media_filter, suite_state::MediaFilter::Kind(doc::MediaKind::Video));
+        assert!(harness.query_by_label("cover.png in Media").is_none(), "the photo is filtered out");
+        harness.get_by_label("two.mp4 in Media").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.media_chosen, [two]);
+        harness.get_by_label("two.mp4");
+        harness.get_by_label("All files").click();
+        harness.run_steps(2);
+        harness.get_by_label("cover.png in Media");
+    }
+
+    #[test]
+    fn the_studio_effects_tab_treats_the_chosen_clip_and_the_mixer_opens_as_a_tab() {
+        let mut state = State::new(PathBuf::new(), PathBuf::new());
+        let one = state.suite.add_media(PathBuf::from("one.mp4"), Some(4.0), (1920, 1080), 30.0, true);
+        state.suite.add_asset_to_timeline(one, None);
+        let clip = state.suite.project().doc.video[0].clips[0].id;
+        state.suite.project_mut().select(doc::Selection::Video(clip));
+        let mut harness = egui_kittest::Harness::builder().with_size(DESIGN).build_ui_state(
+            |ui, state: &mut State| {
+                kit::install(ui.ctx());
+                draw(ui, state);
+                state.actions.clear();
+            },
+            state,
+        );
+        harness.run_steps(2);
+        harness.get_by_label("Effects tab").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.left_tab, suite_state::LeftTab::Effects);
+        harness.get_by_label("Sepia").click();
+        harness.run_steps(2);
+        assert!(harness.state().suite.project().doc.video[0].clips[0].effects.sepia, "a click in Studio's library gives the chosen clip the effect");
+        harness.get_by_label("Looks in the library").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().suite.library_section, Some(suite_state::LibSection::Looks));
+        assert!(harness.query_by_label("Sepia").is_none(), "the Looks chip leaves the effects out");
+
+        harness.get_by_label("Open the mixer").click();
+        harness.run_steps(2);
+        harness.get_by_label("Mixer tab");
+        harness.get_by_label("Close the mixer").click();
+        harness.run_steps(2);
+        assert!(!harness.state().suite.mixer_open && harness.query_by_label("Mixer tab").is_none());
+        harness.get_by_label("Open the mixer").click();
+        harness.run_steps(2);
+        harness.get_by_label("Media tab").click();
+        harness.run_steps(2);
+        assert_eq!((harness.state().suite.mixer_open, harness.state().suite.left_tab), (false, suite_state::LeftTab::Media), "choosing a tab closes the mixer");
+
+        let page = harness.state().page.index();
+        harness.state_mut().layouts[page][0] = Some(180.0);
+        harness.state_mut().suite.mixer_open = true;
+        harness.run_steps(2);
+        harness.get_by_label("Mixer tab");
+        harness.get_by_label("Close the mixer").click();
+        harness.run_steps(2);
+        assert!(!harness.state().suite.mixer_open, "the narrowest left panel keeps the Mixer tab and its close button");
+    }
+
     #[test]
     fn render_suite() {
         let _one_at_a_time = GPU.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -733,12 +1317,15 @@ mod shots {
                     return kit::install(ui.ctx());
                 }
                 if state.suite.preview.is_none() {
-                    let pixels: Vec<Color32> = (0..180usize).flat_map(|y| (0..320usize).map(move |x| Color32::from_rgb((40 + x / 3) as u8, (50 + y / 2) as u8, 110))).collect();
+                    let (w, h) = if state.suite.project().doc.canvas.aspect == doc::Aspect::Tall { (180, 320) } else { (320, 180) };
+                    let pixels: Vec<Color32> = (0..h).flat_map(|y| (0..w).map(move |x| Color32::from_rgb((40 + x * 320 / w / 3) as u8, (50 + y * 180 / h / 2) as u8, 110))).collect();
                     let rgba: Vec<u8> = pixels.iter().flat_map(|c| c.to_array()).collect();
                     use kaleido_suite_media::scopes::{histogram, vectorscope, waveform};
                     let texture = |(w, h, rgba): (usize, usize, Vec<u8>)| ui.ctx().load_texture("scope", ColorImage::from_rgba_unmultiplied([w, h], &rgba), TextureOptions::LINEAR);
-                    state.suite.scopes = Some([texture(waveform(&rgba, 320, 180)), texture(vectorscope(&rgba)), texture(histogram(&rgba))]);
-                    state.suite.preview = Some(ui.ctx().load_texture("preview", ColorImage::new([320, 180], pixels), TextureOptions::LINEAR));
+                    state.suite.scopes = Some([texture(waveform(&rgba, w, h)), texture(vectorscope(&rgba)), texture(histogram(&rgba))]);
+                    let preview = ui.ctx().load_texture("preview", ColorImage::new([w, h], pixels), TextureOptions::LINEAR);
+                    state.suite.thumbs.insert(PathBuf::from("D:\\Videos\\Kaleido\\Starfall Clip.mp4"), preview.clone());
+                    state.suite.preview = Some(preview);
                 }
                 draw(ui, state);
                 state.actions.clear();
@@ -749,6 +1336,12 @@ mod shots {
         shot_at(vec2(1280.0, 800.0), 1.5, "suite.png");
         shot_at(DESIGN, 1.5, "suite-view.png");
         shot_at(DESIGN, 0.6, "suite-zoom-small.png");
+        state.borrow_mut().suite.project_mut().set_playhead(doc::ticks(1.0));
+        shot_at(DESIGN, 1.0, "suite-box.png");
+        state.borrow_mut().suite.guides_on = true;
+        shot_at(DESIGN, 1.0, "suite-guides.png");
+        state.borrow_mut().suite.guides_on = false;
+        state.borrow_mut().suite.project_mut().set_playhead(doc::ticks(4.0));
         state.borrow_mut().suite.export_open = true;
         shot_at(vec2(1280.0, 800.0), 1.5, "suite-export.png");
         state.borrow_mut().suite.export_open = false;
@@ -849,6 +1442,7 @@ mod shots {
             ];
             suite.grade_node = 2;
             suite.mask_shown = Some((first, 1));
+            suite.inspector_jump = Some(suite::Section::Color);
         }
         shot_at(vec2(1280.0, 1900.0), 1.0, "suite-node.png");
         {
@@ -906,7 +1500,75 @@ mod shots {
             state.suite.media_chosen = ids.into_iter().take(2).collect();
         }
         shot_at(vec2(1440.0, 900.0), 1.0, "suite-media.png");
-        state.borrow_mut().page = state::Page::Studio;
+        {
+            let state = &mut *state.borrow_mut();
+            state.page = state::Page::Studio;
+            state.suite.media_grid = true;
+            state.layouts[state::Page::Studio.index()][0] = Some(340.0);
+            state.suite.looping = true;
+            let doc = &mut state.suite.project_mut().doc;
+            (doc.mark_in, doc.mark_out) = (Some(doc::ticks(2.0)), Some(doc::ticks(6.0)));
+            doc.video[1].locked = true;
+        }
         shot_at(vec2(1440.0, 900.0), 1.0, "suite-studio.png");
+        {
+            let state = &mut *state.borrow_mut();
+            state.suite.looping = false;
+            let doc = &mut state.suite.project_mut().doc;
+            (doc.mark_in, doc.mark_out) = (None, None);
+            doc.video[1].locked = false;
+            state.suite.media_grid = false;
+            state.suite.left_tab = suite_state::LeftTab::Effects;
+            state.layouts[state::Page::Studio.index()] = [None; 3];
+        }
+        shot_at(DESIGN, 1.0, "suite-effects.png");
+        {
+            let state = &mut *state.borrow_mut();
+            state.suite.left_tab = suite_state::LeftTab::Media;
+            state.suite.inspector_jump = Some(suite::Section::Transitions);
+        }
+        shot_at(DESIGN, 1.0, "suite-transitions.png");
+        {
+            let state = &mut *state.borrow_mut();
+            let project = state.suite.project_mut();
+            if let Some(doc::Selection::Video(id)) = project.selected() {
+                project.doc.video_clip_mut(id).unwrap().duck = kaleido_suite_media::mix::Duck::Medium;
+                state.suite.normalizing = Some((doc::Selection::Video(id), 0));
+                state.say("Measuring the clip…", false);
+            }
+            state.suite.inspector_jump = Some(suite::Section::Sound);
+        }
+        shot_at(DESIGN, 1.0, "suite-sound.png");
+        {
+            let state = &mut *state.borrow_mut();
+            state.suite.normalizing = None;
+            state.suite.inspector_find = "fade".to_owned();
+            state.suite.beat_every = 2;
+        }
+        shot_at(DESIGN, 1.0, "suite-find.png");
+        {
+            let state = &mut *state.borrow_mut();
+            state.suite.inspector_find.clear();
+            state.suite.beat_every = 1;
+            let project = state.suite.project_mut();
+            if let Some(doc::Selection::Video(id)) = project.selected() {
+                project.doc.video_clip_mut(id).unwrap().effects.dip = Some(kaleido_suite_media::fx::Dip { colour: kaleido_suite_media::fx::DipColour::White, secs: 0.5 });
+            }
+            state.suite.inspector_jump = Some(suite::Section::Transitions);
+        }
+        shot_at(DESIGN, 1.0, "suite-dip.png");
+        {
+            let state = &mut *state.borrow_mut();
+            let project = state.suite.project_mut();
+            if let Some(doc::Selection::Video(id)) = project.selected() {
+                project.doc.video_clip_mut(id).unwrap().effects.dip = None;
+            }
+            state.suite.curves_open = true;
+            let first = state.suite.project().doc.video[0].clips[0].id;
+            let clip = state.suite.project_mut().doc.video_clip_mut(first).unwrap();
+            clip.pace = doc::Pace::default();
+            clip.set_transform_at(doc::ticks(4.5), kaleido_suite_media::fx::Transform { x: 0.7, scale: 1.1, rotation: 25.0, opacity: 0.8, ..Default::default() });
+        }
+        shot_at(DESIGN, 1.0, "suite-curves.png");
     }
 }

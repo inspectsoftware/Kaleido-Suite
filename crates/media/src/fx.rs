@@ -821,11 +821,47 @@ pub struct Effects {
     pub denoise: f32,
     /// 0.0 to 1.0: noise smoothed from frame to frame where the picture holds still.
     pub denoise_time: f32,
+    /// The colour the clip's end goes to, and over how long.
+    pub dip: Option<Dip>,
+}
+
+/// The colour a clip's end dips to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum DipColour {
+    Black,
+    White,
+}
+
+impl DipColour {
+    /// The colour as Rec.709 RGB, white at diffuse white.
+    pub fn rgb(self) -> [f32; 3] {
+        match self {
+            DipColour::Black => [0.0; 3],
+            DipColour::White => [1.0; 3],
+        }
+    }
+}
+
+/// A clip's end going to a colour over its last `secs` seconds.
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Dip {
+    /// The colour the end goes to.
+    pub colour: DipColour,
+    /// Seconds from where the dip begins to the clip's end.
+    pub secs: f32,
 }
 
 impl Effects {
     pub fn is_neutral(&self) -> bool {
-        !self.changes_pixels() && self.fade_in < 1e-4 && self.fade_out < 1e-4
+        !self.changes_pixels() && self.fade_in < 1e-4 && self.fade_out < 1e-4 && self.dip.is_none()
+    }
+
+    /// The colour the clip dips to `clip_time` seconds into its `clip_len`, and how
+    /// far, from 0 where its last `secs` begin to 1 at its end; none before that.
+    pub fn dip_at(&self, clip_time: f32, clip_len: f32) -> Option<([f32; 3], f32)> {
+        let dip = self.dip.filter(|d| d.secs > 1e-3)?;
+        let amount = ((clip_time - (clip_len - dip.secs)) / dip.secs).clamp(0.0, 1.0);
+        (amount > 0.0).then(|| (dip.colour.rgb(), amount))
     }
 
     fn changes_pixels(&self) -> bool {
@@ -1389,6 +1425,16 @@ mod tests {
     fn fades_show_less_of_a_clip_at_its_ends() {
         let fades = Effects { fade_in: 2.0, fade_out: 1.0, ..Default::default() };
         assert_eq!((fades.fade_at(0.0, 5.0), fades.fade_at(1.0, 5.0), fades.fade_at(3.0, 5.0), fades.fade_at(4.5, 5.0)), (0.0, 0.5, 1.0, 0.5));
+    }
+
+    #[test]
+    fn a_dip_takes_the_last_seconds_of_a_clip_to_its_colour() {
+        let white = Effects { dip: Some(Dip { colour: DipColour::White, secs: 2.0 }), ..Default::default() };
+        assert_eq!((white.dip_at(1.0, 5.0), white.dip_at(3.0, 5.0)), (None, None), "nothing before its last two seconds");
+        assert_eq!((white.dip_at(4.0, 5.0), white.dip_at(5.0, 5.0)), (Some(([1.0; 3], 0.5)), Some(([1.0; 3], 1.0))));
+        let black = Effects { dip: Some(Dip { colour: DipColour::Black, secs: 1.0 }), ..Default::default() };
+        assert_eq!(black.dip_at(1.75, 2.0), Some(([0.0; 3], 0.75)));
+        assert!(Effects::default().dip_at(2.0, 2.0).is_none() && Effects::default().is_neutral() && !black.is_neutral());
     }
 
     #[test]

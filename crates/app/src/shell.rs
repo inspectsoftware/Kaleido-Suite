@@ -1,6 +1,6 @@
 //! The window's frame: the top bar with the pages in its middle, and the Home page.
 use crate::{
-    doc::{MediaKind, secs},
+    doc::{Doc, MediaKind, secs},
     kit::*,
     state::{Action, Page, State},
     suite::{export_now, open_saved, recycle_project, redo, stop_playing, undo},
@@ -38,7 +38,12 @@ fn logo(p: &Painter, c: Pos2, r: f32) {
     p.circle_filled(c, r * 0.22, LIT);
 }
 
-fn length(ticks: i64) -> String {
+/// The files in Media that no clip on the timeline uses.
+pub(crate) fn unused_media(doc: &Doc) -> usize {
+    doc.media.iter().filter(|m| !doc.video_clips().any(|c| c.asset_id == m.id) && !doc.audio_clips().any(|c| c.path == m.path)).count()
+}
+
+pub(crate) fn length(ticks: i64) -> String {
     let all = secs(ticks).round().max(0.0) as u32;
     format!("{}:{:02}", all / 60, all % 60)
 }
@@ -54,7 +59,7 @@ fn summary(s: &State) -> String {
         }
         Page::Media => {
             let count = |kind: MediaKind| doc.media.iter().filter(|m| m.kind == kind).count();
-            let unused = doc.media.iter().filter(|m| !doc.video_clips().any(|c| c.asset_id == m.id) && !doc.audio_clips().any(|c| c.path == m.path)).count();
+            let unused = unused_media(doc);
             let many = |n: usize, one: &str, more: &str| format!("{n} {}", if n == 1 { one } else { more });
             format!(
                 "{}: {}, {}, {}. {unused} not on a timeline yet.",
@@ -292,13 +297,7 @@ fn tile(ui: &mut Ui, r: Rect, s: &mut State, t: &Tile, salt: &str, big: bool) ->
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &t.name));
     ui.painter().rect_filled(pic, R, SUNK);
     match cover_texture(s, &t.cover) {
-        Some(texture) => {
-            let size = texture.size_vec2();
-            let scale = (pic.width() / size.x).max(pic.height() / size.y);
-            let shown = vec2(pic.width() / (size.x * scale), pic.height() / (size.y * scale));
-            let uv = Rect::from_center_size(pos2(0.5, 0.5), shown);
-            ui.painter().add(epaint::RectShape::filled(pic, R, Color32::WHITE).with_texture(texture.id(), uv));
-        }
+        Some(texture) => cover(ui.painter(), pic, &texture, R),
         None => {
             let mark = if t.photo { ico::CAMERA } else { ico::VIDEO };
             ui.painter().text(pic.center(), Align2::CENTER_CENTER, mark, icon(22.0), FAINT);
@@ -588,7 +587,7 @@ fn iso(o: Pos2, k: f32, x: f32, y: f32) -> Pos2 {
     o + vec2((x - y) * 0.866, (x + y) * 0.5) * k
 }
 
-/// The program drawn as an exploded blueprint: the viewer, the drawers and the
+/// The program drawn as an exploded blueprint: the viewer, the side panels and the
 /// timeline as three planes with callouts, and a key of the pages to open.
 fn blueprint(ui: &mut Ui, r: Rect, s: &mut State) {
     card(ui, r, INSET);

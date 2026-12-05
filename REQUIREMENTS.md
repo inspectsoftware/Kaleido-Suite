@@ -47,6 +47,7 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [x] FX: a library of every look, effect, transition, text motion, plugin effect
       and preset, given to the chosen clips by a click or to one clip by dragging it
       onto the timeline; the node board as wide as the timeline, in its place
+- [x] The effects library in Studio, searched and chipped, dragged onto clips
 - [x] Effect presets: a clip's effects, plugin effects, key, mask and transition kept
       under a name beside the settings, and given to other clips from the library
 - [x] Focus: a photo opened as a project of its own (Open a photo), on the Focus
@@ -62,17 +63,18 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       to hide its edges, and each frame's exposure brought to the light around it
 - [ ] Focus: AI upscaling (Real-ESRGAN through ONNX Runtime; its model is a download
       not yet agreed)
-- [x] Studio: the inspector's tabs led by Layer, Speed and Sound (a video clip's own
-      sound, which no other page shows), then Color, Effects and Graph, in two rows
-- [x] Studio: one viewer with Source and Program, the Media and Inspector drawers
-      that close to a tab, and the timeline across the full width
-- [x] Clips drawn as what they hold: a video as a tape with its name on a paper label
-      and its reels in a window, a sound as a cassette with its waveform printed on
-      the label, a photo as a case with its picture as the cover, a title as a paper
-      sticker; a short clip keeps a body and one reel; chosen clips are framed in
-      white, missing ones in red
-- [x] Timeline tools in its header: select, blade (click to cut), roll, slip, slide
-      and text (click to put a title), with keys V, C, N, Y, U and T
+- [x] Studio's inspector: one scrolling list of sections (11 for a video) with an
+      icon rail (Alt+1–9), the clip's name, track, In and length, Find a control (/),
+      and how many sections were changed
+- [x] Studio: the media panel, the viewer and the inspector docked side by side,
+      each side folding with a chevron in the row under it, a status bar with the
+      last message and the selection, and the timeline across the full width
+- [x] Clips drawn as filmstrips: the name on a dark plate, a row of frames, and the
+      clip's own sound as a waveform under them; chosen clips outlined in teal,
+      missing ones in red
+- [x] Timeline tools in its toolbar: select and blade (click to cut) shown; roll,
+      slip, slide and text (click to put a title) by key or the select cell's
+      right-click menu, the select cell then showing the tool; keys V, C, N, Y, U and T
 - [x] A right-click menu on every clip: split, delete, ripple delete, detach its
       sound, hold a frame, copy and paste its grade, open it in Spectrum, FX or Focus,
       and show its file in Media
@@ -113,11 +115,19 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [x] One copy at a time: a second start hands its files to the first
 - [x] Drag and drop from Explorer: files, or folders (the media directly in them),
       with a hint while they hover; other files are left out
+- [x] Studio's media panel: search, kind chips, a table with uses, length and format,
+      list or grid, drop zone
+- [x] Ctrl+I imports
 
 ## Timeline
 
-- [x] Any number of video, audio and text tracks, added with the Track button and
-      removed when empty; each can be hidden or muted
+- [x] Any number of video, audio and text tracks, added with the + over the track
+      heads and removed when empty from a head's right-click menu; each can be hidden
+      or muted by its head, and an audio track's volume set from that menu
+- [x] Lock a track by the padlock on its head: its clips can still be chosen, but
+      not moved, trimmed, cut or deleted, and nothing new lands on it (a drop on it
+      is refused; a three-point edit, a nest or a new text clip goes to the next free
+      track); its lane is hatched and its clips drawn faded
 - [x] Video tracks above the main one are overlays: a clip on a higher track is drawn
       over the ones below
 - [x] A magnetic main track (V1): its clips follow one another from the start with no
@@ -126,24 +136,30 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [x] Drag media from the bin onto the track under the pointer, or onto a new track
       when that time is taken there; a double-click opens it in the Source monitor
 - [x] Move a clip in time and onto another track of its kind, trim either edge
-- [x] Snapping: dragged edges catch other clips' edges and the playhead, and the Snap
-      switch turns it off
+- [x] Snapping: dragged edges catch other clips' edges, the playhead, markers and
+      beats; the magnet in the timeline's toolbar turns it off, and its menu chooses
+      whether clip edges, the playhead, markers and beats are caught
 - [x] Select several clips with Ctrl or Shift and a click, or all with Ctrl+A; move or
       delete them together
 - [x] Ripple delete (Shift+Del): the clips after each deleted one move up to close
       the gap
 - [x] Frame-exact: each timeline has a frame rate (the first video's, 23.976 to 120),
       and moves, trims, splits and the playhead land on its frames; the arrow keys step
-      one frame
+      one frame, Home and End go to the first and the last
 - [x] Split at the playhead (S)
-- [x] Detach a video's sound onto an audio track with room for it
+- [x] Join two pieces of one shot: the toolbar's join merges the chosen clip with the
+      next one where the cut between them changes nothing
+- [x] Separate a video's sound onto an audio track with room for it ("Separate
+      audio"), and choose it again from the video ("Select its sound")
 - [x] Delete the selected clips (Del)
 - [x] Shortcuts act only without Ctrl, Alt or Shift held, so Ctrl+S or Ctrl+Z never
       splits or deletes
 - [x] Clips on a track never overlap: a clip moved over others on its track
       overwrites them, which are trimmed, split or removed where it covers them
-- [x] A text clip at the playhead
-- [x] Zoom
+- [x] A text clip at the playhead from the toolbar's Add text: a title, a lower third
+      or a caption
+- [x] Zoom: out and in, a slider, and fit the whole timeline, keeping the playhead
+      where it is on screen
 
 ## Professional editing
 
@@ -156,14 +172,20 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       forward play is heard, the rest is silent
 - [x] Markers on the timeline (M), snapped to; Up and Down step through the clip
       edges and markers
+- [x] Program In and Out (I, O) and loop playback (Ctrl+L): the marked part shows on
+      the ruler, play starts at its In, and Loop plays it, or the whole timeline,
+      over and over
+- [x] A program meter beside the viewer (dB scale, peak hold, clip lights): the mix
+      while it plays, the Source monitor's file where it is shown; a click on the
+      lights clears them, anywhere else opens the mixer
 - [x] A Source monitor: a double-clicked file in Media or the bin shows in Studio's
-      one viewer, switched with Program in its header, with its own scrub bar, In (I)
-      and Out (O) marks
+      one viewer, switched with Program in the transport under it, with its own scrub
+      bar, In (I) and Out (O) marks
 - [x] Three-point editing: the marked part (all of it without marks) inserted at the
       playhead (,), put over what is there (.), or appended, on the track of the
       selected clip or on V1 or A1
 - [x] Several sequences a project, sharing its media bin, each with its own undo
-      steps, picked in the timeline bar
+      steps, picked from the list over the track heads
 - [x] Nested sequences: the selected clips become a sequence of their own, played by
       one clip in their place; it is graded, moved and faded as one picture, its sound
       mixed in, and a double-click opens it
@@ -177,11 +199,12 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       keyboard button), rebound by clicking it and pressing the keys, a key taken from
       the command that had it, reset all; kept in the settings
 - [x] Scopes: a luma waveform, a vectorscope and an RGB histogram of the picture at
-      the playhead, in place of the inspector
+      the playhead, in place of the inspector (in Studio, from the foot of the
+      inspector's rail or the viewer's right-click menu)
 - [x] Loudness: the mix measured as streaming sites and broadcasters do (EBU R128,
       integrated, with its peak), and an export brought to -14, -16 or -23 LUFS without
-      passing -1 dBFS
-- [x] A mixer in Studio's left drawer, in place of the media bin: a strip for each video track's sound and
+      passing -1 dBFS, and one clip brought to -14, -16 or -23 LUFS from its Sound
+- [x] A mixer in Studio's left panel, opened from the meter beside the viewer: a strip for each video track's sound and
       each audio track with a level meter, fader and mute, sent to the master or a bus
       (Dialogue, Music, Effects or one of one's own) with a fader and mute of its own,
       and a master fader; the export hears them
@@ -198,6 +221,17 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [x] Layers: each video or photo clip has a position, scale, rotation, opacity and
       blend (normal, add, screen, multiply), set in the Layer tab or by dragging it in
       the preview, and fades show what is under it
+- [x] On the picture, the chosen clip's box: drag inside to move it, a corner to scale it
+      (about its middle; Shift holds the scale to steps of 5 %)
+- [x] Viewer zoom and pan in Studio: Auto fits the picture, or 25 % to 400 % of its own
+      pixels from the transport; Ctrl+wheel zooms about the pointer, the middle button
+      pans, a double-click on the zoom fits again; a still picture is drawn with as many
+      pixels as it takes on screen, up to the canvas's
+- [x] Guides over the picture: thirds, safe areas (90 % and 80 %, dashed) and the centre,
+      turned on from the transport and chosen from its menu (with the canvas's Shape and
+      Background); kept between runs
+- [x] The viewer full screen (F): only the picture and the transport; Esc or F leaves it,
+      and so does another page or another project
 - [x] Canvases: the source's shape, 16:9, 9:16, 1:1 or 4:5, over a black, white or
       blurred background (the bottom picture, stretched and blurred)
 - [x] Drawn on the graphics card through Direct3D 11, the same for the preview and the
@@ -262,22 +296,31 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
       a typewriter, over a length of its own
 - [x] Keyframes: a layer's position, scale, rotation and opacity animated between
       keyframes, eased or linear, added and removed at the playhead, stepped through,
-      and shown as marks on the clip; they stay with the picture when it is trimmed
+      and shown as marks on the clip; they stay with the picture when it is trimmed,
+      and are edited as curves in the timeline (Graph): a key dragged across moves it,
+      up or down sets its value, and a right-click makes it linear, smooth or gone
 - [x] Transitions between two clips that meet on a track: dissolve, fade through,
-      wipe and slide, over a length of their own, centred on the cut
+      wipe and slide, over a length of their own, centred on the cut, and a clip's
+      end dipped to black or white
 - [x] Sound: volume and mute of a video clip and of an audio clip, and the volume of
-      each audio track
+      each audio track; gain in dB (-40 to +12, a double-click back to 0), fades on a
+      video's own sound apart from its picture
+- [x] Ducking: a clip lowered under other clips' sound, a little (-6 dB), halfway
+      (-12 dB) or a lot (-18 dB), such as music under a voice ("Lower under other
+      audio" in Sound)
 - [x] Speed: any video or audio clip at 0.1× to 8×, keeping the part of its source it
       plays (its length changes), played backwards, or shaped by a speed curve (ramp
       up, ramp down, montage, hero, bullet); the sound changes pitch with it
 - [x] Freeze frame: the picture under the playhead held for two seconds between the
       two halves of its clip
-- [x] Waveforms on audio clips
+- [x] Waveforms on audio clips and under video clips with sound
 - [x] Beat marks: a song's beats found on the PC (its tempo from 60 to 180 beats a
-      minute, the grid placed on its onsets), marked on its clips, and snapped to
+      minute, the grid placed on its onsets), marked on its clips, and snapped to;
+      found in a video's sound too, and shots laid or cut on every 1–16 beats (Lay
+      shots on beats)
 - [x] Captions from speech, on the PC: whisper.cpp's own tool (bundled), its base
-      speech model downloaded once, the timeline's sound heard in any language, the
-      lines laid on a text track of their own, low in the picture
+      speech model downloaded once, the timeline's sound heard in any language, or
+      from one clip, the lines laid on a text track of their own, low in the picture
 - [x] Background removal: only the people in a clip shown, by a portrait-matting
       model (MODNet, downloaded once) run through ONNX Runtime on the PC, over
       whatever is under the clip

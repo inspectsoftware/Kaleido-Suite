@@ -8,10 +8,11 @@ use kaleido_suite_media::{
     plugins::{Effect, open as open_plugin},
     retime::Retime,
     export::{AudioClipSpec, ExportConfig, ExportFormat, Speed, TextClipSpec, TimelineSpec, VideoClipSpec},
-    fx::{ColorGrade, Effects, FILTERS, Keyer, Node, SourceColour, TextMotion, TextOverlay, Tone, Transform, Window, load_photo},
+    fx::{ColorGrade, Effects, FILTERS, Keyer, Node, SourceColour, TextAlign, TextMotion, TextOverlay, Tone, Transform, Window, load_photo},
+    mix::Duck,
     motion::TransitionKind,
 };
-use crate::doc::*;
+use crate::{doc::*, kit::studio::MeterHold, suite::Section};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -35,6 +36,171 @@ pub struct Still {
     pub picture: (usize, usize, Vec<u8>),
     pub file: Option<PathBuf>,
     pub texture: Option<eframe::egui::TextureHandle>,
+}
+
+/// How many pictures across a filmstrip's atlas holds.
+pub const STRIP_COLUMNS: usize = 32;
+/// The most pictures a filmstrip holds, so its atlas stays within 8192 pixels.
+pub const STRIP_MOST: usize = 4096;
+/// The viewer's guides that show at first: thirds and safe areas, not the centre.
+pub const GUIDES_SHOWN: [bool; 3] = [true, true, false];
+/// The viewer's zoom choices besides fitting, as a share of the picture's own pixels.
+pub const VIEWER_ZOOMS: [f32; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
+/// The loudness targets, in LUFS, a clip or the export's sound is brought to.
+pub const LOUDNESS_TARGETS: [(&str, f32); 3] = [("\u{2212}14 LUFS · Streaming", -14.0), ("\u{2212}16 LUFS · Podcast", -16.0), ("\u{2212}23 LUFS · Broadcast", -23.0)];
+/// On every how many beats shots can be laid.
+pub const BEAT_EVERY: [(&str, usize); 5] = [("1 beat", 1), ("2 beats", 2), ("4 beats", 4), ("8 beats", 8), ("16 beats", 16)];
+/// The range of a clip's gain, in decibels.
+pub const GAIN_DB: (f32, f32) = (-40.0, 12.0);
+
+/// The volume that brings a clip measured as `found` at its own loudness to `target`
+/// LUFS, short of clipping and within the gain range. None for a silent clip.
+pub fn normalized_volume(found: kaleido_suite_media::loudness::Loudness, target: f32) -> Option<f32> {
+    found.integrated?;
+    Some(10f32.powf(kaleido_suite_media::loudness::gain_to(found, target).clamp(GAIN_DB.0, GAIN_DB.1) / 20.0))
+}
+
+/// A loudness as Suite writes it, such as "−14 LUFS".
+pub fn lufs_text(lufs: f32) -> String {
+    if lufs < 0.0 { format!("\u{2212}{} LUFS", -lufs) } else { format!("{lufs} LUFS") }
+}
+
+/// How long a side, in pixels, the program picture is drawn at for the viewer: as many
+/// pixels as it takes on screen, from 800 up to the canvas's own.
+pub fn picture_long_side(viewer_px: (u32, u32), canvas: (u32, u32)) -> usize {
+    (viewer_px.0.max(viewer_px.1) as usize).min(canvas.0.max(canvas.1) as usize).max(800)
+}
+
+/// How far apart a filmstrip's pictures are, and how many it holds, for a video
+/// `len_secs` long.
+pub fn strip_plan(len_secs: f32) -> (f32, usize) {
+    let every = kaleido_suite_media::strip::strip_step(len_secs).max(len_secs / (STRIP_MOST - 1) as f32);
+    (every, ((len_secs.max(0.0) / every).floor() as usize + 1).min(STRIP_MOST))
+}
+
+/// A video's filmstrip: `count` pictures `every` seconds apart, each `cell` pixels, in
+/// an atlas `STRIP_COLUMNS` pictures across; `have` says which have come.
+pub struct Strip {
+    pub every: f32,
+    pub count: usize,
+    pub cell: [usize; 2],
+    pub atlas: eframe::egui::TextureHandle,
+    pub have: Vec<bool>,
+}
+
+impl Strip {
+    /// Where in the atlas the picture nearest `at_secs` of the video is, once it has come.
+    pub fn part(&self, at_secs: f32) -> Option<eframe::egui::Rect> {
+        let i = ((at_secs.max(0.0) / self.every).round() as usize).min(self.count.saturating_sub(1));
+        if !self.have.get(i).copied().unwrap_or(false) {
+            return None;
+        }
+        let size = self.atlas.size_vec2();
+        let [w, h] = self.cell.map(|c| c as f32);
+        let (x, y) = ((i % STRIP_COLUMNS) as f32 * w, (i / STRIP_COLUMNS) as f32 * h);
+        Some(eframe::egui::Rect::from_min_max(eframe::egui::pos2((x + 0.5) / size.x, (y + 0.5) / size.y), eframe::egui::pos2((x + w - 0.5) / size.x, (y + h - 0.5) / size.y)))
+    }
+}
+
+/// How a new text clip is laid out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TextPreset {
+    Title,
+    LowerThird,
+    Caption,
+}
+
+impl TextPreset {
+    pub const ALL: [TextPreset; 3] = [TextPreset::Title, TextPreset::LowerThird, TextPreset::Caption];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TextPreset::Title => "Title",
+            TextPreset::LowerThird => "Lower third",
+            TextPreset::Caption => "Caption",
+        }
+    }
+
+    fn overlay(self) -> TextOverlay {
+        let base = TextOverlay::default();
+        match self {
+            TextPreset::Title => TextOverlay { font_size: 96.0, bold: true, align: TextAlign::Center, x: 0.5, y: 0.5, bg_color: None, ..base },
+            TextPreset::LowerThird => TextOverlay { x: 0.28, y: 0.82, align: TextAlign::Left, ..base },
+            TextPreset::Caption => TextOverlay { y: 0.88, font_size: 42.0, ..base },
+        }
+    }
+}
+
+/// One value of a layer's transform, as the timeline's Graph draws and edits it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum KeyChannel {
+    Across,
+    Down,
+    #[default]
+    Scale,
+    Rotation,
+    Opacity,
+}
+
+impl KeyChannel {
+    pub const ALL: [KeyChannel; 5] = [KeyChannel::Across, KeyChannel::Down, KeyChannel::Scale, KeyChannel::Rotation, KeyChannel::Opacity];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            KeyChannel::Across => "Across",
+            KeyChannel::Down => "Down",
+            KeyChannel::Scale => "Scale",
+            KeyChannel::Rotation => "Rotation",
+            KeyChannel::Opacity => "Opacity",
+        }
+    }
+
+    /// The values the Graph spans from its bottom to its top.
+    pub fn range(self) -> (f32, f32) {
+        match self {
+            KeyChannel::Across | KeyChannel::Down => (-0.5, 1.5),
+            KeyChannel::Opacity => (0.0, 1.0),
+            KeyChannel::Scale => (0.0, 4.0),
+            KeyChannel::Rotation => (-180.0, 180.0),
+        }
+    }
+
+    pub fn get(self, t: &Transform) -> f32 {
+        match self {
+            KeyChannel::Across => t.x,
+            KeyChannel::Down => t.y,
+            KeyChannel::Scale => t.scale,
+            KeyChannel::Rotation => t.rotation,
+            KeyChannel::Opacity => t.opacity,
+        }
+    }
+
+    /// Sets this value of `t`, kept within the Graph's range (a scale of at least 10 %).
+    pub fn set(self, t: &mut Transform, v: f32) {
+        let (lo, hi) = self.range();
+        let v = v.clamp(lo, hi);
+        match self {
+            KeyChannel::Across => t.x = v,
+            KeyChannel::Down => t.y = v,
+            KeyChannel::Scale => t.scale = v.max(0.1),
+            KeyChannel::Rotation => t.rotation = v,
+            KeyChannel::Opacity => t.opacity = v,
+        }
+    }
+
+    /// Where `v` sits in the Graph's range, from 0 at its bottom to 1 at its top.
+    pub fn share(self, v: f32) -> f32 {
+        let (lo, hi) = self.range();
+        ((v - lo) / (hi - lo)).clamp(0.0, 1.0)
+    }
+
+    pub fn text(self, v: f32) -> String {
+        match self {
+            KeyChannel::Across | KeyChannel::Down => format!("{:+.0}%", (v - 0.5) * 100.0),
+            KeyChannel::Scale | KeyChannel::Opacity => format!("{:.0}%", v * 100.0),
+            KeyChannel::Rotation => format!("{v:+.0}°"),
+        }
+    }
 }
 
 /// What a click or a drag on the timeline does.
@@ -214,6 +380,50 @@ impl Treatment {
         };
         name.to_owned()
     }
+}
+
+/// A part of the library, in the order the FX page lists them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LibSection {
+    Presets,
+    Looks,
+    Effects,
+    Transitions,
+    TextMotion,
+    Plugins,
+}
+
+impl LibSection {
+    pub const ALL: [LibSection; 6] = [LibSection::Presets, LibSection::Looks, LibSection::Effects, LibSection::Transitions, LibSection::TextMotion, LibSection::Plugins];
+
+    /// The heading the FX page gives it.
+    pub fn name(self) -> &'static str {
+        match self {
+            LibSection::Presets => "Presets",
+            LibSection::Looks => "Looks",
+            LibSection::Effects => "Effects",
+            LibSection::Transitions => "Transitions",
+            LibSection::TextMotion => "Text motion",
+            LibSection::Plugins => "Plugin effects",
+        }
+    }
+
+    /// The short name Studio's chips and rows give it.
+    pub fn short(self) -> &'static str {
+        match self {
+            LibSection::TextMotion => "Text",
+            LibSection::Plugins => "Plugins",
+            _ => self.name(),
+        }
+    }
+}
+
+/// Which tab Studio's left panel shows while the mixer is closed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum LeftTab {
+    #[default]
+    Media,
+    Effects,
 }
 
 /// What giving clips a treatment came to: how many took it, the plugin effects to load
@@ -562,7 +772,7 @@ pub struct History {
 
 const UNDO_STEPS: usize = 200;
 const PROJECT_FORMAT: &str = "kaleido-suite-project";
-const PROJECT_VERSION: u64 = 31;
+const PROJECT_VERSION: u64 = 36;
 
 /// What a project is for: an edit, or one photo worked on the Focus page and exported
 /// as an image.
@@ -602,6 +812,9 @@ pub struct SuiteProject {
     pub selection: Vec<Selection>,
     #[serde(skip)]
     pub inspector_tab: InspectorTab,
+    /// The inspector tab Studio's inspector last went to the section of.
+    #[serde(skip)]
+    pub inspector_bridged: InspectorTab,
     /// Whether the preview draws videos from their proxies.
     #[serde(skip)]
     pub use_proxies: bool,
@@ -634,6 +847,7 @@ impl SuiteProject {
             export,
             selection: Vec::new(),
             inspector_tab: InspectorTab::Color,
+            inspector_bridged: InspectorTab::Color,
             use_proxies: false,
             history: History::default(),
             file: None,
@@ -702,6 +916,10 @@ impl SuiteProject {
         }
         let mut project: SuiteProject = serde_json::from_value(value["project"].take()).map_err(|e| format!("{} is damaged: {e}", file.display()))?;
         project.id = id;
+        if version < 35 {
+            sound_fades_from_picture(&mut project.doc);
+            project.sequences.iter_mut().for_each(|s| sound_fades_from_picture(&mut s.doc));
+        }
         project.doc.repair();
         project.sequences.iter_mut().for_each(|s| s.doc.repair());
         project.history.committed = project.doc.clone();
@@ -809,8 +1027,8 @@ impl SuiteProject {
     /// Drops a Media bin asset onto track `track` of its kind (a video or photo onto a
     /// video track, a sound onto an audio track), at `at` or after the track's last
     /// clip. On the main track it goes into the gap nearest `at`; on another track,
-    /// where that time is taken, it goes onto the next track with room, made if need be.
-    /// The first video sets the timeline's frame rate.
+    /// where that time is taken or the track is locked, it goes onto the next unlocked
+    /// track with room, made if need be. The first video sets the timeline's frame rate.
     pub fn add_asset(&mut self, asset_id: u64, track: usize, at: Option<Ticks>) -> Option<u64> {
         let asset = self.doc.media.iter().find(|m| m.id == asset_id)?.clone();
         if asset.kind == MediaKind::Video && self.doc.video_clips().next().is_none() && asset.fps > 0.0 {
@@ -823,7 +1041,7 @@ impl SuiteProject {
             MediaKind::Audio => {
                 let mut index = track.min(self.doc.audio.len() - 1);
                 let start = rate.snap(at.unwrap_or_else(|| self.doc.audio[index].end()).max(0));
-                if !self.doc.audio[index].is_free(start, len, &[]) {
+                if self.doc.audio[index].locked || !self.doc.audio[index].is_free(start, len, &[]) {
                     index = self.doc.free_track(TrackKind::Audio, index, start, len);
                 }
                 let clip = AudioClip { timeline_start: start, ..sound_of(&asset, id, 0, len) };
@@ -834,11 +1052,11 @@ impl SuiteProject {
             MediaKind::Video | MediaKind::Photo => {
                 let mut clip = picture_of(&asset, id, 0, len);
                 let mut index = track.min(self.doc.video.len() - 1);
-                if index == 0 {
+                if index == 0 && !self.doc.video[0].locked {
                     self.doc.video[0].insert_packed(clip, at.unwrap_or(Ticks::MAX));
                 } else {
                     let start = rate.snap(at.unwrap_or_else(|| self.doc.video[index].end()).max(0));
-                    if !self.doc.video[index].is_free(start, len, &[]) {
+                    if self.doc.video[index].locked || !self.doc.video[index].is_free(start, len, &[]) {
                         index = self.doc.free_track(TrackKind::Video, index, start, len);
                     }
                     clip.timeline_start = start;
@@ -888,13 +1106,14 @@ impl SuiteProject {
         Some(id)
     }
 
-    /// Adds a text clip at the playhead, on the first text track with room for it.
-    pub fn add_text_clip(&mut self) -> u64 {
+    /// Adds a text clip laid out as `preset` at the playhead, on the first text track
+    /// with room for it.
+    pub fn add_text_clip(&mut self, preset: TextPreset) -> u64 {
         let id = self.doc.alloc_id();
         let start = self.doc.rate.snap(self.playhead.max(0));
         let len = self.doc.rate.floor(4 * SECOND);
         let index = self.doc.free_track(TrackKind::Text, 0, start, len);
-        self.doc.text[index].clips.push(TextClip { id, timeline_start: start, duration: len, overlay: TextOverlay::default() });
+        self.doc.text[index].clips.push(TextClip { id, timeline_start: start, duration: len, overlay: preset.overlay() });
         self.doc.text[index].clips.sort_by_key(|c| c.timeline_start);
         self.select(Selection::Text(id));
         self.inspector_tab = InspectorTab::Text;
@@ -908,7 +1127,7 @@ impl SuiteProject {
         let frame = self.frame();
         let inside = |span: Span| t >= span.start + frame && t <= span.end() - frame;
         let targets: Vec<Selection> = if self.selection.is_empty() {
-            self.doc.video.iter().rev().find_map(|track| track.clips.iter().find(|c| inside(c.span()))).map(|c| Selection::Video(c.id)).into_iter().collect()
+            self.doc.video.iter().rev().filter(|track| !track.locked).find_map(|track| track.clips.iter().find(|c| inside(c.span()))).map(|c| Selection::Video(c.id)).into_iter().collect()
         } else {
             self.selection.clone()
         };
@@ -926,7 +1145,7 @@ impl SuiteProject {
     pub fn detach_audio(&mut self) -> bool {
         let Some(Selection::Video(id)) = self.selected() else { return false };
         let Some(clip) = self.doc.video_clips().find(|c| c.id == id).cloned() else { return false };
-        if clip.is_photo || !clip.audio_linked {
+        if clip.is_photo || !clip.audio_linked || self.doc.locked(Selection::Video(id)) {
             return false;
         }
         let streams = self.doc.media.iter().find(|m| m.id == clip.asset_id).map_or(1, |m| m.audio_tracks.max(1)) as usize;
@@ -947,8 +1166,9 @@ impl SuiteProject {
                 max_source_duration: clip.max_source_duration,
                 volume: clip.volume,
                 muted: clip.muted,
-                fade_in: clip.effects.fade_in,
-                fade_out: clip.effects.fade_out,
+                fade_in: clip.sound_fades[0],
+                fade_out: clip.sound_fades[1],
+                duck: clip.duck,
                 pace: clip.pace,
             });
             self.doc.audio[index].clips.sort_by_key(|c| c.timeline_start);
@@ -969,16 +1189,16 @@ impl SuiteProject {
         let under = |c: &VideoClip| !c.is_photo && t >= c.timeline_start && t < c.timeline_start + c.duration;
         let chosen = match self.selected() {
             Some(Selection::Video(id)) => self.doc.video_clips().find(|c| c.id == id && under(c)).cloned(),
-            _ => self.doc.video.iter().rev().find_map(|track| track.clips.iter().find(|c| under(c))).cloned(),
+            _ => self.doc.video.iter().rev().filter(|track| !track.locked).find_map(|track| track.clips.iter().find(|c| under(c))).cloned(),
         };
-        let Some(clip) = chosen else { return false };
+        let Some(clip) = chosen.filter(|c| !self.doc.locked(Selection::Video(c.id))) else { return false };
         let Some(at) = self.doc.track_of(Selection::Video(clip.id)) else { return false };
         let len = self.doc.rate.floor(2 * SECOND);
         if t > clip.timeline_start {
             self.doc.split(Selection::Video(clip.id), t);
         }
         let id = self.doc.alloc_id();
-        let held = VideoClip {
+        let mut held = VideoClip {
             id,
             timeline_start: t,
             source_start: clip.source_at(t),
@@ -988,6 +1208,7 @@ impl SuiteProject {
             transition: None,
             ..clip
         };
+        held.effects.dip = None;
         let track = &mut self.doc.video[at.index];
         if at.index == 0 {
             track.insert_packed(held, t);
@@ -1170,6 +1391,32 @@ impl SuiteProject {
         self.spec_of(&self.doc, 0)
     }
 
+    /// The timeline with only the clip `sel` on it, where it is, so times stay those of
+    /// the timeline. With `unity` it plays at its file's own loudness: the clip, its
+    /// track, its bus and the master at full volume and unmuted.
+    pub fn spec_of_clip(&self, sel: Selection, unity: bool) -> TimelineSpec {
+        let mut doc = self.doc.clone();
+        doc.video.iter_mut().for_each(|t| t.clips.retain(|c| Selection::Video(c.id) == sel));
+        doc.audio.iter_mut().for_each(|t| t.clips.retain(|c| Selection::Audio(c.id) == sel));
+        doc.text.iter_mut().for_each(|t| t.clips.clear());
+        if unity {
+            doc.master = 1.0;
+            for track in &mut doc.video {
+                (track.volume, track.muted, track.hidden, track.bus) = (1.0, false, false, None);
+            }
+            for track in &mut doc.audio {
+                (track.volume, track.muted, track.bus) = (1.0, false, None);
+            }
+            for clip in doc.video.iter_mut().flat_map(|t| t.clips.iter_mut()) {
+                (clip.volume, clip.muted) = (1.0, false);
+            }
+            for clip in doc.audio.iter_mut().flat_map(|t| t.clips.iter_mut()) {
+                (clip.volume, clip.muted) = (1.0, false);
+            }
+        }
+        self.spec_of(&doc, 0)
+    }
+
     /// The doc of sequence `id`: the open one, or one of the others.
     pub fn sequence_doc(&self, id: u64) -> Option<&Doc> {
         if id == self.sequence { Some(&self.doc) } else { self.sequences.iter().find(|s| s.id == id).map(|s| &s.doc) }
@@ -1215,10 +1462,12 @@ impl SuiteProject {
     /// on the main track if one of them was there (starting where the first of those
     /// did; a clip that ends before that stays out, one that starts before is cut
     /// there), else on the lowest video track they were on. Returns the nested clip's id.
+    /// Clips on locked tracks are left where they are.
     pub fn nest_selection(&mut self, name: String) -> Option<u64> {
+        let free: Vec<Selection> = self.selection.iter().copied().filter(|s| !self.doc.locked(*s)).collect();
         let on_main = |s: &Selection| self.doc.track_of(*s) == Some(TrackRef::MAIN);
-        let main_start = self.selection.iter().filter(|s| on_main(s)).filter_map(|s| self.doc.span_of(*s)).map(|s| s.start).min();
-        let picked: Vec<Selection> = self.selection.iter().copied().filter(|s| self.doc.span_of(*s).is_some_and(|span| main_start.is_none_or(|m| span.end() > m))).collect();
+        let main_start = free.iter().filter(|s| on_main(s)).filter_map(|s| self.doc.span_of(*s)).map(|s| s.start).min();
+        let picked: Vec<Selection> = free.iter().copied().filter(|s| self.doc.span_of(*s).is_some_and(|span| main_start.is_none_or(|m| span.end() > m))).collect();
         let spans: Vec<Span> = picked.iter().filter_map(|s| self.doc.span_of(*s)).collect();
         let start = main_start.or_else(|| spans.iter().map(|s| s.start).min())?;
         let end = spans.iter().map(|s| s.end()).max()?;
@@ -1281,6 +1530,8 @@ impl SuiteProject {
             muted: false,
             grade: ColorGrade::default(),
             effects: Effects::default(),
+            sound_fades: [0.0, 0.0],
+            duck: Duck::Off,
             transform: Transform::default(),
             keys: Vec::new(),
             transition: None,
@@ -1321,7 +1572,7 @@ impl SuiteProject {
     /// and shows it. Returns its id.
     pub fn make_multicam(&mut self, name: String, waveforms: &HashMap<(PathBuf, usize), std::sync::Arc<[f32]>>) -> Option<u64> {
         let angles: Vec<VideoClip> = self.selection.iter().filter_map(|s| match s {
-            Selection::Video(id) => self.doc.video_clips().find(|c| c.id == *id && !c.is_photo && c.sequence.is_none()).cloned(),
+            Selection::Video(id) => self.doc.video_clips().find(|c| c.id == *id && !c.is_photo && c.sequence.is_none()).filter(|_| !self.doc.locked(*s)).cloned(),
             _ => None,
         }).collect();
         let first = angles.first()?.clone();
@@ -1373,6 +1624,8 @@ impl SuiteProject {
             muted: false,
             grade: ColorGrade::default(),
             effects: Effects::default(),
+            sound_fades: [0.0, 0.0],
+            duck: Duck::Off,
             transform: Transform::default(),
             keys: Vec::new(),
             transition: None,
@@ -1419,7 +1672,7 @@ impl SuiteProject {
             _ => None,
         };
         let Some(id) = picked.or_else(|| self.doc.video.iter().rev().find_map(|track| track.clips.iter().find(|c| under(c))).map(|c| c.id)) else { return false };
-        if angle < 1 || angle > self.angles(id).len() {
+        if angle < 1 || angle > self.angles(id).len() || self.doc.locked(Selection::Video(id)) {
             return false;
         }
         let Some(span) = self.doc.span_of(Selection::Video(id)) else { return false };
@@ -1475,6 +1728,8 @@ impl SuiteProject {
                 route: route(TrackKind::Video, track),
                 fps: doc.media.iter().find(|m| m.id == c.asset_id).map_or(0.0, |m| m.fps),
                 effects: c.effects,
+                sound_fades: (c.sound_fades[0], c.sound_fades[1]),
+                duck: c.duck,
                 transform: c.transform,
                 track,
                 keys: c.motion_keys(),
@@ -1511,6 +1766,7 @@ impl SuiteProject {
                 muted: c.muted,
                 fade_in: c.fade_in,
                 fade_out: c.fade_out,
+                duck: c.duck,
             })
             .collect();
         let text_clips = doc
@@ -1522,6 +1778,12 @@ impl SuiteProject {
             .collect();
         let effects = if depth == 0 { doc.effects.clone() } else { Vec::new() };
         TimelineSpec { video_clips, audio_clips, text_clips, background: doc.canvas.background, effects, chains, aces: self.doc.aces }
+    }
+}
+
+fn sound_fades_from_picture(doc: &mut Doc) {
+    for clip in doc.video.iter_mut().flat_map(|t| t.clips.iter_mut()).filter(|c| c.sequence.is_none()) {
+        clip.sound_fades = [clip.effects.fade_in, clip.effects.fade_out];
     }
 }
 
@@ -1543,6 +1805,8 @@ fn picture_of(asset: &MediaAsset, id: u64, source: Ticks, len: Ticks) -> VideoCl
         muted: false,
         grade: ColorGrade::default(),
         effects: Effects::default(),
+        sound_fades: [0.0, 0.0],
+        duck: Duck::Off,
         transform: Transform::default(),
         keys: Vec::new(),
         transition: None,
@@ -1569,7 +1833,7 @@ fn picture_of(asset: &MediaAsset, id: u64, source: Ticks, len: Ticks) -> VideoCl
 
 /// A sound clip of `asset`, `len` long from `source` on.
 fn sound_of(asset: &MediaAsset, id: u64, source: Ticks, len: Ticks) -> AudioClip {
-    AudioClip { id, path: asset.path.clone(), stream: 0, name: asset.name.clone(), timeline_start: 0, source_start: source, duration: len, max_source_duration: asset.duration, volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0, pace: Pace::default() }
+    AudioClip { id, path: asset.path.clone(), stream: 0, name: asset.name.clone(), timeline_start: 0, source_start: source, duration: len, max_source_duration: asset.duration, volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0, duck: Duck::Off, pace: Pace::default() }
 }
 
 /// One timeline of a project.
@@ -1591,6 +1855,20 @@ pub struct SourceView {
     pub at: Ticks,
     pub mark_in: Option<Ticks>,
     pub mark_out: Option<Ticks>,
+}
+
+/// The part of the program that plays and loops: from its In mark, or the start, to its
+/// Out mark, or the end. The whole timeline when the marks leave nothing between them.
+pub fn play_range(doc: &Doc) -> (Ticks, Ticks) {
+    let end = doc.end();
+    let stop = doc.mark_out.unwrap_or(end).min(end);
+    let start = doc.mark_in.unwrap_or(0).min(end);
+    if start < stop { (start, stop) } else { (0, end) }
+}
+
+/// Where looped playback jumps back to once `playhead` reaches the end of `range`.
+pub fn looped(playhead: Ticks, range: (Ticks, Ticks)) -> Option<Ticks> {
+    (playhead >= range.1).then_some(range.0)
 }
 
 fn speed(pace: Pace) -> Speed {
@@ -1705,6 +1983,9 @@ pub struct SuiteState {
     pub projects: Vec<SuiteProject>,
     pub active_project: usize,
     pub thumbs: HashMap<PathBuf, eframe::egui::TextureHandle>,
+    /// Each video's filmstrip, by its file, and the files whose filmstrips were asked for.
+    pub strips: HashMap<PathBuf, Strip>,
+    pub strips_asked: HashSet<PathBuf>,
     pub playing: bool,
     pub play_gen: u64,
     pub playing_audio_fp: Option<u64>,
@@ -1715,10 +1996,14 @@ pub struct SuiteState {
     pace_from: Option<(Selection, Ticks, Pace)>,
     /// The J/K/L speed: negative backwards, 1 normal play.
     pub shuttle: i8,
+    /// Whether playback goes back to the start of the play range at its end.
+    pub looping: bool,
     /// The media bin file open in the Source monitor, if any.
     pub source: Option<SourceView>,
     /// Whether dragged clip edges snap to other clips' edges and to the playhead.
     pub snapping: bool,
+    /// What they snap to while snapping is on.
+    pub snap_to: SnapTo,
     /// Files that could not be read when they were last looked for.
     pub missing: HashSet<PathBuf>,
     /// How loud each file's sound tracks are, a hundred times a second.
@@ -1751,6 +2036,20 @@ pub struct SuiteState {
     pub scopes: Option<[eframe::egui::TextureHandle; 3]>,
     /// The last mix measured: its sound's fingerprint and its loudness.
     pub measured: Option<(u64, kaleido_suite_media::loudness::Loudness)>,
+    /// Whether captions are being made from speech, until they come back.
+    pub captioning: bool,
+    /// The loudness, in LUFS, Normalize brings one clip to.
+    pub clip_loudness: f32,
+    /// The clip being measured to be normalized, and the fingerprint its measure comes back with.
+    pub normalizing: Option<(Selection, u64)>,
+    /// The file whose beats are being looked for, until they come back.
+    pub finding_beats: Option<PathBuf>,
+    /// On every how many beats Lay shots on beats lays them.
+    pub beat_every: usize,
+    /// Whether the timeline grows the chosen video clip's track to draw its keyframe
+    /// curves, and the curve they edit.
+    pub curves_open: bool,
+    pub curve: KeyChannel,
     next_job: u64,
     /// What the viewer compares the picture with, on the Spectrum page.
     pub compare: Compare,
@@ -1766,16 +2065,43 @@ pub struct SuiteState {
     pub copied_grade: Option<GradeCopy>,
     /// What a click or a drag on the timeline does.
     pub tool: EditTool,
-    /// Whether Studio's Media and Inspector drawers are open, and the Source monitor's
+    /// Whether Studio's left panel and its inspector are open, and the Source monitor's
     /// file while Program is shown.
-    pub media_drawer: bool,
-    pub inspector_drawer: bool,
+    pub media_panel_open: bool,
+    pub inspector_panel_open: bool,
     pub parked_source: Option<SourceView>,
     /// The files chosen on the Media page, what it shows and in what order.
     pub media_chosen: Vec<u64>,
     pub media_filter: MediaFilter,
     pub media_search: String,
     pub media_sort: MediaSort,
+    /// Whether Studio's media panel shows its files as pictures instead of a table.
+    pub media_grid: bool,
+    /// The tab of Studio's left panel, and what its effects library is searched for and
+    /// narrowed to.
+    pub left_tab: LeftTab,
+    pub library_search: String,
+    pub library_section: Option<LibSection>,
+    /// What Studio's inspector is searched for, its folded sections, the section shown at
+    /// its top, and the one it scrolls to on its next frame.
+    pub inspector_find: String,
+    pub inspector_folded: HashSet<Section>,
+    pub inspector_active: Option<Section>,
+    pub inspector_jump: Option<Section>,
+    /// The program meter's held peaks and clip lights.
+    pub meter_hold: MeterHold,
+    /// How far Studio's viewer zooms (none for fitting the picture in), how far it is
+    /// panned from the middle, and how many pixels the picture takes on screen.
+    pub viewer_zoom: Option<f32>,
+    pub viewer_pan: eframe::egui::Vec2,
+    pub viewer_px: (u32, u32),
+    /// Whether the viewer's guides show, and which: thirds, safe areas, the centre.
+    pub guides_on: bool,
+    pub guides: [bool; 3],
+    /// Whether Studio's viewer fills the screen.
+    pub viewer_full: bool,
+    /// The long side of the last program picture asked for, in pixels.
+    pub preview_long: usize,
     /// Files' sizes on disk, read when first shown.
     pub disk_sizes: HashMap<PathBuf, Option<u64>>,
     /// The saved projects as last read for Home, and when.
@@ -1800,6 +2126,10 @@ pub struct SuiteState {
     pub preview_exact: bool,
     pub preview_undecodable: bool,
     pub scrubbing: bool,
+    /// Where the timeline scrolls across to on its next frame, in points from its start.
+    pub tl_scroll_to: Option<f32>,
+    /// How far the timeline was scrolled across when it was last drawn, in points.
+    pub tl_scroll: f32,
     pub preview_revision: u64,
     settled_revision: u64,
 }
@@ -1813,6 +2143,8 @@ impl SuiteState {
             projects: vec![first],
             active_project: 0,
             thumbs: HashMap::new(),
+            strips: HashMap::new(),
+            strips_asked: HashSet::new(),
             playing: false,
             play_gen: 0,
             playing_audio_fp: None,
@@ -1820,8 +2152,10 @@ impl SuiteState {
             dragging_asset: None,
             drag: None,
             snapping: true,
+            snap_to: SnapTo::default(),
             pace_from: None,
             shuttle: 1,
+            looping: false,
             source: None,
             missing: HashSet::new(),
             waveforms: HashMap::new(),
@@ -1837,6 +2171,13 @@ impl SuiteState {
             jobs: Vec::new(),
             jobs_open: false,
             measured: None,
+            captioning: false,
+            clip_loudness: LOUDNESS_TARGETS[0].1,
+            normalizing: None,
+            finding_beats: None,
+            beat_every: 1,
+            curves_open: false,
+            curve: KeyChannel::default(),
             scopes_open: false,
             mixer_open: false,
             scopes: None,
@@ -1851,13 +2192,29 @@ impl SuiteState {
             saved: None,
             covers_asked: HashSet::new(),
             tool: EditTool::Select,
-            media_drawer: false,
-            inspector_drawer: true,
+            media_panel_open: true,
+            inspector_panel_open: true,
             parked_source: None,
             media_chosen: Vec::new(),
             media_filter: MediaFilter::All,
             media_search: String::new(),
             media_sort: MediaSort::Bin,
+            media_grid: false,
+            left_tab: LeftTab::Media,
+            library_search: String::new(),
+            library_section: None,
+            inspector_find: String::new(),
+            inspector_folded: HashSet::new(),
+            inspector_active: None,
+            inspector_jump: None,
+            meter_hold: MeterHold::default(),
+            viewer_zoom: None,
+            viewer_pan: eframe::egui::Vec2::ZERO,
+            viewer_px: (0, 0),
+            guides_on: false,
+            guides: GUIDES_SHOWN,
+            viewer_full: false,
+            preview_long: 0,
             disk_sizes: HashMap::new(),
             presets: Vec::new(),
             presets_file: None,
@@ -1871,6 +2228,8 @@ impl SuiteState {
             preview_exact: true,
             preview_undecodable: false,
             scrubbing: false,
+            tl_scroll_to: None,
+            tl_scroll: 0.0,
             preview_revision: 0,
             settled_revision: 0,
         }
@@ -1941,9 +2300,12 @@ impl SuiteState {
         }
         self.active_project = idx;
         self.playing = false;
+        self.viewer_full = false;
         self.dragging_asset = None;
         self.drag = None;
         self.renaming = None;
+        self.normalizing = None;
+        self.finding_beats = None;
         self.settled_revision = self.preview_revision;
         self.mark_dirty();
     }
@@ -2215,13 +2577,20 @@ impl SuiteState {
         for (old, new) in &moves {
             self.project_mut().doc.relink(old, new);
             self.missing.remove(old);
+            self.forget_strip(old);
         }
         self.mark_dirty();
         moves.into_iter().map(|(_, new)| new).collect()
     }
 
-    pub fn add_text_clip(&mut self) -> u64 {
-        let id = self.project_mut().add_text_clip();
+    /// Drops `path`'s filmstrip and that it was asked for, so the timeline asks again.
+    pub fn forget_strip(&mut self, path: &Path) {
+        self.strips.remove(path);
+        self.strips_asked.remove(path);
+    }
+
+    pub fn add_text_clip(&mut self, preset: TextPreset) -> u64 {
+        let id = self.project_mut().add_text_clip(preset);
         self.mark_dirty();
         id
     }
@@ -2232,6 +2601,33 @@ impl SuiteState {
             self.mark_dirty();
         }
         done
+    }
+
+    /// Joins the selected clip with the clip after it when the cut between them changes
+    /// nothing.
+    pub fn join_selected(&mut self) -> bool {
+        let Some(sel) = self.project().selected() else { return false };
+        let proj = self.project_mut();
+        let after = proj.doc.neighbours(sel).1.map(|(next, _)| next);
+        let done = proj.doc.join(sel);
+        if done {
+            proj.selection.retain(|s| Some(*s) != after);
+            self.mark_dirty();
+        }
+        done
+    }
+
+    /// Lays the selected shots, or the main track's, on every `beat_every`th beat; returns
+    /// how many were laid.
+    pub fn lay_on_beats(&mut self) -> usize {
+        let every = self.beat_every;
+        let proj = self.project_mut();
+        let (shots, min) = (proj.selection.clone(), proj.doc.rate.snap(SECOND / 4));
+        let laid = proj.doc.lay_on_beats(&shots, every, min);
+        if laid > 0 {
+            self.mark_dirty();
+        }
+        laid
     }
 
     /// The exports the preview needs: one per video of the open project with no proxy yet,
@@ -2260,6 +2656,8 @@ impl SuiteState {
                 muted: true,
                 grade: ColorGrade::default(),
                 effects: Effects::default(),
+                sound_fades: (0.0, 0.0),
+                duck: Duck::Off,
                 transform: Transform::default(),
                 track: 0,
                 keys: Vec::new(),
@@ -2351,6 +2749,36 @@ impl SuiteState {
         done
     }
 
+    /// The measure that normalizes `sel`: the clip alone at its file's own loudness,
+    /// remembered by its fingerprint until it comes back.
+    pub fn normalize_clip(&mut self, sel: Selection) -> TimelineSpec {
+        let spec = self.project().spec_of_clip(sel, true);
+        self.normalizing = Some((sel, spec.audio_fingerprint()));
+        spec
+    }
+
+    /// Brings the clip being normalized to `clip_loudness` when `fingerprint` is its
+    /// measure, and says what came of it. None when the measure is not the clip's.
+    pub fn normalized(&mut self, fingerprint: u64, found: kaleido_suite_media::loudness::Loudness) -> Option<String> {
+        let (sel, _) = self.normalizing.filter(|(_, of)| *of == fingerprint)?;
+        self.normalizing = None;
+        if self.project().spec_of_clip(sel, true).audio_fingerprint() != fingerprint {
+            return Some("The clip changed while it was measured: normalize it again".to_owned());
+        }
+        let Some(volume) = normalized_volume(found, self.clip_loudness) else { return Some("The clip is silent".to_owned()) };
+        let doc = &mut self.project_mut().doc;
+        let clip_volume = match sel {
+            Selection::Video(id) => doc.video_clip_mut(id).map(|c| &mut c.volume),
+            Selection::Audio(id) => doc.audio_clip_mut(id).map(|c| &mut c.volume),
+            Selection::Text(_) => None,
+        };
+        if let Some(clip_volume) = clip_volume {
+            *clip_volume = volume;
+        }
+        self.mark_dirty();
+        Some(format!("Brought to {} ({:+.1} dB)", lufs_text(self.clip_loudness), 20.0 * volume.log10()))
+    }
+
     pub fn delete_selected(&mut self, ripple: bool) -> bool {
         let done = self.project_mut().delete_selected(ripple);
         if done {
@@ -2388,6 +2816,8 @@ impl SuiteState {
             muted: true,
             grade: ColorGrade::default(),
             effects: Effects::default(),
+            sound_fades: (0.0, 0.0),
+            duck: Duck::Off,
             transform: Transform::default(),
             track: 0,
             keys: Vec::new(),
@@ -2448,12 +2878,32 @@ impl SuiteState {
         clips * gain
     }
 
+    /// How loud the whole mix of the open sequence is at the playhead, from 0 to 1, for
+    /// the left and the right: its loudest track through its levels, its bus and the master.
+    pub fn master_level(&self) -> [f32; 2] {
+        let doc = &self.project().doc;
+        let tracks = (0..doc.video.len()).map(|index| TrackRef { kind: TrackKind::Video, index }).chain((0..doc.audio.len()).map(|index| TrackRef { kind: TrackKind::Audio, index }));
+        [tracks.map(|track| self.level(track)).fold(0.0, f32::max); 2]
+    }
+
+    /// How loud the Source monitor's file is where it is shown, from 0 to 1, for the left
+    /// and the right; `None` while no file is open there.
+    pub fn source_level(&self) -> Option<[f32; 2]> {
+        let view = self.source?;
+        let asset = self.project().doc.media.iter().find(|m| m.id == view.asset)?;
+        let at = (secs(view.at) * 100.0) as usize;
+        let loudest = (0..asset.audio_tracks.max(1) as usize).filter_map(|stream| self.waveforms.get(&(asset.path.clone(), stream))?.get(at).copied()).fold(0.0, f32::max);
+        Some([loudest; 2])
+    }
+
     /// Opens sequence `id` of the open project in the timeline.
     pub fn open_sequence(&mut self, id: u64) {
         self.settle(false);
         if self.project_mut().open_sequence(id) {
             self.drag = None;
             self.source = None;
+            self.normalizing = None;
+            self.finding_beats = None;
             self.mark_dirty();
             self.settled_revision = self.preview_revision;
         }
@@ -2654,6 +3104,20 @@ impl SuiteState {
         self.mark_dirty();
     }
 
+    /// Marks the program's In, or its Out when `out`, at the playhead's frame. Marking the
+    /// frame a mark is on takes it away, and a mark that would cross the other takes that one.
+    pub fn mark_program(&mut self, out: bool) {
+        let proj = self.project_mut();
+        let at = proj.doc.rate.snap(proj.playhead);
+        let Doc { mark_in, mark_out, .. } = &mut proj.doc;
+        let (mark, other) = if out { (mark_out, mark_in) } else { (mark_in, mark_out) };
+        *mark = if *mark == Some(at) { None } else { Some(at) };
+        if mark.is_some() && other.is_some_and(|t| if out { t >= at } else { t <= at }) {
+            *other = None;
+        }
+        self.mark_dirty();
+    }
+
     /// Moves the playhead to the next or the previous clip edge or marker.
     pub fn jump_to_edit(&mut self, forward: bool) {
         let proj = self.project_mut();
@@ -2663,9 +3127,42 @@ impl SuiteState {
         }
     }
 
+    /// The last frame the Source monitor's file shows.
+    fn source_last(&self, view: SourceView) -> Ticks {
+        let length = self.project().doc.media.iter().find(|m| m.id == view.asset).map_or(0, |m| m.duration);
+        (length - self.project().doc.rate.frame()).max(0)
+    }
+
+    fn show_source_at(&mut self, view: SourceView, at: Ticks) {
+        if at != view.at {
+            self.source = Some(SourceView { at, ..view });
+            self.mark_dirty();
+        }
+    }
+
+    /// Moves `frames` frames on (back when negative): in the Source monitor while it is
+    /// open, else on the timeline.
     pub fn step(&mut self, frames: i64) {
+        if let Some(view) = self.source {
+            let at = (view.at + frames * self.project().doc.rate.frame()).clamp(0, self.source_last(view));
+            return self.show_source_at(view, at);
+        }
         let proj = self.project_mut();
         let to = proj.playhead + frames * proj.doc.rate.frame();
+        proj.set_playhead(to);
+        self.mark_dirty();
+    }
+
+    /// Stops playing and goes to the first frame, or the last when `end`: of the Source
+    /// monitor's file while it is open, else of the timeline.
+    pub fn go_to(&mut self, end: bool) {
+        self.playing = false;
+        if let Some(view) = self.source {
+            let at = if end { self.source_last(view) } else { 0 };
+            return self.show_source_at(view, at);
+        }
+        let proj = self.project_mut();
+        let to = if end { proj.duration() - proj.frame() } else { 0 };
         proj.set_playhead(to);
         self.mark_dirty();
     }
@@ -2686,6 +3183,7 @@ impl SuiteState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kaleido_suite_media::fx::{Dip, DipColour};
 
     #[test]
     fn a_photo_opens_as_a_project_of_its_own_whose_canvas_is_its_crop() {
@@ -2835,6 +3333,77 @@ mod tests {
     }
 
     #[test]
+    fn a_filmstrip_shows_the_picture_nearest_the_time_once_it_has_come_and_forgets_a_relinked_file() {
+        assert_eq!(strip_plan(10.0), (0.25, 41));
+        assert_eq!(strip_plan(100_000.0).1, STRIP_MOST);
+        let image = eframe::egui::ColorImage::filled([STRIP_COLUMNS * 50, 2 * 25], eframe::egui::Color32::BLACK);
+        let atlas = eframe::egui::Context::default().load_texture("strip", image, Default::default());
+        let mut have = vec![false; 41];
+        have[33] = true;
+        let strip = Strip { every: 0.25, count: 41, cell: [50, 25], atlas, have };
+        assert_eq!(strip.part(8.0), None, "picture 32 has not come yet");
+        let part = strip.part(8.2).expect("picture 33, second row, second column");
+        let texels = [part.min.x * 1600.0, part.min.y * 50.0, part.max.x * 1600.0, part.max.y * 50.0];
+        assert!(texels.iter().zip([50.5, 25.5, 99.5, 49.5]).all(|(got, want)| (got - want).abs() < 0.01), "half a texel inside its cell: {texels:?}");
+        let mut suite = SuiteState::new(PathBuf::new());
+        let id = suite.add_media(PathBuf::from("a.mp4"), Some(10.0), (1920, 1080), 30.0, true);
+        suite.strips.insert(PathBuf::from("a.mp4"), strip);
+        suite.strips_asked.insert(PathBuf::from("a.mp4"));
+        suite.relink(id, PathBuf::from("b.mp4"));
+        assert!(suite.strips.is_empty() && suite.strips_asked.is_empty());
+    }
+
+    #[test]
+    fn going_to_an_end_stops_playing_on_the_first_or_the_last_frame() {
+        let mut st = state();
+        let a = st.add_media(PathBuf::from("a.mp4"), Some(6.0), (1920, 1080), 30.0, true);
+        st.add_asset_to_timeline(a, None);
+        let frame = st.project().doc.rate.frame();
+        st.project_mut().set_playhead(s(2.0));
+        st.playing = true;
+        st.go_to(true);
+        assert_eq!((st.project().playhead, st.playing), (s(6.0) - frame, false));
+        st.playing = true;
+        st.go_to(false);
+        assert_eq!((st.project().playhead, st.playing), (0, false));
+
+        st.source = Some(SourceView { asset: a, at: s(1.0), mark_in: None, mark_out: None });
+        st.go_to(true);
+        st.step(-1);
+        assert_eq!(st.source.map(|v| v.at), Some(s(6.0) - frame * 2), "the Source monitor's file, not the timeline");
+        st.go_to(false);
+        assert_eq!((st.source.map(|v| v.at), st.project().playhead), (Some(0), 0));
+    }
+
+    #[test]
+    fn program_marks_set_the_part_that_plays_and_loops() {
+        let mut st = state();
+        let a = st.add_media(PathBuf::from("a.mp4"), Some(6.0), (1920, 1080), 30.0, true);
+        st.add_asset_to_timeline(a, None);
+        assert_eq!(play_range(&st.project().doc), (0, s(6.0)), "no marks, the whole timeline");
+        st.project_mut().set_playhead(s(2.0));
+        st.mark_program(false);
+        st.project_mut().set_playhead(s(4.0));
+        st.mark_program(true);
+        assert_eq!(play_range(&st.project().doc), (s(2.0), s(4.0)));
+        assert_eq!((looped(s(3.0), (s(2.0), s(4.0))), looped(s(4.0), (s(2.0), s(4.0)))), (None, Some(s(2.0))));
+
+        st.mark_program(true);
+        assert_eq!(st.project().doc.mark_out, None, "marking the same frame again takes the mark away");
+        assert_eq!(play_range(&st.project().doc), (s(2.0), s(6.0)));
+        st.project_mut().set_playhead(s(1.0));
+        st.mark_program(true);
+        assert_eq!((st.project().doc.mark_in, st.project().doc.mark_out), (None, Some(s(1.0))), "an Out before the In takes the In");
+        st.project_mut().set_playhead(s(5.0));
+        st.mark_program(false);
+        assert_eq!((st.project().doc.mark_in, st.project().doc.mark_out), (Some(s(5.0)), None));
+        st.project_mut().doc.mark_out = Some(s(9.0));
+        assert_eq!(play_range(&st.project().doc), (s(5.0), s(6.0)), "an Out past the end plays to the end");
+        st.project_mut().doc.mark_in = Some(s(7.0));
+        assert_eq!(play_range(&st.project().doc), (0, s(6.0)), "nothing left between them plays it all");
+    }
+
+    #[test]
     fn the_marked_part_of_a_source_goes_onto_the_target_track() {
         let mut st = state();
         let a = st.add_media(PathBuf::from("a.mp4"), Some(6.0), (1920, 1080), 30.0, true);
@@ -2887,7 +3456,7 @@ mod tests {
         assert!(st.project_mut().open_sequence(second));
         assert_eq!(st.project().doc.clip_count(), 0);
         assert_eq!(st.project().doc.media.len(), 1, "the media bin goes along");
-        st.add_text_clip();
+        st.add_text_clip(TextPreset::Title);
         st.settle(false);
         assert!(st.project_mut().open_sequence(0));
         assert_eq!(st.project().doc.video_clips().count(), 1);
@@ -3110,14 +3679,49 @@ mod tests {
     }
 
     #[test]
+    fn the_program_meter_hears_the_loudest_track_through_the_master() {
+        let mut st = state();
+        let song = st.add_media(PathBuf::from("song.wav"), Some(10.0), (0, 0), 0.0, true);
+        let clip = st.add_media(PathBuf::from("clip.mp4"), Some(10.0), (1920, 1080), 30.0, true);
+        st.add_asset_to_timeline(song, Some(0));
+        st.add_asset_to_timeline(clip, None);
+        st.waveforms.insert((PathBuf::from("song.wav"), 0), vec![0.5; 1000].into());
+        st.waveforms.insert((PathBuf::from("clip.mp4"), 0), vec![0.3; 1000].into());
+        st.project_mut().set_playhead(s(1.0));
+        let near = |level: [f32; 2], want: f32| level.iter().all(|l| (l - want).abs() < 1e-6);
+        assert!(near(st.master_level(), 0.5), "the song is the loudest");
+        st.project_mut().doc.audio[0].volume = 0.4;
+        assert!(near(st.master_level(), 0.3), "turned down under the clip's sound");
+        st.project_mut().doc.video[0].muted = true;
+        assert!(near(st.master_level(), 0.2));
+        st.project_mut().doc.master = 0.5;
+        assert!(near(st.master_level(), 0.1));
+        st.project_mut().doc.audio[0].muted = true;
+        assert!(near(st.master_level(), 0.0));
+    }
+
+    #[test]
+    fn the_source_meter_reads_its_file_where_it_is_shown() {
+        let mut st = state();
+        let song = st.add_media(PathBuf::from("song.wav"), Some(10.0), (0, 0), 0.0, true);
+        st.waveforms.insert((PathBuf::from("song.wav"), 0), (0..1000).map(|i| if i == 250 { 0.9 } else { 0.1 }).collect::<Vec<f32>>().into());
+        assert_eq!(st.source_level(), None);
+        st.source = Some(SourceView { asset: song, at: s(2.5), mark_in: None, mark_out: None });
+        assert_eq!(st.source_level(), Some([0.9; 2]));
+    }
+
+    #[test]
     fn a_held_frame_goes_between_the_two_pieces_of_its_clip() {
         let mut st = state();
         let a = st.add_media(PathBuf::from("clip.mp4"), Some(4.0), (1920, 1080), 30.0, true);
         st.add_asset_to_timeline(a, None);
+        let dip = Dip { colour: DipColour::Black, secs: 1.0 };
+        st.project_mut().doc.video[0].clips[0].effects.dip = Some(dip);
         st.project_mut().set_playhead(s(1.0));
         assert!(st.freeze_frame());
         let main = &st.project().doc.video[0].clips;
         assert_eq!(main.iter().map(|c| (c.timeline_start, c.source_start, c.duration, c.pace.rate)).collect::<Vec<_>>(), [(0, 0, s(1.0), 1.0), (s(1.0), s(1.0), s(2.0), 0.0), (s(3.0), s(1.0), s(3.0), 1.0)]);
+        assert_eq!(main.iter().map(|c| c.effects.dip).collect::<Vec<_>>(), [None, None, Some(dip)]);
         assert_eq!(st.to_timeline_spec().video_clips[1].speed.rate, 0.0);
         assert!(!st.to_timeline_spec().video_clips[1].audio_linked);
     }
@@ -3137,12 +3741,27 @@ mod tests {
     }
 
     #[test]
+    fn each_text_preset_puts_its_text_at_its_own_height() {
+        let mut st = state();
+        let heights: Vec<f32> = TextPreset::ALL
+            .into_iter()
+            .map(|preset| {
+                let id = st.add_text_clip(preset);
+                st.project().doc.text_clips().find(|c| c.id == id).unwrap().overlay.y
+            })
+            .collect();
+        assert_eq!(heights, [0.5, 0.82, 0.88]);
+        let lower = st.project().doc.text_clips().find(|c| c.overlay.y == 0.82).unwrap();
+        assert_eq!((lower.overlay.align, lower.overlay.x), (TextAlign::Left, 0.28));
+    }
+
+    #[test]
     fn several_clips_are_selected_and_deleted_at_once() {
         let mut st = state();
         let a = st.add_media(PathBuf::from("clip.mp4"), Some(3.0), (1920, 1080), 30.0, true);
         st.add_asset_to_timeline(a, None);
-        st.add_text_clip();
-        st.add_text_clip();
+        st.add_text_clip(TextPreset::Title);
+        st.add_text_clip(TextPreset::Title);
         assert_eq!(st.project().doc.text.len(), 2, "a second text at the same time goes onto a track of its own");
         let proj = st.project_mut();
         proj.select_all();
@@ -3249,7 +3868,7 @@ mod tests {
         assert!(!st.redo());
 
         assert!(st.undo());
-        st.add_text_clip();
+        st.add_text_clip(TextPreset::Title);
         st.settle(false);
         assert!(!st.project().can_redo());
     }
@@ -3310,11 +3929,17 @@ mod tests {
         let c = st.add_asset_to_timeline(a, Some(0)).unwrap();
         st.project_mut().select(Selection::Video(c));
         st.project_mut().doc.video[0].clips[0].grade.exposure = 0.75;
-        st.add_text_clip();
+        st.project_mut().doc.video[0].clips[0].effects.dip = Some(Dip { colour: DipColour::White, secs: 1.5 });
+        (st.project_mut().doc.video[0].clips[0].effects.fade_in, st.project_mut().doc.video[0].clips[0].effects.fade_out) = (0.25, 0.75);
+        st.project_mut().doc.video[0].clips[0].sound_fades = [0.5, 1.0];
+        st.project_mut().doc.video[0].clips[0].duck = Duck::Medium;
+        st.add_text_clip(TextPreset::Title);
         st.add_track(TrackKind::Audio);
         st.project_mut().doc.audio[1].muted = true;
+        st.project_mut().doc.audio[1].locked = true;
         st.project_mut().export.rate_control = RateControl::Cbr;
         st.project_mut().name = "Trip".to_owned();
+        (st.project_mut().doc.mark_in, st.project_mut().doc.mark_out) = (Some(s(0.5)), Some(s(2.0)));
         st.project_mut().new_sequence("Cuts".to_owned());
         assert!(st.project_mut().save(&folder).unwrap());
         st.project_mut().set_playhead(s(1.5));
@@ -3323,6 +3948,11 @@ mod tests {
         let file = st.project().file.clone().unwrap();
         let back = SuiteProject::load(&file, 9).unwrap();
         assert_eq!(back.doc, st.project().doc);
+        assert_eq!((back.doc.mark_in, back.doc.mark_out), (Some(s(0.5)), Some(s(2.0))));
+        assert_eq!(back.doc.audio.iter().map(|t| t.locked).collect::<Vec<_>>(), [false, true]);
+        assert_eq!(back.doc.video[0].clips[0].effects.dip, Some(Dip { colour: DipColour::White, secs: 1.5 }));
+        assert_eq!(back.doc.video[0].clips[0].sound_fades, [0.5, 1.0]);
+        assert_eq!(back.doc.video[0].clips[0].duck, Duck::Medium);
         assert_eq!((back.name.as_str(), back.playhead, back.export.rate_control), ("Trip", 0, RateControl::Cbr));
         assert!(!back.can_undo());
         assert_eq!(back.sequence_names().iter().map(|s| s.1.as_str()).collect::<Vec<_>>(), ["Sequence 1", "Cuts"]);
@@ -3336,12 +3966,117 @@ mod tests {
         assert!(Rate::STANDARD.contains(&SuiteProject::load(&broken, 1).unwrap().doc.rate));
         std::fs::remove_file(&broken).unwrap();
 
+        let v32 = folder.join("v32.kproj");
+        assert!(text.contains("\"locked\": true"));
+        let unlocked: Vec<&str> = text.lines().filter(|line| !line.contains("\"locked\"")).collect();
+        std::fs::write(&v32, unlocked.join("\n").replace("\"version\": 36", "\"version\": 32")).unwrap();
+        let old = SuiteProject::load(&v32, 1).unwrap();
+        assert!(old.doc.video.iter().all(|t| !t.locked) && old.doc.audio.iter().all(|t| !t.locked) && old.doc.text.iter().all(|t| !t.locked), "a version 32 file has no locked track");
+        assert_eq!(old.doc.audio.len(), 2);
+        std::fs::remove_file(&v32).unwrap();
+
+        fn unsplit(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(fields) => {
+                    fields.remove("sound_fades");
+                    fields.remove("duck");
+                    fields.values_mut().for_each(unsplit);
+                }
+                serde_json::Value::Array(items) => items.iter_mut().for_each(unsplit),
+                _ => {}
+            }
+        }
+        let v34 = folder.join("v34.kproj");
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        unsplit(&mut value);
+        value["version"] = 34.into();
+        std::fs::write(&v34, value.to_string()).unwrap();
+        let old = SuiteProject::load(&v34, 1).unwrap();
+        let clips: Vec<&VideoClip> = old.doc.video_clips().chain(old.sequences.iter().flat_map(|s| s.doc.video_clips())).collect();
+        assert!(!clips.is_empty() && clips.iter().all(|c| c.sound_fades == [c.effects.fade_in, c.effects.fade_out]), "a version 34 video's sound fades as its picture does");
+        assert!(clips.iter().any(|c| c.sound_fades == [0.25, 0.75]));
+        assert!(clips.iter().all(|c| c.duck == Duck::Off), "a clip saved before ducking does not duck");
+        std::fs::remove_file(&v34).unwrap();
+
         let newer = folder.join("newer.kproj");
         std::fs::write(&newer, "{\"format\":\"kaleido-suite-project\",\"version\":99,\"project\":{}}").unwrap();
         assert!(matches!(SuiteProject::load(&newer, 1), Err(why) if why.contains("newer")));
         std::fs::write(&newer, "not json").unwrap();
         assert!(SuiteProject::load(&newer, 1).is_err());
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn one_clip_is_mixed_alone_where_it_is_or_at_its_own_loudness() {
+        let mut st = state();
+        let a = st.add_media(PathBuf::from("a.mp4"), Some(4.0), (1920, 1080), 25.0, true);
+        let first = st.add_asset_to_timeline(a, Some(0)).unwrap();
+        let second = st.add_asset_to_timeline(a, Some(s(6.0))).unwrap();
+        st.project_mut().select(Selection::Video(first));
+        st.project_mut().doc.video_clip_mut(first).unwrap().sound_fades = [0.5, 1.0];
+        st.project_mut().doc.video_clip_mut(first).unwrap().duck = Duck::Strong;
+        assert_eq!(st.project().spec_of_clip(Selection::Video(first), false).video_clips[0].duck, Duck::Strong);
+        assert!(st.detach_audio());
+        let sound = st.project().doc.separated_sound(first);
+        assert_eq!(sound.len(), 1);
+        assert_eq!(st.project().doc.audio_clips().map(|c| (c.fade_in, c.fade_out)).collect::<Vec<_>>(), [(0.5, 1.0)], "its sound keeps its fades");
+        assert!(st.project().doc.audio_clips().all(|c| c.duck == Duck::Strong), "and how far it ducks");
+        assert_eq!(st.project().to_timeline_spec().audio_clips[0].duck, Duck::Strong);
+        assert!(st.project().doc.separated_sound(second).is_empty());
+        let proj = st.project_mut();
+        proj.doc.video[0].volume = 0.5;
+        proj.doc.master = 0.8;
+        proj.doc.video_clip_mut(second).unwrap().muted = true;
+
+        let alone = st.project().spec_of_clip(Selection::Video(second), false);
+        assert!(alone.audio_clips.is_empty() && alone.text_clips.is_empty());
+        assert_eq!(alone.video_clips.len(), 1);
+        let clip = &alone.video_clips[0];
+        assert!(clip.timeline_start > 0.0, "it is not the first clip");
+        assert_eq!(clip.timeline_start, secs(st.project().doc.video_clips().find(|c| c.id == second).unwrap().timeline_start), "it stays where it is on the timeline");
+        assert!((clip.volume - 0.4).abs() < 1e-6 && clip.muted);
+        let unity = st.project().spec_of_clip(Selection::Video(second), true);
+        assert_eq!((unity.video_clips[0].volume, unity.video_clips[0].muted), (1.0, false));
+
+        let heard = st.project().spec_of_clip(sound[0], false);
+        assert!(heard.video_clips.is_empty());
+        assert_eq!(heard.audio_clips.len(), 1);
+        assert_eq!(heard.audio_clips[0].timeline_start, 0.0);
+    }
+
+    #[test]
+    fn a_clip_is_brought_to_its_target_short_of_clipping_and_within_the_gain_range() {
+        use kaleido_suite_media::loudness::Loudness;
+        let db = |found: Loudness, target: f32| normalized_volume(found, target).map(|v| 20.0 * v.log10());
+        assert!((db(Loudness { integrated: Some(-20.0), peak: -12.0 }, -14.0).unwrap() - 6.0).abs() < 1e-3, "a -20 LUFS clip goes up 6 dB to -14");
+        assert!((db(Loudness { integrated: Some(-20.0), peak: -4.0 }, -14.0).unwrap() - 3.0).abs() < 1e-3, "its peak stops it at -1 dBFS");
+        assert!((db(Loudness { integrated: Some(-12.0), peak: -6.0 }, -23.0).unwrap() + 11.0).abs() < 1e-3);
+        assert!((db(Loudness { integrated: Some(-70.0), peak: -60.0 }, -14.0).unwrap() - GAIN_DB.1).abs() < 1e-3, "no more than the gain slider reaches");
+        assert_eq!(normalized_volume(Loudness { integrated: None, peak: f32::NEG_INFINITY }, -14.0), None);
+        assert_eq!(lufs_text(-14.0), "\u{2212}14 LUFS");
+
+        let mut st = state();
+        let a = st.add_media(PathBuf::from("a.mp4"), Some(4.0), (1920, 1080), 25.0, true);
+        let clip = st.add_asset_to_timeline(a, Some(0)).unwrap();
+        st.project_mut().doc.video_clip_mut(clip).unwrap().volume = 0.3;
+        let spec = st.normalize_clip(Selection::Video(clip));
+        assert_eq!(spec.video_clips[0].volume, 1.0, "it is measured at its own loudness");
+        let fingerprint = spec.audio_fingerprint();
+        assert_eq!(st.normalizing, Some((Selection::Video(clip), fingerprint)));
+        let found = Loudness { integrated: Some(-20.0), peak: -12.0 };
+        assert_eq!(st.normalized(fingerprint ^ 1, found), None, "the mix's measure is not the clip's");
+        assert!(st.normalizing.is_some());
+        assert_eq!(st.normalized(fingerprint, found).as_deref(), Some("Brought to \u{2212}14 LUFS (+6.0 dB)"));
+        assert!(st.normalizing.is_none());
+        let volume = |st: &SuiteState| st.project().doc.video_clips().find(|c| c.id == clip).unwrap().volume;
+        assert!((volume(&st) - 10f32.powf(0.3)).abs() < 1e-4);
+        assert_eq!(st.normalize_clip(Selection::Video(clip)).audio_fingerprint(), fingerprint, "its own volume does not change what is measured");
+        assert_eq!(st.normalized(fingerprint, Loudness { integrated: None, peak: f32::NEG_INFINITY }).as_deref(), Some("The clip is silent"));
+        assert!((volume(&st) - 10f32.powf(0.3)).abs() < 1e-4, "a silent clip keeps its volume");
+        st.normalize_clip(Selection::Video(clip));
+        st.project_mut().doc.video_clip_mut(clip).unwrap().sound_fades = [1.0, 0.0];
+        assert!(st.normalized(fingerprint, found).is_some_and(|said| said.starts_with("The clip changed")));
+        assert!((volume(&st) - 10f32.powf(0.3)).abs() < 1e-4, "a clip that changed meanwhile is left as it is");
     }
 
     #[test]
@@ -3361,7 +4096,7 @@ mod tests {
         assert_eq!(project.doc.video[0].clips[0].id, 2);
         assert_eq!(project.doc.audio.iter().map(|t| t.clips.len()).collect::<Vec<_>>(), [1, 1], "overlapping sounds get a track each");
         assert!(project.save(&folder).unwrap(), "it is written again in the new form");
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 31"));
+        assert!(std::fs::read_to_string(&file).unwrap().contains("\"version\": 36"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

@@ -100,6 +100,7 @@ pub fn otio(doc: &Doc, title: &str) -> String {
 mod tests {
     use super::*;
     use crate::doc::{AudioClip, Pace, ticks};
+    use kaleido_suite_media::mix::Duck;
 
     fn doc() -> Doc {
         let mut doc = Doc::default();
@@ -116,6 +117,7 @@ mod tests {
             muted: false,
             fade_in: 0.0,
             fade_out: 0.0,
+            duck: Duck::Off,
             pace: Pace::default(),
         });
         doc.markers.push(ticks(1.0));

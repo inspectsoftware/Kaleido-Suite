@@ -30,7 +30,7 @@ fn group_of(asset: &MediaAsset) -> String {
     })
 }
 
-fn clock(ticks: i64) -> String {
+pub(crate) fn clock(ticks: i64) -> String {
     let all = secs(ticks).round().max(0.0) as u32;
     format!("{}:{:02}", all / 60, all % 60)
 }
@@ -71,6 +71,17 @@ fn keeps(s: &State, asset: &MediaAsset) -> bool {
     wanted && (needle.is_empty() || asset.name.to_lowercase().contains(&needle) || group_of(asset).to_lowercase().contains(&needle))
 }
 
+/// The files the filter and the search keep, in the chosen order.
+pub(crate) fn shown(s: &State) -> Vec<MediaAsset> {
+    let mut shown: Vec<MediaAsset> = s.suite.project().doc.media.iter().filter(|m| keeps(s, m)).cloned().collect();
+    match s.suite.media_sort {
+        MediaSort::Bin | MediaSort::Name => shown.sort_by_key(|m| m.name.to_lowercase()),
+        MediaSort::Length => shown.sort_by_key(|m| std::cmp::Reverse(m.duration)),
+        MediaSort::Kind => shown.sort_by_key(|m| (m.kind as u8, m.name.to_lowercase())),
+    }
+    shown
+}
+
 fn disk_size(s: &mut State, asset: &MediaAsset) -> Option<u64> {
     *s.suite.disk_sizes.entry(asset.path.clone()).or_insert_with(|| std::fs::metadata(&asset.path).ok().map(|m| m.len()))
 }
@@ -86,7 +97,7 @@ fn send(s: &mut State, ids: &[u64], page: Page) {
     s.say(format!("{what} in {}, {chosen} clip{} chosen", page.name(), if chosen == 1 { "" } else { "s" }), false);
 }
 
-fn open_in_source(s: &mut State, id: u64) {
+pub(crate) fn open_in_source(s: &mut State, id: u64) {
     stop_playing(s);
     s.suite.source = Some(SourceView { asset: id, at: 0, mark_in: None, mark_out: None });
     s.page = Page::Studio;
@@ -182,13 +193,9 @@ fn toolbar(ui: &mut Ui, r: Rect, s: &mut State) {
 }
 
 fn files(ui: &mut Ui, r: Rect, s: &mut State) {
-    let media: Vec<MediaAsset> = s.suite.project().doc.media.clone();
-    let mut shown: Vec<&MediaAsset> = media.iter().filter(|m| keeps(s, m)).collect();
-    match s.suite.media_sort {
-        MediaSort::Bin | MediaSort::Name => shown.sort_by_key(|m| m.name.to_lowercase()),
-        MediaSort::Length => shown.sort_by_key(|m| std::cmp::Reverse(m.duration)),
-        MediaSort::Kind => shown.sort_by_key(|m| (m.kind as u8, m.name.to_lowercase())),
-    }
+    let media_empty = s.suite.project().doc.media.is_empty();
+    let kept = shown(s);
+    let shown: Vec<&MediaAsset> = kept.iter().collect();
     let mut groups: BTreeMap<String, Vec<&MediaAsset>> = BTreeMap::new();
     if s.suite.media_sort == MediaSort::Bin {
         for m in &shown {
@@ -197,7 +204,7 @@ fn files(ui: &mut Ui, r: Rect, s: &mut State) {
     } else {
         groups.insert(String::new(), shown.clone());
     }
-    if media.is_empty() {
+    if media_empty {
         let text = "No media yet. Import files, or drop them anywhere in the window, and they will be sorted here.";
         ui.painter().text(r.center(), Align2::CENTER_CENTER, text, f(14.0), FAINT);
         return;
@@ -261,53 +268,65 @@ fn files(ui: &mut Ui, r: Rect, s: &mut State) {
     if let Some(id) = opened {
         open_in_source(s, id);
     } else if let Some(id) = clicked {
-        let chosen = &mut s.suite.media_chosen;
-        if adding {
-            match chosen.iter().position(|c| *c == id) {
-                Some(at) => {
-                    chosen.remove(at);
-                }
-                None => chosen.push(id),
-            }
-        } else if chosen.as_slice() == [id] {
-            chosen.clear();
-        } else {
-            *chosen = vec![id];
-        }
+        choose(s, id, adding);
     }
     if let Some((id, pick)) = menu {
-        let ids = if s.suite.media_chosen.contains(&id) { s.suite.media_chosen.clone() } else { vec![id] };
-        match pick {
-            MenuPick::Source => open_in_source(s, id),
-            MenuPick::Send(page) => send(s, &ids, page),
-            MenuPick::Bin(name) => {
-                for m in s.suite.project_mut().doc.media.iter_mut().filter(|m| ids.contains(&m.id)) {
-                    m.bin = name.clone();
-                }
-                s.suite.mark_dirty();
+        apply_pick(s, id, pick);
+    }
+}
+
+/// A click on file `id`: it alone is chosen, or no file when it was the only one; with
+/// `adding` (Ctrl or Shift held) it joins or leaves the files chosen.
+pub(crate) fn choose(s: &mut State, id: u64, adding: bool) {
+    let chosen = &mut s.suite.media_chosen;
+    if adding {
+        match chosen.iter().position(|c| *c == id) {
+            Some(at) => {
+                chosen.remove(at);
             }
-            MenuPick::Relink => s.actions.push(Action::Relink(id)),
-            MenuPick::Folder => {
-                if let Some(folder) = s.suite.project().doc.media.iter().find(|m| m.id == id).and_then(|m| m.path.parent()) {
-                    s.actions.push(Action::Open(folder.to_path_buf()));
-                }
+            None => chosen.push(id),
+        }
+    } else if chosen.as_slice() == [id] {
+        chosen.clear();
+    } else {
+        *chosen = vec![id];
+    }
+}
+
+/// Does what was picked in file `id`'s right-click menu, to all the chosen files when
+/// it is one of them.
+pub(crate) fn apply_pick(s: &mut State, id: u64, pick: MenuPick) {
+    let ids = if s.suite.media_chosen.contains(&id) { s.suite.media_chosen.clone() } else { vec![id] };
+    match pick {
+        MenuPick::Source => open_in_source(s, id),
+        MenuPick::Send(page) => send(s, &ids, page),
+        MenuPick::Bin(name) => {
+            for m in s.suite.project_mut().doc.media.iter_mut().filter(|m| ids.contains(&m.id)) {
+                m.bin = name.clone();
             }
-            MenuPick::Remove => {
-                let used: Vec<u64> = ids.iter().copied().filter(|i| s.suite.project().doc.media.iter().find(|m| m.id == *i).is_some_and(|m| !places(s, m).is_empty())).collect();
-                if used.is_empty() {
-                    for i in &ids {
-                        s.suite.remove_media(*i);
-                    }
-                    s.suite.media_chosen.retain(|c| !ids.contains(c));
-                } else {
-                    s.say("A file on the timeline stays in the project; take its clips off first", true);
+            s.suite.mark_dirty();
+        }
+        MenuPick::Relink => s.actions.push(Action::Relink(id)),
+        MenuPick::Folder => {
+            if let Some(folder) = s.suite.project().doc.media.iter().find(|m| m.id == id).and_then(|m| m.path.parent()) {
+                s.actions.push(Action::Open(folder.to_path_buf()));
+            }
+        }
+        MenuPick::Remove => {
+            let used: Vec<u64> = ids.iter().copied().filter(|i| s.suite.project().doc.media.iter().find(|m| m.id == *i).is_some_and(|m| !places(s, m).is_empty())).collect();
+            if used.is_empty() {
+                for i in &ids {
+                    s.suite.remove_media(*i);
                 }
+                s.suite.media_chosen.retain(|c| !ids.contains(c));
+            } else {
+                s.say("A file on the timeline stays in the project; take its clips off first", true);
             }
         }
     }
 }
 
-enum MenuPick {
+pub(crate) enum MenuPick {
     Source,
     Send(Page),
     Bin(Option<String>),
@@ -316,7 +335,7 @@ enum MenuPick {
     Remove,
 }
 
-fn tile_menu(ui: &mut Ui, s: &State, asset: &MediaAsset, bins: &[String]) -> Option<MenuPick> {
+pub(crate) fn tile_menu(ui: &mut Ui, s: &State, asset: &MediaAsset, bins: &[String]) -> Option<MenuPick> {
     let mut pick = None;
     if asset.kind != MediaKind::Photo && ui.button("Open in the Source monitor").clicked() {
         pick = Some(MenuPick::Source);
@@ -377,12 +396,7 @@ fn media_tile(ui: &mut Ui, r: Rect, s: &mut State, asset: &MediaAsset) -> Respon
                 p.line_segment([pos2(x, mid - h), pos2(x, mid + h)], Stroke::new(2.0, KIND_SOUND));
             }
         }
-        (_, Some(texture)) => {
-            let size = texture.size_vec2();
-            let scale = (pic.width() / size.x).max(pic.height() / size.y);
-            let uv = Rect::from_center_size(pos2(0.5, 0.5), vec2(pic.width() / (size.x * scale), pic.height() / (size.y * scale)));
-            p.add(epaint::RectShape::filled(pic, R, Color32::WHITE).with_texture(texture.id(), uv));
-        }
+        (_, Some(texture)) => cover(&p, pic, &texture, R),
         (kind, None) => drop(p.text(pic.center(), Align2::CENTER_CENTER, if kind == MediaKind::Photo { ico::CAMERA } else { ico::VIDEO }, icon(22.0), FAINT)),
     }
     if chosen {

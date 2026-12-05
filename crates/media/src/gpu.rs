@@ -21,7 +21,7 @@ use windows::{
 };
 
 const SHADERS: &str = r"
-cbuffer Layer : register(b0) { float4 m; float4 o; float4 p; float4 g0; float4 g1; float4 g2; float4 g3; float4 nodes[12]; float4 k[4]; };
+cbuffer Layer : register(b0) { float4 m; float4 o; float4 p; float4 g0; float4 g1; float4 g2; float4 g3; float4 nodes[12]; float4 k[4]; float4 dip; };
 struct Vertex { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 Vertex vs(uint id : SV_VertexID) {
     float2 c = float2((id & 1) ? 1.0 : -1.0, (id & 2) ? -1.0 : 1.0);
@@ -167,7 +167,7 @@ float4 layer(Vertex v) : SV_Target {
     float matte = keyed(c.rgb, v.uv);
     if ((uint)k[1].y & 64) { return float4(matte, matte, matte, 1.0) * o.z; }
     float a = c.a * o.z * matte;
-    return float4(graded(c.rgb, v.uv) * a, a);
+    return float4(lerp(graded(c.rgb, v.uv), dip.rgb, dip.a) * a, a);
 }
 float4 copy(Vertex v) : SV_Target {
     return picture.Sample(linear_clamp, v.uv);
@@ -242,6 +242,9 @@ pub struct Look<'a> {
     pub matte: Option<Window>,
     /// Draws what the keyer and the matte leave, in grey, instead of the layer.
     pub show_matte: bool,
+    /// The colour the layer goes to, after its grade, and how far: RGB and an amount
+    /// from 0 to 1.
+    pub dip: [f32; 4],
 }
 
 /// A node as the compositor applies it: its wheels and curves as a table, where its
@@ -255,7 +258,7 @@ pub struct NodeLook<'a> {
     pub show_mask: bool,
 }
 
-const CONSTANTS: usize = 92;
+const CONSTANTS: usize = 96;
 const CLIPPED_AT_WHITE: usize = 82;
 
 fn key_constants(look: &Look) -> [f32; 16] {
@@ -318,7 +321,8 @@ fn constants(matrix: [f32; 4], offset: [f32; 2], opacity: f32, step: [f32; 2], l
             out[28 + k * 16..][..16].copy_from_slice(&node_constants(node));
         }
     }
-    out[76..].copy_from_slice(&key_constants(look));
+    out[76..92].copy_from_slice(&key_constants(look));
+    out[92..].copy_from_slice(&look.dip);
     out
 }
 
@@ -633,7 +637,8 @@ impl Compositor {
         {
             unsafe { self.context.ClearRenderTargetView(a.target.as_ref(), &[0.0, 0.0, 0.0, 1.0]) };
             let (matrix, offset) = placement(bottom.width, bottom.height, a.size, &Transform::default(), true);
-            self.draw(a, &self.sources[0].view, [identity; 2 + MAX_NODES], &self.layer, &self.blends[0], constants(matrix, offset, 1.0, [0.0, 0.0], &plain, [0.0, 0.0], 2), WHOLE);
+            let dipped = Look { dip: bottom.look.dip, ..Look::default() };
+            self.draw(a, &self.sources[0].view, [identity; 2 + MAX_NODES], &self.layer, &self.blends[0], constants(matrix, offset, 1.0, [0.0, 0.0], &dipped, [0.0, 0.0], 2), WHOLE);
             for _ in 0..2 {
                 self.draw(b, &a.view, [identity; 2 + MAX_NODES], &self.blur, &self.blends[0], whole([1.0 / a.size.0 as f32, 0.0]), WHOLE);
                 self.draw(a, &b.view, [identity; 2 + MAX_NODES], &self.blur, &self.blends[0], whole([0.0, 1.0 / a.size.1 as f32]), WHOLE);
@@ -718,6 +723,8 @@ mod tests {
         assert!(near(at(&white, 160, 5, 45), [255, 255, 255]));
         let blurred = gpu.compose(&layers, (160, 90), Background::Blur).unwrap();
         assert!(at(&blurred, 160, 5, 45)[1] > 100, "the blurred picture fills the sides");
+        let dipped = [Layer { pixels: Pixels::Narrow(&green), width: 9, height: 16, transform: Transform::default(), opacity: 1.0, crop: WHOLE, look: Look { dip: [0.0, 0.0, 0.0, 1.0], ..Look::default() } }];
+        assert!(near(at(&gpu.compose(&dipped, (160, 90), Background::Blur).unwrap(), 160, 5, 45), [0, 0, 0]), "a dip takes the blurred fill with it");
     }
 
     #[test]
@@ -860,5 +867,19 @@ mod tests {
         let (matrix, offset) = placement(16, 9, (160, 90), &Transform { rotation: 90.0, ..Transform::default() }, false);
         assert!(matrix[0].abs() < 1e-6 && (matrix[2] + 160.0 / 90.0).abs() < 1e-4);
         assert_eq!(offset, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_dipped_layer_goes_to_its_colour_after_its_grade() {
+        let mut gpu = Compositor::software().unwrap();
+        let (white, grey) = (solid(16, 9, [255, 255, 255, 255]), solid(16, 9, [100, 100, 100, 255]));
+        let mut dipped = |pixels: &[u8], dip: [f32; 4], opacity: f32| {
+            let layer = Layer { pixels: Pixels::Narrow(pixels), width: 16, height: 9, transform: Transform::default(), opacity, crop: WHOLE, look: Look { dip, ..Look::default() } };
+            at(&gpu.compose(&[layer], (160, 90), Background::White).unwrap(), 160, 80, 45)
+        };
+        assert_eq!(dipped(&white, [0.0, 0.0, 0.0, 1.0], 1.0), [0, 0, 0], "white dipped all the way to black is black");
+        assert!(near(dipped(&grey, [1.0, 1.0, 1.0, 0.5], 1.0), [178, 178, 178]), "halfway to white");
+        assert!(near(dipped(&white, [0.0, 0.0, 0.0, 1.0], 0.5), [128, 128, 128]), "the black layer, half seen over the white background");
+        assert!(near(dipped(&grey, [0.0; 4], 1.0), [100, 100, 100]), "no dip leaves it");
     }
 }

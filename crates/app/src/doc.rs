@@ -5,7 +5,7 @@
 use kaleido_suite_media::{
     composite::Graph,
     filters::FilterSlot,
-    mix::ChainSpec,
+    mix::{ChainSpec, Duck},
     plugins::PluginSlot,
     retime::Retime,
     correct::Correction,
@@ -175,6 +175,12 @@ pub struct VideoClip {
     pub muted: bool,
     pub grade: ColorGrade,
     pub effects: Effects,
+    /// How long its sound fades in and out, in seconds, apart from its picture's fades.
+    #[serde(default)]
+    pub sound_fades: [f32; 2],
+    /// How far its sound goes down while other clips' sound plays.
+    #[serde(default)]
+    pub duck: Duck,
     #[serde(default)]
     pub transform: Transform,
     /// The transform over time, in time order. Each keyframe is at a time of the source,
@@ -321,6 +327,9 @@ pub struct AudioClip {
     pub muted: bool,
     pub fade_in: f32,
     pub fade_out: f32,
+    /// How far its sound goes down while other clips' sound plays.
+    #[serde(default)]
+    pub duck: Duck,
     #[serde(default)]
     pub pace: Pace,
 }
@@ -596,6 +605,10 @@ pub trait Clip: Clone {
     /// Forgets what tied the clip to the one before it, once it is a new piece cut off
     /// another clip.
     fn begins_anew(&mut self) {}
+
+    /// Forgets what tied the clip's end to the one after it, once another clip is cut
+    /// off its end.
+    fn ends_anew(&mut self) {}
 }
 
 impl Clip for VideoClip {
@@ -629,6 +642,10 @@ impl Clip for VideoClip {
 
     fn begins_anew(&mut self) {
         self.transition = None;
+    }
+
+    fn ends_anew(&mut self) {
+        self.effects.dip = None;
     }
 }
 
@@ -703,12 +720,16 @@ pub struct Track<C> {
     /// The plugins its sound goes through before its bus.
     #[serde(default)]
     pub effects: Vec<PluginSlot>,
+    /// A locked track's clips are not moved, cut, trimmed or removed, and nothing new is
+    /// put on it.
+    #[serde(default)]
+    pub locked: bool,
     pub clips: Vec<C>,
 }
 
 impl<C: Clip> Track<C> {
     pub fn new(id: u64) -> Self {
-        Self { id, hidden: false, muted: false, volume: 1.0, bus: None, effects: Vec::new(), clips: Vec::new() }
+        Self { id, hidden: false, muted: false, volume: 1.0, bus: None, effects: Vec::new(), locked: false, clips: Vec::new() }
     }
 
     pub fn end(&self) -> Ticks {
@@ -794,6 +815,7 @@ impl<C: Clip> Track<C> {
             if under.start < over.start {
                 let mut head = clip.clone();
                 head.keep_head(over.start - under.start);
+                head.ends_anew();
                 if head.span().len >= min_piece {
                     kept.push(head);
                 }
@@ -841,8 +863,58 @@ impl<C: Clip> Track<C> {
         after.set_id(new_id);
         after.begins_anew();
         self.clips[idx].keep_head(at - span.start);
+        self.clips[idx].ends_anew();
         self.clips.insert(idx + 1, after);
         true
+    }
+
+    /// Merges clip `id` with the clip right after it when the cut between them changes
+    /// nothing: the same clip either side, its source running on across the cut, and no
+    /// transition into the second. Returns the clip taken in.
+    fn join(&mut self, id: u64) -> Option<C>
+    where
+        C: PartialEq,
+    {
+        let at = self.clips.iter().position(|c| c.id() == id)?;
+        let (a, b) = (&self.clips[at], self.clips.get(at + 1)?);
+        let (first, second, pace) = (a.span(), b.span(), a.pace());
+        let bare = |clip: &C| {
+            let mut clip = clip.clone();
+            clip.set_id(id);
+            clip.set_span(first);
+            clip.begins_anew();
+            clip.ends_anew();
+            clip
+        };
+        let mut fresh = b.clone();
+        fresh.begins_anew();
+        let runs_on = match (a.source_len(), pace.reverse) {
+            (None, _) => first.source == second.source,
+            (Some(_), false) => first.source + pace.scale(first.len) == second.source,
+            (Some(_), true) => second.source + pace.scale(second.len) == first.source,
+        };
+        if second.start != first.end() || pace.curve.is_some() || fresh != *b || bare(a) != bare(b) || !runs_on {
+            return None;
+        }
+        let source = if a.source_len().is_some() && pace.reverse { second.source } else { first.source };
+        let taken = self.clips.remove(at + 1);
+        self.clips[at].set_span(Span { start: first.start, source, len: first.len + second.len });
+        Some(taken)
+    }
+}
+
+/// What a moved clip snaps to while snapping is on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SnapTo {
+    pub edges: bool,
+    pub playhead: bool,
+    pub markers: bool,
+    pub beats: bool,
+}
+
+impl Default for SnapTo {
+    fn default() -> Self {
+        Self { edges: true, playhead: true, markers: true, beats: true }
     }
 }
 
@@ -875,6 +947,12 @@ pub struct Doc {
     /// picture shown through the ACES output transform for Rec.709.
     #[serde(default)]
     pub aces: bool,
+    /// Where the program's part to play starts, if marked.
+    #[serde(default)]
+    pub mark_in: Option<Ticks>,
+    /// Where the program's part to play ends, if marked.
+    #[serde(default)]
+    pub mark_out: Option<Ticks>,
 }
 
 /// A group of tracks mixed together: dialogue, music, effects.
@@ -900,7 +978,7 @@ pub enum PluginTarget {
 
 impl Default for Doc {
     fn default() -> Self {
-        Self { rate: Rate::default(), canvas: Canvas::default(), next_id: 4, media: Vec::new(), video: vec![Track::new(1)], audio: vec![Track::new(2)], text: vec![Track::new(3)], markers: Vec::new(), buses: Vec::new(), master: 1.0, effects: Vec::new(), aces: false }
+        Self { rate: Rate::default(), canvas: Canvas::default(), next_id: 4, media: Vec::new(), video: vec![Track::new(1)], audio: vec![Track::new(2)], text: vec![Track::new(3)], markers: Vec::new(), buses: Vec::new(), master: 1.0, effects: Vec::new(), aces: false, mark_in: None, mark_out: None }
     }
 }
 
@@ -981,6 +1059,27 @@ impl Doc {
         Some(TrackRef { kind: sel.kind(), index })
     }
 
+    /// The audio clips holding video clip `id`'s separated sound: those of its file that
+    /// start where it does.
+    pub fn separated_sound(&self, id: u64) -> Vec<Selection> {
+        let Some(video) = self.video_clips().find(|c| c.id == id) else { return Vec::new() };
+        self.audio_clips().filter(|a| a.path == video.path && a.timeline_start == video.timeline_start).map(|a| Selection::Audio(a.id)).collect()
+    }
+
+    /// Whether track `at` is locked.
+    pub fn track_locked(&self, at: TrackRef) -> bool {
+        match at.kind {
+            TrackKind::Video => self.video.get(at.index).is_some_and(|t| t.locked),
+            TrackKind::Audio => self.audio.get(at.index).is_some_and(|t| t.locked),
+            TrackKind::Text => self.text.get(at.index).is_some_and(|t| t.locked),
+        }
+    }
+
+    /// Whether clip `sel` lies on a locked track.
+    pub fn locked(&self, sel: Selection) -> bool {
+        self.track_of(sel).is_some_and(|at| self.track_locked(at))
+    }
+
     pub fn span_of(&self, sel: Selection) -> Option<Span> {
         let id = sel.id();
         match sel.kind() {
@@ -1003,7 +1102,7 @@ impl Doc {
     /// (its length and pace when the change began): faster makes it shorter, slower
     /// longer. A held frame keeps its length.
     pub fn set_pace(&mut self, sel: Selection, from: (Ticks, Pace), pace: Pace) {
-        let Some(span) = self.span_of(sel) else { return };
+        let Some(span) = self.span_of(sel).filter(|_| !self.locked(sel)) else { return };
         let (was, old) = from;
         let len = if old.frozen() || pace.frozen() { span.len } else { self.rate.floor((was as f64 * old.rate as f64 / pace.rate as f64) as Ticks).max(self.frame()) };
         let id = sel.id();
@@ -1025,7 +1124,11 @@ impl Doc {
         }
     }
 
+    /// Puts clip `sel` at `span`, unless its track is locked.
     pub fn set_span(&mut self, sel: Selection, span: Span) {
+        if self.locked(sel) {
+            return;
+        }
         let id = sel.id();
         match sel.kind() {
             TrackKind::Video => self.video_clip_mut(id).map(|c| c.set_span(span)),
@@ -1046,15 +1149,128 @@ impl Doc {
         self.video_end().max(self.audio_end()).max(self.text.iter().map(Track::end).max().unwrap_or(0))
     }
 
-    /// Where the beats of audio clip `clip` fall on the timeline.
-    pub fn beats_of(&self, clip: &AudioClip) -> Vec<Ticks> {
-        let Some(asset) = self.media.iter().find(|m| m.path == clip.path) else { return Vec::new() };
-        asset
-            .beats
-            .iter()
-            .filter_map(|beat| Some(clip.timeline_start + clip.pace.local(beat - clip.source_start, clip.duration)?))
-            .filter(|t| *t >= clip.timeline_start && *t <= clip.timeline_start + clip.duration)
-            .collect()
+    /// Where the beats of the file at `path` fall on the timeline, for a clip at `span`
+    /// playing it at `pace`.
+    pub fn beats_in(&self, path: &Path, span: Span, pace: Pace) -> Vec<Ticks> {
+        let Some(asset) = self.media.iter().find(|m| m.path == path) else { return Vec::new() };
+        asset.beats.iter().filter_map(|beat| Some(span.start + pace.local(beat - span.source, span.len)?)).filter(|t| *t >= span.start && *t <= span.end()).collect()
+    }
+
+    /// Where the beats of video clip `clip` fall on the timeline, while it plays its own
+    /// sound.
+    pub fn video_beats(&self, clip: &VideoClip) -> Vec<Ticks> {
+        if clip.is_photo || !clip.audio_linked || clip.sequence.is_some() {
+            return Vec::new();
+        }
+        self.beats_in(&clip.path, clip.span(), clip.pace)
+    }
+
+    /// The beats of every sound clip and of every video playing its own sound, but those
+    /// of the clips in `except`, in no order.
+    pub fn beats(&self, except: &[u64]) -> Vec<Ticks> {
+        let sounds = self.audio_clips().filter(|c| !except.contains(&c.id)).flat_map(|c| self.beats_in(&c.path, c.span(), c.pace));
+        sounds.chain(self.video_clips().filter(|c| !except.contains(&c.id)).flat_map(|c| self.video_beats(c))).collect()
+    }
+
+    /// Every `every`th of the beats on the timeline but those of the clips in `except`, in
+    /// time order.
+    pub fn beat_grid(&self, every: usize, except: &[u64]) -> Vec<Ticks> {
+        let mut all = self.beats(except);
+        all.sort_unstable();
+        all.dedup();
+        all.into_iter().step_by(every.max(1)).collect()
+    }
+
+    /// Lays `shots` on the beat grid of every `every`th beat. Two or more video clips
+    /// (all the unlocked main track's when none is given) are walked in time order from
+    /// the first one's start, each lasting to the first beat at least `min` after where
+    /// it starts, or as far as its source goes, and laid end to end (the main track
+    /// closing up as always, its clips between the given ones keeping their length and
+    /// their place in its order). One video clip is cut at every beat inside it. Returns
+    /// how many shots were laid. The beats of the shots being laid, which move, are left
+    /// out of the grid.
+    pub fn lay_on_beats(&mut self, shots: &[Selection], every: usize, min: Ticks) -> usize {
+        let chosen: Vec<u64> = shots.iter().filter_map(|s| matches!(s, Selection::Video(_)).then_some(s.id())).collect();
+        let ids = match chosen.len() {
+            0 if self.video[0].locked => Vec::new(),
+            0 => self.video[0].clips.iter().map(|c| c.id).collect(),
+            _ => chosen,
+        };
+        let mut clips: Vec<VideoClip> = self.video_clips().filter(|c| ids.contains(&c.id) && !self.locked(Selection::Video(c.id))).cloned().collect();
+        let cut_one = ids.len() == 1;
+        let grid: Vec<Ticks> = self.beat_grid(every, if cut_one { &[] } else { &ids }).into_iter().map(|t| self.rate.snap(t)).collect();
+        if grid.is_empty() || clips.is_empty() {
+            return 0;
+        }
+        let frame = self.frame();
+        if cut_one && let [clip] = &clips[..] {
+            let span = clip.span();
+            let cuts: Vec<Ticks> = grid.iter().copied().filter(|t| *t >= span.start + frame && *t <= span.end() - frame).collect();
+            for at in cuts.iter().rev() {
+                self.split(Selection::Video(clip.id), *at);
+            }
+            return if cuts.is_empty() { 0 } else { cuts.len() + 1 };
+        }
+        let laid: Vec<u64> = clips.iter().map(|c| c.id).collect();
+        let main_order: Vec<u64> = self.video[0].clips.iter().map(|c| c.id).collect();
+        if let (Some(first), Some(last)) = (main_order.iter().position(|id| laid.contains(id)), main_order.iter().rposition(|id| laid.contains(id))) {
+            clips.extend(self.video[0].clips[first..=last].iter().filter(|c| !laid.contains(&c.id)).cloned());
+        }
+        clips.sort_by_key(|c| c.timeline_start);
+        let mut at = clips[0].timeline_start;
+        for clip in &clips {
+            let span = clip.span();
+            if !laid.contains(&clip.id) {
+                at += span.len;
+                continue;
+            }
+            let pace = clip.pace;
+            let room = match clip.source_len().filter(|_| !pace.frozen()) {
+                None => Ticks::MAX,
+                Some(len) => {
+                    let left = if pace.reverse { span.source + pace.scale(span.len) } else { len - span.source };
+                    self.rate.floor((left as f64 / pace.rate as f64) as Ticks)
+                }
+            };
+            let until = grid.iter().find(|t| **t >= at + min).map_or(span.len, |t| t - at);
+            let len = until.min(room).max(frame);
+            let source = if pace.reverse && clip.source_len().is_some() { (span.source + pace.scale(span.len) - pace.scale(len)).max(0) } else { span.source };
+            self.set_span(Selection::Video(clip.id), Span { start: at, source, len });
+            at += len;
+        }
+        let mut next = self.next_id;
+        for (i, track) in self.video.iter_mut().enumerate() {
+            if i == 0 {
+                track.repack(&main_order);
+            } else {
+                track.sort();
+                let held: Vec<u64> = laid.iter().copied().filter(|id| track.get(*id).is_some()).collect();
+                for id in held {
+                    track.overwrite(id, frame, &mut next);
+                }
+            }
+        }
+        self.next_id = next;
+        laid.len()
+    }
+
+    /// Merges clip `sel` with the clip after it on its track when the cut between them
+    /// changes nothing (as a split leaves it), unless its track is locked.
+    pub fn join(&mut self, sel: Selection) -> bool {
+        if self.locked(sel) {
+            return false;
+        }
+        let id = sel.id();
+        match sel.kind() {
+            TrackKind::Video => self.video.iter_mut().find(|t| t.get(id).is_some()).and_then(|t| {
+                let taken = t.join(id)?;
+                t.get_mut(id)?.effects.dip = taken.effects.dip;
+                Some(())
+            }),
+            TrackKind::Audio => self.audio.iter_mut().find(|t| t.get(id).is_some()).and_then(|t| t.join(id).map(drop)),
+            TrackKind::Text => self.text.iter_mut().find(|t| t.get(id).is_some()).and_then(|t| t.join(id).map(drop)),
+        }
+        .is_some()
     }
 
     /// How much a track sending to `bus` is turned up or down by its bus and the master:
@@ -1183,9 +1399,12 @@ impl Doc {
     /// Puts a video `clip` on video track `index` at `t`: with `insert`, everything on the
     /// track from `t` on moves later to make room (a clip across `t` is split); without,
     /// it takes the place of what is under it. On the main track the clips close up as
-    /// always.
+    /// always. A locked track is passed over for the next free one.
     pub fn place_video(&mut self, index: usize, mut clip: VideoClip, t: Ticks, insert: bool) {
-        let index = index.min(self.video.len() - 1);
+        let mut index = index.min(self.video.len() - 1);
+        if self.video[index].locked {
+            index = self.free_track(TrackKind::Video, index, t, clip.duration);
+        }
         let (min, new_id, id) = (self.frame(), self.next_id, clip.id);
         let len = clip.duration;
         let track = &mut self.video[index];
@@ -1218,7 +1437,10 @@ impl Doc {
     /// Puts an audio `clip` on audio track `index` at `t`, inserting or overwriting as
     /// `place_video` does.
     pub fn place_audio(&mut self, index: usize, mut clip: AudioClip, t: Ticks, insert: bool) {
-        let index = index.min(self.audio.len() - 1);
+        let mut index = index.min(self.audio.len() - 1);
+        if self.audio[index].locked {
+            index = self.free_track(TrackKind::Audio, index, t, clip.duration);
+        }
         let (min, new_id, id, len) = (self.frame(), self.next_id, clip.id, clip.duration);
         let track = &mut self.audio[index];
         if insert {
@@ -1254,17 +1476,30 @@ impl Doc {
     /// Every clip's start and end, every beat and every marker, but those of the clips in
     /// `except`, for snapping.
     pub fn edges(&self, except: &[u64]) -> Vec<Ticks> {
-        let mut edges = vec![0];
-        edges.extend(&self.markers);
-        let mut add = |id: u64, span: Span| {
-            if !except.contains(&id) {
-                edges.extend([span.start, span.end()]);
-            }
-        };
-        self.video_clips().for_each(|c| add(c.id, c.span()));
-        self.audio_clips().for_each(|c| add(c.id, c.span()));
-        self.text_clips().for_each(|c| add(c.id, c.span()));
-        edges.extend(self.audio_clips().filter(|c| !except.contains(&c.id)).flat_map(|c| self.beats_of(c)));
+        self.edges_with(except, SnapTo::default())
+    }
+
+    /// `edges`, keeping only the kinds `to` asks for. The playhead is not the doc's, so
+    /// the caller adds it.
+    pub fn edges_with(&self, except: &[u64], to: SnapTo) -> Vec<Ticks> {
+        let mut edges = Vec::new();
+        if to.markers {
+            edges.extend(&self.markers);
+        }
+        if to.edges {
+            edges.push(0);
+            let mut add = |id: u64, span: Span| {
+                if !except.contains(&id) {
+                    edges.extend([span.start, span.end()]);
+                }
+            };
+            self.video_clips().for_each(|c| add(c.id, c.span()));
+            self.audio_clips().for_each(|c| add(c.id, c.span()));
+            self.text_clips().for_each(|c| add(c.id, c.span()));
+        }
+        if to.beats {
+            edges.extend(self.beats(except));
+        }
         edges
     }
 
@@ -1307,21 +1542,22 @@ impl Doc {
         true
     }
 
-    /// The first track of `kind`, from `from` on, where `start..start + len` is free,
-    /// added when there is none.
+    /// The first unlocked track of `kind`, from `from` on, where `start..start + len` is
+    /// free, added when there is none.
     pub fn free_track(&mut self, kind: TrackKind, from: usize, start: Ticks, len: Ticks) -> usize {
         let free = match kind {
-            TrackKind::Video => (from.max(1)..self.video.len()).find(|&i| self.video[i].is_free(start, len, &[])),
-            TrackKind::Audio => (from..self.audio.len()).find(|&i| self.audio[i].is_free(start, len, &[])),
-            TrackKind::Text => (from..self.text.len()).find(|&i| self.text[i].is_free(start, len, &[])),
+            TrackKind::Video => (from.max(1)..self.video.len()).find(|&i| !self.video[i].locked && self.video[i].is_free(start, len, &[])),
+            TrackKind::Audio => (from..self.audio.len()).find(|&i| !self.audio[i].locked && self.audio[i].is_free(start, len, &[])),
+            TrackKind::Text => (from..self.text.len()).find(|&i| !self.text[i].locked && self.text[i].is_free(start, len, &[])),
         };
         free.unwrap_or_else(|| self.add_track(kind).index)
     }
 
-    /// Moves clip `sel` to track `to` of its kind, keeping where it is in time.
+    /// Moves clip `sel` to track `to` of its kind, keeping where it is in time; neither
+    /// track may be locked.
     pub fn move_to_track(&mut self, sel: Selection, to: usize) -> bool {
         let Some(from) = self.track_of(sel) else { return false };
-        if from.index == to || to >= self.tracks(sel.kind()) {
+        if from.index == to || to >= self.tracks(sel.kind()) || self.track_locked(from) || self.track_locked(TrackRef { kind: sel.kind(), index: to }) {
             return false;
         }
         let id = sel.id();
@@ -1359,7 +1595,7 @@ impl Doc {
     /// Settles clip `sel` where an edit left it: the main track closes up around it, any
     /// other track makes room for it by overwriting what is under it.
     pub fn settle_clip(&mut self, sel: Selection) {
-        let Some(at) = self.track_of(sel) else { return };
+        let Some(at) = self.track_of(sel).filter(|at| !self.track_locked(*at)) else { return };
         let (min, mut next) = (self.frame(), self.next_id);
         match at.kind {
             TrackKind::Video if at.index == 0 => self.video[0].pack(),
@@ -1370,24 +1606,28 @@ impl Doc {
         self.next_id = next;
     }
 
-    /// Removes the clips in `sel`. With `ripple`, each track closes the gaps they leave;
-    /// the main track always does.
+    /// Removes the clips in `sel` but those on locked tracks. With `ripple`, each track
+    /// closes the gaps they leave; the main track always does. Locked tracks never move.
     pub fn delete(&mut self, sel: &[Selection], ripple: bool) -> bool {
         let ids: Vec<u64> = sel.iter().map(|s| s.id()).collect();
         let mut done = false;
-        for (i, track) in self.video.iter_mut().enumerate() {
+        for (i, track) in self.video.iter_mut().enumerate().filter(|(_, t)| !t.locked) {
             done |= track.remove(&ids, ripple || i == 0);
         }
-        for track in &mut self.audio {
+        for track in self.audio.iter_mut().filter(|t| !t.locked) {
             done |= track.remove(&ids, ripple);
         }
-        for track in &mut self.text {
+        for track in self.text.iter_mut().filter(|t| !t.locked) {
             done |= track.remove(&ids, ripple);
         }
         done
     }
 
+    /// Cuts clip `sel` in two at `at`, unless its track is locked.
     pub fn split(&mut self, sel: Selection, at: Ticks) -> bool {
+        if self.locked(sel) {
+            return false;
+        }
         let id = sel.id();
         let new_id = self.next_id;
         let done = match sel.kind() {
@@ -1439,7 +1679,8 @@ impl Doc {
     }
 
     /// Makes the doc whole after it was read from a file: a known frame rate, the tracks
-    /// there must be, clips in order, and none overlapping another on its track.
+    /// there must be, clips in order, none overlapping another on its track, and program
+    /// marks within the timeline with the In before the Out.
     pub fn repair(&mut self) {
         if !Rate::STANDARD.contains(&self.rate) {
             self.rate = Rate::nearest(self.rate.fps() as f32);
@@ -1462,6 +1703,14 @@ impl Doc {
         spread_overlaps(&mut self.audio, 0, &mut next);
         spread_overlaps(&mut self.text, 0, &mut next);
         self.next_id = next;
+        let end = self.end();
+        self.mark_in = self.mark_in.map(|t| t.clamp(0, end));
+        self.mark_out = self.mark_out.map(|t| t.clamp(0, end));
+        if let (Some(start), Some(stop)) = (self.mark_in, self.mark_out)
+            && start >= stop
+        {
+            (self.mark_in, self.mark_out) = (None, None);
+        }
     }
 }
 
@@ -1576,7 +1825,7 @@ mod tests {
 
     #[test]
     fn overwriting_cuts_splits_or_removes_what_is_under() {
-        let mut track = Track { id: 1, hidden: false, muted: false, volume: 1.0, bus: None, effects: Vec::new(), clips: vec![text(1, 0.0, 4.0), text(2, 4.0, 2.0), text(3, 6.0, 4.0)] };
+        let mut track = Track { id: 1, hidden: false, muted: false, volume: 1.0, bus: None, effects: Vec::new(), locked: false, clips: vec![text(1, 0.0, 4.0), text(2, 4.0, 2.0), text(3, 6.0, 4.0)] };
         track.clips.push(text(9, 1.0, 6.0));
         let mut next = 10;
         track.overwrite(9, s(0.1), &mut next);
@@ -1590,7 +1839,7 @@ mod tests {
 
     #[test]
     fn the_main_track_closes_up_and_reorders_by_the_middle() {
-        let mut track = Track { id: 1, hidden: false, muted: false, volume: 1.0, bus: None, effects: Vec::new(), clips: vec![text(1, 0.0, 2.0), text(2, 5.0, 3.0)] };
+        let mut track = Track { id: 1, hidden: false, muted: false, volume: 1.0, bus: None, effects: Vec::new(), locked: false, clips: vec![text(1, 0.0, 2.0), text(2, 5.0, 3.0)] };
         track.pack();
         assert_eq!(spans(&track), [(1, 0, s(2.0)), (2, s(2.0), s(3.0))]);
         track.insert_packed(text(3, 0.0, 1.0), s(0.5));
@@ -1608,6 +1857,33 @@ mod tests {
         assert_eq!(spans(&doc.text[0]), [(10, 0, s(2.0)), (12, s(4.0), s(1.0))]);
         assert!(doc.delete(&[Selection::Text(10)], false));
         assert_eq!(spans(&doc.text[0]), [(12, s(4.0), s(1.0))]);
+    }
+
+    #[test]
+    fn a_locked_track_keeps_its_clips_through_deletes_ripples_splits_moves_and_drops() {
+        let mut doc = Doc::default();
+        doc.add_track(TrackKind::Text);
+        doc.text[0].clips = vec![text(10, 0.0, 2.0), text(11, 3.0, 2.0)];
+        doc.text[1].clips = vec![text(20, 0.0, 2.0), text(21, 3.0, 2.0)];
+        doc.text[1].locked = true;
+        let held = spans(&doc.text[1]);
+        assert!(doc.locked(Selection::Text(20)) && !doc.locked(Selection::Text(10)));
+        assert!(doc.delete(&[Selection::Text(10), Selection::Text(20)], true));
+        assert_eq!(spans(&doc.text[0]), [(11, s(1.0), s(2.0))]);
+        assert_eq!(spans(&doc.text[1]), held, "a ripple delete neither removes nor moves a locked clip");
+        assert!(!doc.split(Selection::Text(21), s(4.0)));
+        assert!(!doc.move_to_track(Selection::Text(21), 0), "nothing leaves a locked track");
+        assert!(!doc.move_to_track(Selection::Text(11), 1), "nothing goes onto a locked track");
+        doc.set_span(Selection::Text(21), Span { start: s(8.0), source: 0, len: s(1.0) });
+        doc.settle_clip(Selection::Text(21));
+        assert_eq!(spans(&doc.text[1]), held);
+        assert_eq!(doc.free_track(TrackKind::Text, 1, s(6.0), s(1.0)), 2, "a locked track has no room");
+
+        doc.video[0].clips = vec![video(30, 0.0, 2.0)];
+        doc.video[0].locked = true;
+        doc.place_video(0, video(31, 0.0, 1.0), s(1.0), true);
+        assert_eq!(doc.video[0].clips.iter().map(|c| (c.id, c.timeline_start, c.duration)).collect::<Vec<_>>(), [(30, 0, s(2.0))]);
+        assert_eq!(doc.video[1].clips.iter().map(|c| (c.id, c.timeline_start)).collect::<Vec<_>>(), [(31, s(1.0))], "it goes onto the next free track");
     }
 
     #[test]
@@ -1642,6 +1918,8 @@ mod tests {
             muted: false,
             grade: ColorGrade::default(),
             effects: Effects::default(),
+            sound_fades: [0.0, 0.0],
+            duck: Duck::Off,
             transform: Transform::default(),
             keys: Vec::new(),
             transition: None,
@@ -1710,7 +1988,7 @@ mod tests {
     #[test]
     fn a_new_speed_keeps_the_source_the_clip_plays() {
         let mut doc = Doc::default();
-        doc.audio[0].clips.push(AudioClip { id: 9, path: PathBuf::from("a.wav"), stream: 0, name: "a".into(), timeline_start: 0, source_start: 0, duration: s(4.0), max_source_duration: s(60.0), volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0, pace: Pace::default() });
+        doc.audio[0].clips.push(AudioClip { id: 9, path: PathBuf::from("a.wav"), stream: 0, name: "a".into(), timeline_start: 0, source_start: 0, duration: s(4.0), max_source_duration: s(60.0), volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0, duck: Duck::Off, pace: Pace::default() });
         let sel = Selection::Audio(9);
         let from = (s(4.0), Pace::default());
         for step in 1..=20 {
@@ -1725,11 +2003,109 @@ mod tests {
     fn a_song_s_beats_fall_on_its_clips_and_are_snapped_to() {
         let mut doc = Doc::default();
         doc.media.push(MediaAsset { id: 5, path: PathBuf::from("song.mp3"), name: "song.mp3".into(), kind: MediaKind::Audio, duration: s(60.0), size: (0, 0), fps: 0.0, has_audio: true, audio_tracks: 1, beats: vec![s(0.5), s(1.0), s(1.5), s(9.0)], proxy: None, bin: None });
-        let clip = AudioClip { id: 6, path: PathBuf::from("song.mp3"), stream: 0, name: "song".into(), timeline_start: s(10.0), source_start: s(0.5), duration: s(2.0), max_source_duration: s(60.0), volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0, pace: Pace::default() };
-        assert_eq!(doc.beats_of(&clip), [s(10.0), s(10.5), s(11.0)]);
+        let clip = AudioClip { id: 6, path: PathBuf::from("song.mp3"), stream: 0, name: "song".into(), timeline_start: s(10.0), source_start: s(0.5), duration: s(2.0), max_source_duration: s(60.0), volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0, duck: Duck::Off, pace: Pace::default() };
+        assert_eq!(doc.beats_in(&clip.path, clip.span(), clip.pace), [s(10.0), s(10.5), s(11.0)]);
         doc.audio[0].clips.push(clip);
         assert!(doc.edges(&[]).contains(&s(10.5)));
         assert!(!doc.edges(&[6]).contains(&s(10.5)), "a clip being moved does not snap to its own beats");
+    }
+
+    #[test]
+    fn a_video_s_beats_fall_on_it_while_it_plays_its_own_sound() {
+        let mut doc = Doc::default();
+        doc.media.push(MediaAsset { id: 1, path: PathBuf::from("a.mp4"), name: "a.mp4".into(), kind: MediaKind::Video, duration: s(60.0), size: (1920, 1080), fps: 30.0, has_audio: true, audio_tracks: 1, beats: vec![s(0.5), s(1.0)], proxy: None, bin: None });
+        doc.video[0].clips.push(video(6, 10.0, 4.0));
+        assert_eq!(doc.video_beats(&doc.video[0].clips[0]), [s(10.5), s(11.0)]);
+        assert!(doc.edges(&[]).contains(&s(10.5)), "a video's beats are snapped to");
+        doc.video[0].clips[0].audio_linked = false;
+        assert!(!doc.edges(&[]).contains(&s(10.5)), "not once its sound is on a track of its own");
+    }
+
+    #[test]
+    fn a_split_joined_again_is_the_clip_it_was() {
+        let dip = kaleido_suite_media::fx::Dip { colour: kaleido_suite_media::fx::DipColour::White, secs: 0.5 };
+        for reverse in [false, true] {
+            let mut doc = Doc::default();
+            let mut clip = video(2, 0.0, 4.0);
+            (clip.source_start, clip.pace.reverse, clip.effects.dip) = (s(3.0), reverse, Some(dip));
+            clip.transition = Some(Transition { kind: TransitionKind::Dissolve, len: s(0.5) });
+            doc.video[0].clips.push(clip.clone());
+            assert!(doc.split(Selection::Video(2), s(1.5)));
+            assert!(doc.join(Selection::Video(2)));
+            assert_eq!(doc.video[0].clips, [clip.clone()], "reversed: {reverse}");
+        }
+        let mut doc = Doc::default();
+        doc.video[0].clips.push(video(2, 0.0, 4.0));
+        doc.split(Selection::Video(2), s(1.5));
+        doc.video[0].clips[1].volume = 0.5;
+        assert!(!doc.join(Selection::Video(2)), "a cut between two different pieces stays");
+        doc.video[0].clips[1].volume = 1.0;
+        doc.video[0].clips[1].source_start += s(1.0);
+        assert!(!doc.join(Selection::Video(2)), "nor one where the source jumps");
+        assert!(!doc.join(Selection::Video(doc.video[0].clips[1].id)), "the last clip has nothing after it");
+    }
+
+    fn beat_doc(clips: &[(f64, f64, f64)]) -> Doc {
+        let mut doc = Doc::default();
+        doc.media.push(MediaAsset { id: 5, path: PathBuf::from("song.mp3"), name: "song.mp3".into(), kind: MediaKind::Audio, duration: s(60.0), size: (0, 0), fps: 0.0, has_audio: true, audio_tracks: 1, beats: (0..40).map(|i| s(i as f64 * 0.5)).collect(), proxy: None, bin: None });
+        doc.audio[0].clips.push(AudioClip { id: 6, path: PathBuf::from("song.mp3"), stream: 0, name: "song".into(), timeline_start: 0, source_start: 0, duration: s(20.0), max_source_duration: s(60.0), volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0, duck: Duck::Off, pace: Pace::default() });
+        for (i, (start, source, len)) in clips.iter().enumerate() {
+            let mut clip = video(10 + i as u64, *start, *len);
+            clip.source_start = s(*source);
+            doc.video[0].clips.push(clip);
+        }
+        doc
+    }
+
+    #[test]
+    fn shots_are_laid_end_to_end_on_every_nth_beat_or_cut_on_it() {
+        let ends = |doc: &Doc| doc.video[0].clips.iter().map(|c| c.span().end()).collect::<Vec<_>>();
+        let mut doc = beat_doc(&[(0.0, 0.0, 3.0), (3.0, 0.0, 3.0), (6.0, 0.0, 3.0)]);
+        assert_eq!(doc.lay_on_beats(&[], 2, s(0.25)), 3);
+        assert_eq!(ends(&doc), [s(1.0), s(2.0), s(3.0)], "every second beat of a half-second grid");
+
+        let mut doc = beat_doc(&[(0.0, 0.0, 3.0), (3.0, 59.6, 0.4), (3.4, 0.0, 3.0)]);
+        doc.lay_on_beats(&[Selection::Video(10), Selection::Video(11), Selection::Video(12)], 2, s(0.25));
+        assert_eq!(ends(&doc), [s(1.0), s(1.4), s(2.0)], "a short source stops early and the next shot finds the beat again");
+
+        let mut doc = beat_doc(&[(0.0, 0.0, 3.0), (3.0, 0.0, 3.0), (6.0, 0.0, 3.0)]);
+        assert_eq!(doc.lay_on_beats(&[Selection::Video(10), Selection::Video(12)], 2, s(0.25)), 2);
+        assert_eq!(doc.video[0].clips.iter().map(|c| c.id).collect::<Vec<_>>(), [10, 11, 12], "a shot left out keeps its place on the main track");
+        assert_eq!(ends(&doc), [s(1.0), s(4.0), s(5.0)], "and its length, the next shot finding the beat after it");
+
+        let mut doc = beat_doc(&[(0.0, 0.0, 3.0)]);
+        assert_eq!(doc.lay_on_beats(&[Selection::Video(10)], 2, s(0.25)), 3);
+        assert_eq!(doc.video[0].clips.iter().map(|c| (c.timeline_start, c.source_start, c.duration)).collect::<Vec<_>>(), [(0, 0, s(1.0)), (s(1.0), s(1.0), s(1.0)), (s(2.0), s(2.0), s(1.0))], "one shot is cut on the beat");
+
+        let mut doc = beat_doc(&[(0.0, 0.0, 3.0), (3.0, 0.0, 3.0)]);
+        doc.media[0].beats.clear();
+        assert_eq!(doc.lay_on_beats(&[], 1, s(0.25)), 0, "no beats, nothing laid");
+
+        let mut doc = beat_doc(&[(0.0, 0.0, 3.0)]);
+        let mut locked = Track::new(20);
+        locked.locked = true;
+        locked.clips.push(video(11, 0.0, 3.0));
+        doc.video.push(locked);
+        assert_eq!(doc.lay_on_beats(&[Selection::Video(10), Selection::Video(11)], 2, s(0.25)), 1);
+        assert_eq!(ends(&doc), [s(1.0)], "the shot left over by a locked track is laid, not cut");
+
+        let mut doc = beat_doc(&[(0.0, 0.0, 3.0), (3.0, 0.0, 3.0)]);
+        let mut own = doc.media[0].clone();
+        (own.id, own.path, own.beats) = (1, PathBuf::from("a.mp4"), vec![s(0.3)]);
+        doc.media.push(own);
+        doc.lay_on_beats(&[], 1, s(0.25));
+        assert_eq!(ends(&doc), [s(0.5), s(1.0)], "the beats of the shots being moved are not laid on");
+    }
+
+    #[test]
+    fn edges_with_leaves_out_what_is_not_snapped_to() {
+        let mut doc = Doc::default();
+        doc.audio[0].clips.push(AudioClip { id: 6, path: PathBuf::from("a.wav"), stream: 0, name: "a".into(), timeline_start: s(2.0), source_start: 0, duration: s(3.0), max_source_duration: s(60.0), volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0, duck: Duck::Off, pace: Pace::default() });
+        doc.markers.push(s(7.0));
+        let edges_only = doc.edges_with(&[], SnapTo { playhead: false, markers: false, ..SnapTo::default() });
+        assert!(edges_only.contains(&s(2.0)) && edges_only.contains(&s(5.0)));
+        assert!(!edges_only.contains(&s(7.0)), "no markers asked for, none given");
+        assert_eq!(doc.edges_with(&[], SnapTo { edges: false, ..SnapTo::default() }), [s(7.0)]);
     }
 
     #[test]
@@ -1817,11 +2193,22 @@ mod tests {
     }
 
     #[test]
+    fn only_the_piece_before_a_cut_loses_the_dip_at_the_end() {
+        let dip = kaleido_suite_media::fx::Dip { colour: kaleido_suite_media::fx::DipColour::Black, secs: 1.0 };
+        let mut track = Track::new(1);
+        let mut clip = video(2, 0.0, 4.0);
+        clip.effects.dip = Some(dip);
+        track.clips.push(clip);
+        assert!(track.split(2, s(2.0), 3));
+        assert_eq!((track.clips[0].effects.dip, track.clips[1].effects.dip), (None, Some(dip)));
+    }
+
+    #[test]
     fn relinking_points_every_use_at_the_new_file() {
         let mut doc = Doc::default();
         let old = PathBuf::from("D:\\Old\\a.mp4");
         doc.media.push(MediaAsset { id: 5, path: old.clone(), name: "a.mp4".into(), kind: MediaKind::Video, duration: s(4.0), size: (1920, 1080), fps: 30.0, has_audio: true, audio_tracks: 1, beats: Vec::new(), proxy: None, bin: None });
-        doc.audio[0].clips.push(AudioClip { id: 6, path: old.clone(), stream: 0, name: "a.mp4 (Audio)".into(), timeline_start: 0, source_start: 0, duration: s(4.0), max_source_duration: s(4.0), volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0, pace: Pace::default() });
+        doc.audio[0].clips.push(AudioClip { id: 6, path: old.clone(), stream: 0, name: "a.mp4 (Audio)".into(), timeline_start: 0, source_start: 0, duration: s(4.0), max_source_duration: s(4.0), volume: 1.0, muted: false, fade_in: 0.0, fade_out: 0.0, duck: Duck::Off, pace: Pace::default() });
         doc.relink(&old, Path::new("E:\\New\\b.mp4"));
         assert_eq!((doc.media[0].path.as_path(), doc.media[0].name.as_str()), (Path::new("E:\\New\\b.mp4"), "b.mp4"));
         assert_eq!(doc.audio[0].clips[0].path, PathBuf::from("E:\\New\\b.mp4"));
@@ -1852,5 +2239,26 @@ mod tests {
         assert!(Rate::STANDARD.contains(&doc.rate));
         assert_eq!(spans(&doc.text[0]).iter().map(|c| c.0).collect::<Vec<_>>(), [10, 12]);
         assert_eq!(spans(&doc.text[1]).iter().map(|c| c.0).collect::<Vec<_>>(), [11]);
+    }
+
+    #[test]
+    fn repair_keeps_the_program_marks_on_the_timeline_and_in_order() {
+        let mut doc = Doc::default();
+        doc.text[0].clips = vec![text(10, 0.0, 6.0)];
+        (doc.mark_in, doc.mark_out) = (Some(s(2.0)), Some(s(9.0)));
+        doc.repair();
+        assert_eq!((doc.mark_in, doc.mark_out), (Some(s(2.0)), Some(s(6.0))), "an Out past the end comes back to it");
+        (doc.mark_in, doc.mark_out) = (Some(s(8.0)), Some(s(7.0)));
+        doc.repair();
+        assert_eq!((doc.mark_in, doc.mark_out), (None, None), "a crossed pair is dropped");
+        doc.mark_in = Some(s(8.0));
+        doc.repair();
+        assert_eq!((doc.mark_in, doc.mark_out), (Some(s(6.0)), None));
+
+        let mut v31 = serde_json::to_value(Doc::default()).unwrap();
+        let fields = v31.as_object_mut().unwrap();
+        assert!(fields.remove("mark_in").is_some() && fields.remove("mark_out").is_some());
+        let old: Doc = serde_json::from_value(v31).unwrap();
+        assert_eq!((old.mark_in, old.mark_out), (None, None), "a version 31 doc has no marks");
     }
 }

@@ -72,6 +72,7 @@ selection and the same playhead, switched from the top bar:
 | 5.4 Focus for video and AI | AI upscaling (Real-ESRGAN through ONNX Runtime); stabilisation from the tracker; deflicker | |
 | 5.5 Studio | The Studio inspector rearranged around layer, speed and sound; source and program side by side; the mixer docked | |
 | 6.0 New look | The whole interface redesigned; timeline clips drawn as VHS cassettes (video), compact cassettes (audio), DVD cases (photos) and label stickers (text), simpler when a clip is short; mocked up first | A design system |
+| 7.0 Studio | Studio rebuilt as a docked editor: the media panel, one viewer with its meter and transport, and an inspector of sections with a rail, flat and full bleed with teal for what is on; filmstrip clips, the timeline's tools in its toolbar, program In and Out with loop, track lock, viewer zoom, guides and full screen, keyframe curves in the timeline, dips to black or white, sound fades apart from the picture, ducking, one clip normalized, join, and shots laid on beats | Studio's own skin (`kit::studio`), filmstrips from their own thread |
 
 Done when a colourist, an effects artist, a photographer and an editor each work on
 their own page of the same project without stepping on one another.

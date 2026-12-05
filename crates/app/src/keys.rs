@@ -30,13 +30,20 @@ pub enum Command {
     Insert,
     Overwrite,
     CloseSource,
+    GoToStart,
+    GoToEnd,
+    Import,
+    FindControl,
+    Loop,
+    Fullscreen,
     Angle(u8),
     Page(u8),
     Tool(u8),
+    Section(u8),
 }
 
 impl Command {
-    pub const ALL: [Command; 43] = [
+    pub const ALL: [Command; 58] = [
         Command::Play,
         Command::Split,
         Command::Delete,
@@ -59,6 +66,12 @@ impl Command {
         Command::Insert,
         Command::Overwrite,
         Command::CloseSource,
+        Command::GoToStart,
+        Command::GoToEnd,
+        Command::Import,
+        Command::FindControl,
+        Command::Loop,
+        Command::Fullscreen,
         Command::Angle(1),
         Command::Angle(2),
         Command::Angle(3),
@@ -80,6 +93,15 @@ impl Command {
         Command::Tool(4),
         Command::Tool(5),
         Command::Tool(6),
+        Command::Section(1),
+        Command::Section(2),
+        Command::Section(3),
+        Command::Section(4),
+        Command::Section(5),
+        Command::Section(6),
+        Command::Section(7),
+        Command::Section(8),
+        Command::Section(9),
     ];
 
     pub fn name(self) -> String {
@@ -87,6 +109,7 @@ impl Command {
             Command::Angle(n) => return format!("Multicam: cut to angle {n}"),
             Command::Page(n) => return format!("Go to the {} page", PAGES.get(usize::from(n).wrapping_sub(1)).unwrap_or(&"")),
             Command::Tool(n) => return format!("Timeline tool: {}", TOOLS.get(usize::from(n).wrapping_sub(1)).unwrap_or(&"")),
+            Command::Section(n) => return format!("Inspector: section {n}"),
             Command::Play => "Play and pause",
             Command::Split => "Split at the playhead",
             Command::Delete => "Delete the selected clips",
@@ -104,11 +127,17 @@ impl Command {
             Command::ZoomOut => "Zoom out",
             Command::Undo => "Undo",
             Command::Redo => "Redo",
-            Command::MarkIn => "Source: mark In",
-            Command::MarkOut => "Source: mark Out",
+            Command::MarkIn => "Mark In",
+            Command::MarkOut => "Mark Out",
             Command::Insert => "Source: insert at the playhead",
             Command::Overwrite => "Source: overwrite at the playhead",
             Command::CloseSource => "Source: back to the timeline",
+            Command::GoToStart => "Go to the start",
+            Command::GoToEnd => "Go to the end",
+            Command::Import => "Import media",
+            Command::FindControl => "Inspector: find a control",
+            Command::Loop => "Loop playback",
+            Command::Fullscreen => "Viewer: full screen",
         };
         name.to_owned()
     }
@@ -118,6 +147,7 @@ impl Command {
             Command::Angle(n) => format!("key.Angle{n}"),
             Command::Page(n) => format!("key.Page{}", PAGES.get(usize::from(n).wrapping_sub(1)).unwrap_or(&"")),
             Command::Tool(n) => format!("key.Tool{}", TOOLS.get(usize::from(n).wrapping_sub(1)).unwrap_or(&"")),
+            Command::Section(n) => format!("key.Section{n}"),
             _ => format!("key.{self:?}"),
         }
     }
@@ -126,6 +156,8 @@ impl Command {
         let plain = |key| Chord { ctrl: false, shift: false, alt: false, key };
         let ctrl = |key| Chord { ctrl: true, ..plain(key) };
         let shift = |key| Chord { shift: true, ..plain(key) };
+        let alt = |key| Chord { alt: true, ..plain(key) };
+        let digits = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
         match self {
             Command::Play => vec![plain(Key::Space)],
             Command::Split => vec![plain(Key::S)],
@@ -149,9 +181,16 @@ impl Command {
             Command::Insert => vec![plain(Key::Comma)],
             Command::Overwrite => vec![plain(Key::Period)],
             Command::CloseSource => vec![plain(Key::Escape)],
-            Command::Angle(n) => [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9].get(usize::from(n).wrapping_sub(1)).map(|k| plain(*k)).into_iter().collect(),
+            Command::GoToStart => vec![plain(Key::Home)],
+            Command::GoToEnd => vec![plain(Key::End)],
+            Command::Import => vec![ctrl(Key::I)],
+            Command::FindControl => vec![plain(Key::Slash), shift(Key::Slash)],
+            Command::Loop => vec![ctrl(Key::L)],
+            Command::Fullscreen => vec![plain(Key::F)],
+            Command::Angle(n) => digits.get(usize::from(n).wrapping_sub(1)).map(|k| plain(*k)).into_iter().collect(),
             Command::Tool(n) => [Key::V, Key::C, Key::N, Key::Y, Key::U, Key::T].get(usize::from(n).wrapping_sub(1)).map(|k| plain(*k)).into_iter().collect(),
-            Command::Page(n) => [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6].get(usize::from(n).wrapping_sub(1)).map(|k| shift(*k)).into_iter().collect(),
+            Command::Page(n) => digits[..6].get(usize::from(n).wrapping_sub(1)).map(|k| shift(*k)).into_iter().collect(),
+            Command::Section(n) => digits.get(usize::from(n).wrapping_sub(1)).map(|k| alt(*k)).into_iter().collect(),
         }
     }
 }
@@ -209,8 +248,13 @@ pub struct Keymap {
 }
 
 impl Keymap {
+    /// A command never bound otherwise has its shipped chords, less those the user gave
+    /// another command.
     pub fn chords(&self, command: Command) -> Vec<Chord> {
-        self.changed.get(&command).cloned().unwrap_or_else(|| command.defaults())
+        match self.changed.get(&command) {
+            Some(chords) => chords.clone(),
+            None => command.defaults().into_iter().filter(|d| !self.changed.iter().any(|(other, chords)| *other != command && chords.contains(d))).collect(),
+        }
     }
 
     pub fn pressed(&self, command: Command, input: &InputState) -> bool {
@@ -268,6 +312,11 @@ mod tests {
         keys.bind(Command::Undo, ctrl_k);
         assert!(keys.chords(Command::Split).is_empty(), "Ctrl+K moved to Undo");
         assert_eq!(keys.chords(Command::Angle(3))[0].text(), "3");
+        assert_eq!(keys.chords(Command::Import)[0].text(), "Ctrl+I");
+        assert_eq!(keys.chords(Command::Section(9))[0].text(), "Alt+9");
+        assert_eq!(keys.chords(Command::FindControl)[0].text(), "Slash");
+        assert_eq!(keys.chords(Command::Loop)[0].text(), "Ctrl+L");
+        assert_eq!(keys.chords(Command::Fullscreen)[0].text(), "F");
         keys.bind(Command::Angle(3), Chord::parse("F3").unwrap());
         assert!(keys.lines().contains("key.Angle3=F3\n"));
 
@@ -276,5 +325,13 @@ mod tests {
         assert_eq!(Chord::parse("Ctrl+Shift+Z").unwrap().text(), "Ctrl+Shift+Z");
         keys.reset();
         assert_eq!(keys.chords(Command::Split)[0].text(), "S");
+    }
+
+    #[test]
+    fn a_key_saved_for_another_command_is_not_a_new_command_s_default() {
+        let keys = Keymap::read("key.Marker=F\n");
+        assert_eq!(keys.chords(Command::Marker)[0].text(), "F");
+        assert!(keys.chords(Command::Fullscreen).is_empty(), "F stays with Marker");
+        assert_eq!(keys.chords(Command::Loop)[0].text(), "Ctrl+L");
     }
 }

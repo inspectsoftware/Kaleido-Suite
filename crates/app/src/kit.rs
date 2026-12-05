@@ -4,10 +4,34 @@
 //!
 //! The look is concept 07, "Live Wall" (branch `prototype/ui`, chosen 2026-11-20):
 //! black, greys and white only. Each step of grey is one level of the surface; white
-//! is what matters or what is on. Red is the one colour, for a recording in
-//! progress and for what went wrong.
+//! is what matters or what is on. Studio draws in its own skin (`studio`), flat
+//! greys with teal for what is on. Red is the error colour on every page, and on the
+//! wall also marks a recording in progress.
 use eframe::egui::{self, *};
 use std::sync::Arc;
+
+pub mod studio;
+
+/// Which look the widgets draw in: the wall's, or Studio's.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum Skin {
+    #[default]
+    Wall,
+    Studio,
+}
+
+/// Sets the look the widgets draw in from here on in this frame.
+pub fn set_skin(ctx: &Context, skin: Skin) {
+    ctx.data_mut(|data| data.insert_temp(Id::unique("kit-skin"), skin));
+}
+
+pub fn skin(ui: &Ui) -> Skin {
+    skin_of(ui.ctx())
+}
+
+fn skin_of(ctx: &Context) -> Skin {
+    ctx.data(|data| data.get_temp(Id::unique("kit-skin"))).unwrap_or_default()
+}
 
 /// What a widget needs to tell itself apart from its neighbours: a `&str` or `(&str, index)`.
 pub trait Salt: std::hash::Hash + std::fmt::Debug + Copy {}
@@ -78,10 +102,31 @@ pub mod ico {
     pub const HIDDEN: &str = "\u{ED1A}";
     pub const SOUND: &str = "\u{E767}";
     pub const MUTED: &str = "\u{E74F}";
-    pub const LINK: &str = "\u{E71B}";
     pub const SCOPES: &str = "\u{E9D9}";
     pub const PREVIOUS: &str = "\u{E892}";
     pub const NEXT: &str = "\u{E893}";
+    pub const LIST: &str = "\u{E8FD}";
+    pub const GRID: &str = "\u{E80A}";
+    pub const MORE: &str = "\u{E712}";
+    pub const FILM: &str = "\u{E8B2}";
+    pub const LOCK: &str = "\u{E72E}";
+    pub const UNLOCK: &str = "\u{E785}";
+    pub const ZOOM_IN: &str = "\u{E8A3}";
+    pub const ZOOM_OUT: &str = "\u{E71F}";
+    pub const WINDOWED: &str = "\u{E73F}";
+    pub const LOOP: &str = "\u{E8EE}";
+    pub const INFO: &str = "\u{E946}";
+    pub const TRANSFORM: &str = "\u{ECCD}";
+    pub const CROP: &str = "\u{E7A8}";
+    pub const GRAPH: &str = "\u{ED5D}";
+    pub const COMPOSITE: &str = "\u{EF2F}";
+    pub const PICTURE: &str = "\u{E81D}";
+    pub const SPEED: &str = "\u{EC4A}";
+    pub const COLOR: &str = "\u{E746}";
+    pub const EFFECTS: &str = "\u{E945}";
+    pub const TRANSITIONS: &str = "\u{E8B1}";
+    pub const CAPTIONS: &str = "\u{E7F0}";
+    pub const PALETTE: &str = "\u{E790}";
     /// Not a glyph: `button` paints a red record dot for this.
     pub const DOT: &str = "dot";
 }
@@ -226,6 +271,9 @@ pub fn fade(p: &Painter, r: Rect, bg: Color32, side: Align2, depth: f32) {
 
 /// Fades the top and bottom of a scrolled list where more of it lies beyond.
 pub fn fade_scroll<R>(p: &Painter, out: &scroll_area::ScrollAreaOutput<R>, bg: Color32) {
+    if skin_of(p.ctx()) == Skin::Studio {
+        return;
+    }
     let (r, offset, overflow) = (out.inner_rect, out.state.clamped_offset().y, out.content_size.y - out.inner_rect.height());
     if offset > 0.5 {
         fade(p, r, bg, Align2::CENTER_TOP, 24.0_f32.min(offset));
@@ -256,14 +304,22 @@ pub fn tile(ui: &Ui, r: Rect, name: &str, note: &str, live: bool) -> Rect {
 pub enum Kind {
     Plain,
     Ghost,
+    /// Shown but not usable now.
+    Off,
 }
 
 pub fn button_w(ui: &Ui, glyph: &str, label: &str, chevron: bool) -> f32 {
+    if skin(ui) == Skin::Studio {
+        return studio::button_w(ui, glyph, label, chevron);
+    }
     let glyph_w = if glyph.is_empty() { 0.0 } else { 23.0 };
     24.0 + glyph_w + text_w(ui, label, f(13.5)) + if chevron { 20.0 } else { 0.0 }
 }
 
 pub fn button(ui: &Ui, r: Rect, salt: impl Salt, glyph: &str, label: &str, chevron: bool, kind: Kind) -> Response {
+    if skin(ui) == Skin::Studio {
+        return studio::button(ui, r, salt, glyph, label, chevron, kind);
+    }
     let resp = ui.interact(r, ui.scope_id().with(salt), Sense::click());
     resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
     let p = ui.painter();
@@ -274,7 +330,7 @@ pub fn button(ui: &Ui, r: Rect, salt: impl Salt, glyph: &str, label: &str, chevr
             outline(p, r, R, 1.0, BORDER_HI);
         }
         Kind::Ghost if resp.hovered() => drop(p.rect_filled(r, R, RAISED)),
-        Kind::Ghost => {}
+        Kind::Ghost | Kind::Off => {}
     }
     let (mut x, cy) = (r.left() + 12.0, r.center().y);
     if glyph == ico::DOT {
@@ -296,6 +352,9 @@ pub fn button(ui: &Ui, r: Rect, salt: impl Salt, glyph: &str, label: &str, chevr
 }
 
 pub fn icon_button(ui: &Ui, r: Rect, salt: impl Salt, glyph: &str) -> Response {
+    if skin(ui) == Skin::Studio {
+        return studio::icon_button(ui, r, salt, glyph);
+    }
     let resp = ui.interact(r, ui.scope_id().with(salt), Sense::click());
     if resp.hovered() {
         ui.painter().rect_filled(r.shrink2(vec2(0.0, (r.height() - 28.0).max(0.0) / 2.0)), R, RAISED);
@@ -324,6 +383,9 @@ pub fn toggle(ui: &Ui, r: Rect, salt: impl Salt, on: bool) -> bool {
 
 /// Returns the newly picked option, if any.
 pub fn segmented(ui: &Ui, r: Rect, salt: impl Salt, opts: &[&str], sel: usize) -> Option<usize> {
+    if skin(ui) == Skin::Studio {
+        return studio::segmented(ui, r, salt, opts, sel);
+    }
     card(ui, r, SUNK);
     let (mut x, mut hit) = (r.left() + 3.0, None);
     for (i, o) in opts.iter().enumerate() {
@@ -347,6 +409,9 @@ pub fn segmented(ui: &Ui, r: Rect, salt: impl Salt, opts: &[&str], sel: usize) -
 /// A well that shows the current option and opens a list of all of them.
 /// Returns the newly picked option, if any.
 pub fn dropdown(ui: &Ui, r: Rect, salt: impl Salt, opts: &[&str], sel: usize) -> Option<usize> {
+    if skin(ui) == Skin::Studio {
+        return studio::dropdown(ui, r, salt, opts, sel);
+    }
     let id = ui.scope_id().with(salt);
     let resp = ui.interact(r, id, Sense::click());
     ui.painter().rect_filled(r, R, if resp.hovered() { Color32::from_rgb(16, 16, 17) } else { SUNK });
@@ -362,26 +427,56 @@ pub fn dropdown(ui: &Ui, r: Rect, salt: impl Salt, opts: &[&str], sel: usize) ->
 /// below), at least as wide as `r`. A pick closes it, and so does a click
 /// anywhere else or Esc. Returns the newly picked option, if any.
 pub fn popup(ui: &Ui, resp: &Response, r: Rect, opts: &[&str], sel: usize) -> Option<usize> {
+    popup_at(ui, resp, r, opts, sel, false)
+}
+
+/// `popup`, opened above `r` whenever `above` is set.
+pub fn popup_at(ui: &Ui, resp: &Response, r: Rect, opts: &[&str], sel: usize, above: bool) -> Option<usize> {
+    popup_list(ui, resp, r, opts, &|i| i == sel, skin(ui), above)
+}
+
+const LIST_SHOWN: &str = "kit-popup-list-shown";
+
+/// Whether one of the painted popup lists stayed open at the end of the last
+/// frame, so an Esc that closes it is not also taken by the page.
+pub fn popup_list_open(ctx: &Context) -> bool {
+    ctx.data(|data| data.get_temp::<u64>(Id::unique(LIST_SHOWN))).is_some_and(|shown| shown + 1 >= ctx.cumulative_frame_nr())
+}
+
+fn popup_list(ui: &Ui, resp: &Response, r: Rect, opts: &[&str], ticked: &dyn Fn(usize) -> bool, look: Skin, above: bool) -> Option<usize> {
+    let studio = look == Skin::Studio;
+    let (font, row_h, pad) = if studio { (f(12.5), 26.0, 36.0) } else { (f(13.5), 30.0, 30.0) };
     let id = resp.id;
     let mut open = ui.data(|data| data.get_temp::<bool>(id)).unwrap_or(false) ^ resp.clicked();
     let mut picked = None;
     if open {
-        let width = opts.iter().map(|option| text_w(ui, option, f(13.5)) + 30.0).fold(r.width() - 8.0, f32::max);
-        let height = opts.len() as f32 * 30.0 + 8.0;
-        let below = r.bottom() + 3.0 + height <= ui.ctx().content_rect().bottom();
+        let width = opts.iter().map(|option| text_w(ui, option, font.clone()) + pad).fold(r.width() - 8.0, f32::max);
+        let height = opts.len() as f32 * row_h + 8.0;
+        let below = !above && r.bottom() + 3.0 + height <= ui.ctx().content_rect().bottom();
         let at = if below { r.left_bottom() + vec2(0.0, 3.0) } else { r.left_top() - vec2(0.0, height + 3.0) };
+        let (fill, edge, rad) = if studio { (studio::POPUP, studio::RULE, studio::R_CONTROL) } else { (FLOAT, BORDER_HI, R) };
         let list = Area::new(id.with("list")).order(Order::Foreground).fixed_pos(at).show(ui.ctx(), |ui| {
-            Frame::new().fill(FLOAT).stroke(Stroke::new(1.0f32.max(1.0 / ui.pixels_per_point()), BORDER_HI)).corner_radius(R).inner_margin(3.0).show(ui, |ui| {
+            Frame::new().fill(fill).stroke(Stroke::new(1.0f32.max(1.0 / ui.pixels_per_point()), edge)).corner_radius(rad).inner_margin(3.0).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for (i, option) in opts.iter().enumerate() {
-                    let (row, over) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
-                    if over.hovered() || i == sel {
-                        ui.painter().rect_filled(row, R - 4.0, if over.hovered() { LIFTED } else { RAISED });
+                    let (row, over) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
+                    if studio {
+                        if over.hovered() {
+                            ui.painter().rect_filled(row, 1.0, studio::CONTROL);
+                        }
+                        if ticked(i) {
+                            ui.painter().text(row.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, ico::CHECK, icon(9.0), studio::TEAL);
+                        }
+                        ui.painter().text(row.left_center() + vec2(26.0, -1.0), Align2::LEFT_CENTER, *option, font.clone(), if ticked(i) { studio::TEXT_HI } else { studio::TEXT });
+                    } else {
+                        if over.hovered() || ticked(i) {
+                            ui.painter().rect_filled(row, R - 4.0, if over.hovered() { LIFTED } else { RAISED });
+                        }
+                        if ticked(i) {
+                            ui.painter().circle_filled(row.left_center() + vec2(11.0, 0.0), 3.0, LIT);
+                        }
+                        ui.painter().text(row.left_center() + vec2(22.0, -1.0), Align2::LEFT_CENTER, *option, f(13.5), TEXT);
                     }
-                    if i == sel {
-                        ui.painter().circle_filled(row.left_center() + vec2(11.0, 0.0), 3.0, LIT);
-                    }
-                    ui.painter().text(row.left_center() + vec2(22.0, -1.0), Align2::LEFT_CENTER, *option, f(13.5), TEXT);
                     if over.clicked() {
                         picked = Some(i);
                     }
@@ -390,6 +485,9 @@ pub fn popup(ui: &Ui, resp: &Response, r: Rect, opts: &[&str], sel: usize) -> Op
         });
         let elsewhere = ui.input(|i| i.pointer.any_click()) && !resp.clicked() && !list.response.contains_pointer();
         open = picked.is_none() && !elsewhere && !ui.input(|i| i.key_pressed(Key::Escape));
+        if open {
+            ui.data_mut(|data| data.insert_temp(Id::unique(LIST_SHOWN), ui.ctx().cumulative_frame_nr()));
+        }
     }
     ui.data_mut(|data| data.insert_temp(id, open));
     picked
@@ -406,10 +504,26 @@ pub fn picture(ui: &Ui, r: Rect, texture: &TextureHandle, rad: f32) -> Rect {
     fitted
 }
 
+/// A picture filling all of `r`, cropped to keep its shape, with corners of radius `rad`.
+pub fn cover(p: &Painter, r: Rect, texture: &TextureHandle, rad: f32) {
+    cover_part(p, r, texture, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), rad);
+}
+
+/// The same for the part `uv` of `texture` (in texture coordinates), such as one picture of an atlas.
+pub fn cover_part(p: &Painter, r: Rect, texture: &TextureHandle, uv: Rect, rad: f32) {
+    let size = texture.size_vec2() * uv.size();
+    let scale = (r.width() / size.x).max(r.height() / size.y);
+    let shown = Rect::from_center_size(uv.center(), uv.size() * vec2(r.width() / (size.x * scale), r.height() / (size.y * scale)));
+    p.add(epaint::RectShape::filled(r, rad, Color32::WHITE).with_texture(texture.id(), shown));
+}
+
 
 /// A horizontal slider: a dark well with a white fill and thumb.
 /// Returns `Some(new_val)` when dragged or clicked.
 pub fn slider(ui: &Ui, r: Rect, salt: impl Salt, value: f32, lo: f32, hi: f32) -> Option<f32> {
+    if skin(ui) == Skin::Studio {
+        return studio::slider(ui, r, salt, value, lo, hi, false);
+    }
     let resp = ui.interact(r, ui.scope_id().with(salt), Sense::click_and_drag());
     let span = (hi - lo).max(f32::EPSILON);
     let t = ((value - lo) / span).clamp(0.0, 1.0);
@@ -435,4 +549,20 @@ pub fn elide_front(ui: &Ui, s: &str, font: FontId, max_w: f32) -> String {
         rest.remove(0);
     }
     format!("…{}", rest.iter().collect::<String>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_skin_is_the_wall_until_set_and_keeps_what_was_set() {
+        let ctx = Context::default();
+        let mut seen = vec![skin_of(&ctx)];
+        set_skin(&ctx, Skin::Studio);
+        seen.push(skin_of(&ctx));
+        set_skin(&ctx, Skin::Wall);
+        seen.push(skin_of(&ctx));
+        assert_eq!(seen, [Skin::Wall, Skin::Studio, Skin::Wall]);
+    }
 }

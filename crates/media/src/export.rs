@@ -11,7 +11,7 @@ use crate::{
     fx::{Background, ColorGrade, Effects, Keyer, Lut, MAX_NODES, Node, SourceColour, TextOverlay, Tone, Transform, Window, composite_text, load_photo, steady},
     gpu::{Compositor, Layer, Look, NodeLook, Pixels},
     loudness::{gain_to, measure},
-    mix::{ChainSpec, InsertSlots, Inserts, SoundCache, mix, voices},
+    mix::{ChainSpec, Duck, InsertSlots, Inserts, SoundCache, mix, voices},
     plugins::PluginSlot,
     motion::{Key, Shape, SpeedCurve, TransitionKind, source_offset, transform_at},
     retime::{Retime, blend, flow},
@@ -107,6 +107,10 @@ pub struct VideoClipSpec {
     pub muted: bool,
     pub grade: ColorGrade,
     pub effects: Effects,
+    /// How long its sound fades in and out, in seconds, apart from its picture.
+    pub sound_fades: (f32, f32),
+    /// How far its sound goes down while other clips' sound plays.
+    pub duck: Duck,
     pub transform: Transform,
     /// The video track it is on, from the main track up.
     pub track: usize,
@@ -192,6 +196,8 @@ pub struct AudioClipSpec {
     pub muted: bool,
     pub fade_in: f32,
     pub fade_out: f32,
+    /// How far its sound goes down while other clips' sound plays.
+    pub duck: Duck,
     /// The chain of plugins its sound goes through first, by its place in `chains`.
     pub route: Option<u16>,
 }
@@ -287,8 +293,9 @@ impl TimelineSpec {
                 v.speed.rate.to_bits().hash(&mut h);
                 v.nested.as_ref().map(|inner| inner.audio_fingerprint()).hash(&mut h);
                 (v.speed.reverse, v.speed.curve.map(|c| c as u8), v.audio_streams).hash(&mut h);
-                v.effects.fade_in.to_bits().hash(&mut h);
-                v.effects.fade_out.to_bits().hash(&mut h);
+                v.sound_fades.0.to_bits().hash(&mut h);
+                v.sound_fades.1.to_bits().hash(&mut h);
+                (v.duck as u8).hash(&mut h);
             }
         }
         for a in &self.audio_clips {
@@ -304,6 +311,7 @@ impl TimelineSpec {
                 (a.speed.reverse, a.speed.curve.map(|c| c as u8)).hash(&mut h);
                 a.fade_in.to_bits().hash(&mut h);
                 a.fade_out.to_bits().hash(&mut h);
+                (a.duck as u8).hash(&mut h);
             }
         }
         h.finish()
@@ -678,7 +686,8 @@ impl Renderer {
                     (PathBuf::from(format!("input:{colour:?}:{aces}:{open}")), table)
                 });
             }
-            pictures.push((w, h, frame, transform, opacity, shape.crop, clip, primary, nodes, source, lift));
+            let dip = clip.effects.dip_at(local_t, clip.duration).map_or([0.0; 4], |([r, g, b], amount)| [r, g, b, amount]);
+            pictures.push((w, h, frame, transform, opacity, shape.crop, clip, primary, nodes, source, lift, dip));
         }
         let gpu = match &mut self.gpu {
             Some(gpu) => gpu,
@@ -688,7 +697,7 @@ impl Renderer {
         let open = self.hdr && !timeline.aces;
         let layers: Vec<Layer> = pictures
             .iter()
-            .map(|(w, h, frame, transform, opacity, crop, clip, primary, nodes, source, lift)| {
+            .map(|(w, h, frame, transform, opacity, crop, clip, primary, nodes, source, lift, dip)| {
                 let baked = primary.and_then(|key| toned.get(&key)).map(|(key, lut)| (key.as_path(), lut));
                 let lut = baked.or_else(|| clip.lut.as_deref().and_then(|file| Some((file, luts.get(file)?.as_ref()?))));
                 let strength = if baked.is_some() { 1.0 } else { clip.lut_strength };
@@ -699,7 +708,7 @@ impl Renderer {
                 }
                 let input = if timeline.aces && clip.nested.is_some() { None } else { inputs.get(&(clip.source_colour, timeline.aces, open)).map(|(key, table)| (key.as_path(), table)) };
                 let grade = ColorGrade { exposure: clip.grade.exposure + lift, ..clip.grade };
-                let look = Look { grade, effects: clip.effects, lut, lut_strength: strength, nodes: node_looks, input, keyer: clip.keyer, matte: clip.matte, show_matte: clip.show_matte };
+                let look = Look { grade, effects: clip.effects, lut, lut_strength: strength, nodes: node_looks, input, keyer: clip.keyer, matte: clip.matte, show_matte: clip.show_matte, dip: *dip };
                 let pixels = match frame {
                     Frame::Narrow(bytes) => Pixels::Narrow(bytes),
                     Frame::Wide(words) => Pixels::Wide(words),
@@ -874,6 +883,8 @@ mod tests {
             muted: false,
             grade: ColorGrade::default(),
             effects: Effects::default(),
+            sound_fades: (0.0, 0.0),
+            duck: Duck::Off,
             transform: Transform::default(),
             track: 0,
             keys: Vec::new(),
@@ -944,7 +955,7 @@ mod tests {
         }
         let photo = dir.join("figure.png");
         save_picture(&photo, w as u32, h as u32, &picture, false).unwrap();
-        let clip = VideoClipSpec { path: photo, is_photo: true, timeline_start: 0.0, source_start: 0.0, duration: 1.0, audio_linked: false, volume: 1.0, muted: false, grade: ColorGrade::default(), effects: Effects::default(), transform: Transform::default(), track: 0, keys: Vec::new(), transition: None, lut: None, lut_strength: 1.0, tone: Tone::default(), nodes: Vec::new(), show_mask: None, source_colour: SourceColour::Rec709, keyer: None, matte: None, show_matte: false, retime: Retime::Nearest, filters: Vec::new(), cutout: Some(model), graph: None, correction: Correction::default(), footage: None, fps: 0.0, route: None, audio_streams: 1, speed: Speed::default(), proxy: None, nested: None };
+        let clip = VideoClipSpec { path: photo, is_photo: true, timeline_start: 0.0, source_start: 0.0, duration: 1.0, audio_linked: false, volume: 1.0, muted: false, grade: ColorGrade::default(), effects: Effects::default(), sound_fades: (0.0, 0.0), duck: Duck::Off, transform: Transform::default(), track: 0, keys: Vec::new(), transition: None, lut: None, lut_strength: 1.0, tone: Tone::default(), nodes: Vec::new(), show_mask: None, source_colour: SourceColour::Rec709, keyer: None, matte: None, show_matte: false, retime: Retime::Nearest, filters: Vec::new(), cutout: Some(model), graph: None, correction: Correction::default(), footage: None, fps: 0.0, route: None, audio_streams: 1, speed: Speed::default(), proxy: None, nested: None };
         let timeline = TimelineSpec { video_clips: vec![clip], background: Background::Black, ..TimelineSpec::default() };
         let (rgba, _) = Renderer::default().render(&timeline, 0.5, w, h, true).unwrap();
         let at = |x: usize, y: usize| rgba[(y * w + x) * 4..][..3].iter().map(|v| u32::from(*v)).sum::<u32>();
@@ -963,7 +974,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let photo = dir.join("green.png");
         save_picture(&photo, 64, 36, &[0, 200, 0, 255].repeat(64 * 36), false).unwrap();
-        let still = VideoClipSpec { path: photo, is_photo: true, timeline_start: 0.0, source_start: 0.0, duration: 0.5, audio_linked: false, volume: 1.0, muted: false, grade: ColorGrade::default(), effects: Effects::default(), transform: Transform::default(), track: 0, keys: Vec::new(), transition: None, lut: None, lut_strength: 1.0, tone: Tone::default(), nodes: Vec::new(), show_mask: None, source_colour: SourceColour::Rec709, keyer: None, matte: None, show_matte: false, retime: Retime::Nearest, filters: Vec::new(), cutout: None, graph: None, correction: Correction::default(), footage: None, fps: 0.0, route: None, audio_streams: 1, speed: Speed::default(), proxy: None, nested: None };
+        let still = VideoClipSpec { path: photo, is_photo: true, timeline_start: 0.0, source_start: 0.0, duration: 0.5, audio_linked: false, volume: 1.0, muted: false, grade: ColorGrade::default(), effects: Effects::default(), sound_fades: (0.0, 0.0), duck: Duck::Off, transform: Transform::default(), track: 0, keys: Vec::new(), transition: None, lut: None, lut_strength: 1.0, tone: Tone::default(), nodes: Vec::new(), show_mask: None, source_colour: SourceColour::Rec709, keyer: None, matte: None, show_matte: false, retime: Retime::Nearest, filters: Vec::new(), cutout: None, graph: None, correction: Correction::default(), footage: None, fps: 0.0, route: None, audio_streams: 1, speed: Speed::default(), proxy: None, nested: None };
         let timeline = TimelineSpec { video_clips: vec![still.clone()], background: Background::Black, ..TimelineSpec::default() };
         let out = dir.join("master.mov");
         let config = ExportConfig { output_path: out.clone(), include_video: true, width: 128, height: 72, bitrate_kbps: 0, rate_control: RateControl::Vbr, codec: Codec::H264, format: ExportFormat::ProRes, fps: 25, loudness_target: None };
@@ -1006,6 +1017,8 @@ mod tests {
             muted: false,
             grade: ColorGrade::default(),
             effects: Effects::default(),
+            sound_fades: (0.0, 0.0),
+            duck: Duck::Off,
             transform,
             track: 0,
             keys: Vec::new(),
@@ -1112,6 +1125,25 @@ mod tests {
     }
 
     #[test]
+    fn a_clip_dipped_to_black_goes_dark_over_its_last_second() {
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/dip-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let photo = dir.join("red.png");
+        save_picture(&photo, 16, 9, &[255, 0, 0, 255].repeat(16 * 9), false).unwrap();
+        let effects = Effects { dip: Some(crate::fx::Dip { colour: crate::fx::DipColour::Black, secs: 1.0 }), ..Effects::default() };
+        let clip = VideoClipSpec { path: photo, is_photo: true, timeline_start: 0.0, source_start: 0.0, duration: 2.0, audio_linked: false, volume: 1.0, muted: false, grade: ColorGrade::default(), effects, sound_fades: (0.0, 0.0), duck: Duck::Off, transform: Transform::default(), track: 0, keys: Vec::new(), transition: None, lut: None, lut_strength: 1.0, tone: Tone::default(), nodes: Vec::new(), show_mask: None, source_colour: SourceColour::Rec709, keyer: None, matte: None, show_matte: false, retime: Retime::Nearest, filters: Vec::new(), cutout: None, graph: None, correction: Correction::default(), footage: None, fps: 0.0, route: None, audio_streams: 1, speed: Speed::default(), proxy: None, nested: None };
+        let timeline = TimelineSpec { video_clips: vec![clip], background: Background::White, ..TimelineSpec::default() };
+        let mut renderer = Renderer::default();
+        let (early, _) = renderer.render(&timeline, 0.5, 16, 9, true).unwrap();
+        assert_eq!(&early[..3], [255, 0, 0], "before its last second the clip is as it was");
+        let (late, _) = renderer.render(&timeline, 1.99, 16, 9, true).unwrap();
+        assert!(late[..3].iter().all(|v| *v < 8), "at its end it is black, not the white under it: {:?}", &late[..3]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     #[ignore = "needs a hardware encoder"]
     fn export_synthetic_mp4_succeeds() {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/hardware-test");
@@ -1154,6 +1186,12 @@ mod tests {
             let mut viewer = Pictures::open(&out, (320, 180)).unwrap();
             let (w, h, made) = between_frames(&mut viewer, 0.5 + 1.0 / 60.0, 30.0, Retime::Flow, true).expect("a frame made between two");
             assert_eq!(made.len(), w * h * 4);
+            let mut strip = Vec::new();
+            crate::strip::filmstrip(&out, 0.25, 4, (104, 58), |i, (w, h, rgba)| {
+                strip.push((i, w, h, rgba.len()));
+                true
+            });
+            assert!(strip.len() == 4 && strip.iter().enumerate().all(|(n, &(i, w, h, len))| i == n && w <= 104 && h <= 58 && len == w * h * 4), "four small pictures in order: {strip:?}");
         }
     }
 }
