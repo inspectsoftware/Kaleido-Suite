@@ -27,8 +27,7 @@ Marks: `[x]` done and checked, `[~]` partly there (the note says what is missing
 - [x] The top bar: the page's name and a line about it, the project switcher (switch,
       new, open a photo, open a saved project, rename, close), undo and redo, the
       export queue's progress, and Export for every page
-- [x] Home: the program drawn as an exploded blueprint whose page key opens each
-      page; the open project with Continue, the recent projects with their pictures,
+- [x] Home: the open project with Continue, the recent projects with their pictures,
       New, Photo and All projects; what is new, this session's exports, and the
       settings (export folder, snapping, proxies, shortcuts, updates)
 - [x] Media as a page of its own: every file as a picture (a waveform for sound) with

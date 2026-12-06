@@ -159,7 +159,7 @@ The app's files:
 | `suite/inspector.rs` | The inspector's sections (Transform, Crop, Graph, Composite, Picture, Speed, Color, Effects, Transitions, Captions and Sound for a video; Sound, Speed, Beats and Captions for audio; Text, Style, Position and Motion for text): which a clip has, their titles, glyphs and row words, whether the clip has changed each, and the rows that draw each. Studio's inspector lists them all: the rail, the clip's header, Find a control and the scrolling sections. Spectrum, FX and Focus show a few under each tab (Layer is Transform and Composite, Effects is Effects and Transitions, Focus is Crop and Picture); the rows ask for what lies beyond the clip through `Wants`, carried out once they are drawn. |
 | `interchange.rs` | The edit for other editors: a CMX 3600 EDL (the main track and the first audio track, in timecode at the timeline's rate) and an OpenTimelineIO timeline (every video and audio track, gaps between clips, the markers). |
 | `keys.rs` | The shortcuts: each `Command`, its shipped chords, the user's own (`Keymap`, kept in the settings as `key.Command=Ctrl+K` lines for the changed ones only), and whether one was pressed with exactly its modifiers. |
-| `kit.rs` | The look: colours, fonts and the painted widgets, copied from Kaleido and trimmed to what Suite draws. `Skin` says which look they draw in: the wall's, or Studio's, which `suite::show` switches on for the Studio page only. |
+| `kit.rs` | The look: colours, fonts and the painted widgets, copied from Kaleido and trimmed to what Suite draws. `Skin` says which look they draw in: the wall's, or Studio's, which `suite::show` switches on for the top bar and the Studio page. The wall's colours are Studio's tokens. |
 | `kit/studio.rs` | Studio's skin: its tokens (greys, rules, teal, sizes) and its widgets (buttons, segmented, dropdown and popup, slider, checkbox, rules and spaced capitals, a flat panel, the scroll bar, tabs and filter chips, a search well, key chips, the program meter, painted transport and viewer glyphs), which `kit`'s widgets hand over to while the skin is Studio. |
 | `host.rs` | The hidden host window and its messages, above. |
 | `win.rs` | The Windows calls the window needs: the data folder, Downloads, the file and folder pickers, opening a file or a link, showing a file in its folder, thumbnails, whether the window is covered. |
@@ -675,22 +675,25 @@ DESIGN.md, in `crates/app/src/kit.rs` and `suite.rs`:
   and snaps to pixels like the outline on them. No mesh fills under an outline: their
   edges are left jagged, which shows on a small window. Outlines are never thinner
   than one screen pixel (`kit::outline`).
-- **Black, greys and white.** On every page but Studio, white is what is on or
-  chosen; red is what went wrong, nothing else. Studio's on is teal (below).
+- **Studio's colours on every page.** The wall's greys, text and teal are Studio's
+  tokens (`kit::studio`): teal is what is on or chosen, red is what went wrong, and
+  the one white fill is a page's main button (`kit::PRIMARY`: Export, Continue, Send
+  to Studio).
 - **Alpha borders.** Outlines are white at a low alpha (`kit::BORDER`, `BORDER_HI`,
   `BORDER_HOT`), so one reads the same on the page, a panel or a picture.
 - **Concentric corners.** A shape inside another has the outer radius minus the gap
   between them.
-- **Higher is lighter.** Page 6, panel 18, chips 28 to 40, dialogs 26 (`MODAL`) with
-  lighter rows and buttons in them, popups, menus and tooltips 30 (`FLOAT`). Wells,
+- **Higher is lighter.** Page `#171717`, panel `#252525`, chips `#303030` to
+  `#383838`, dialogs `#252525` (`MODAL`) with lighter rows and buttons in them, popups,
+  menus and tooltips `#2b2b2b` (`FLOAT`). Wells,
   things you type or drag in, are darker than what holds them. No glow for depth.
 - **Masked edges.** Outside Studio, a row or list that goes on past what is shown
   fades out at that edge (`kit::fade`, `kit::fade_scroll`) instead of cutting a card
   in half.
 - No rail bars outside Studio: nothing marks a row or a panel with a bar on its edge,
   and nothing marks the open page or tab with an underline. What is open or chosen is
-  framed: a lighter fill and a 1.5 px white outline round the whole button. The top
-  bar keeps this over Studio too.
+  framed: a lighter fill and a 1.5 px teal outline round the whole button.
+- The top bar draws in Studio's skin on every page.
 - The pages sit in the middle of the top bar, the page's name on its left and the
   project and Export on its right; each page has one place in the window.
 - Timeline clips are filmstrips on every page that shows the timeline (Studio and
@@ -704,8 +707,8 @@ DESIGN.md, in `crates/app/src/kit.rs` and `suite.rs`:
 ### Studio
 
 Studio has its own skin (`kit::studio`, switched on by `kit::set_skin` for the Studio
-page only); Home, Media, Spectrum, FX and Focus keep the wall look above, and so
-does the top bar over Studio.
+page and the top bar); Home, Media, Spectrum, FX and Focus keep the wall's shapes
+above, in Studio's colours.
 
 - **Teal is on.** Teal (`#3fb8a5`) marks what is on, chosen or live. Red stays the
   colour of missing media, errors and an overloaded meter, as on every page.

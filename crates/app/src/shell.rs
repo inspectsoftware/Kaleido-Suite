@@ -154,7 +154,7 @@ pub fn top_bar(ui: &mut Ui, r: Rect, s: &mut State) {
     let export = ui.interact(export_r, ui.scope_id().with("shell-export"), Sense::click());
     export.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Export"));
     let export_round = if look == Skin::Studio { 3.0 } else { export_r.height() / 2.0 };
-    ui.painter().rect_filled(export_r, export_round, if export.hovered() { Color32::from_gray(220) } else { LIT });
+    ui.painter().rect_filled(export_r, export_round, if export.hovered() { Color32::from_gray(220) } else { PRIMARY });
     ui.painter().text(export_r.center() - vec2(0.0, 1.0), Align2::CENTER_CENTER, "Export", sb(13.5), INK);
     if export.on_hover_text("Export this project: video, a master, a still or its sound").clicked() {
         export_now(s);
@@ -367,14 +367,10 @@ fn continue_in(s: &mut State, photo: bool) {
     s.suite.mark_dirty();
 }
 
-/// Home: the program drawn as a blueprint, the projects to go back to, what is new, the
-/// exports of this session and the settings.
+/// Home: the projects to go back to, what is new, the exports of this session and the
+/// settings.
 pub fn home_page(ui: &mut Ui, work: Rect, s: &mut State) {
-    let band_h = (work.height() * 0.3).clamp(190.0, 270.0);
-    let band = Rect::from_min_size(work.min, vec2(work.width(), band_h));
-    blueprint(ui, band, s);
-
-    let rest_top = band.bottom() + GAP * 3.0;
+    let rest_top = work.top() + GAP * 3.0;
     let lower_h = ((work.bottom() - rest_top) * 0.42).clamp(200.0, 300.0);
     let projects = Rect::from_min_max(pos2(work.left(), rest_top), pos2(work.right(), work.bottom() - lower_h - GAP * 3.0));
     let lower = Rect::from_min_max(pos2(work.left(), projects.bottom() + GAP * 3.0), work.max);
@@ -413,7 +409,7 @@ pub fn home_page(ui: &mut Ui, work: Rect, s: &mut State) {
     let go = Rect::from_min_size(pos2(big.right() - 104.0, big.bottom() - 52.0), vec2(100.0, 34.0));
     let go_resp = ui.interact(go, ui.scope_id().with("home-continue"), Sense::click());
     go_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Continue"));
-    ui.painter().rect_filled(go, go.height() / 2.0, if go_resp.hovered() { Color32::from_gray(220) } else { LIT });
+    ui.painter().rect_filled(go, go.height() / 2.0, if go_resp.hovered() { Color32::from_gray(220) } else { PRIMARY });
     ui.painter().text(go.center() - vec2(0.0, 1.0), Align2::CENTER_CENTER, "Continue", sb(14.0), INK);
     if go_resp.on_hover_text("Back to where you were in this project").clicked() {
         continue_in(s, current.photo);
@@ -604,121 +600,5 @@ fn settings(ui: &mut Ui, r: Rect, s: &mut State) {
     let row = line(ui, &format!("Version {}", env!("CARGO_PKG_VERSION")));
     if text_action(ui, row, "home-update", "Check for updates").clicked() {
         s.actions.push(Action::CheckUpdate);
-    }
-}
-
-fn iso(o: Pos2, k: f32, x: f32, y: f32) -> Pos2 {
-    o + vec2((x - y) * 0.866, (x + y) * 0.5) * k
-}
-
-/// The program drawn as an exploded blueprint: the viewer, the side panels and the
-/// timeline as three planes with callouts, and a key of the pages to open.
-fn blueprint(ui: &mut Ui, r: Rect, s: &mut State) {
-    card(ui, r, INSET);
-    let p = ui.painter().with_clip_rect(r);
-    let mut y = r.top() + 10.0;
-    while y < r.bottom() {
-        let mut x = r.left() + 10.0;
-        while x < r.right() {
-            p.rect_filled(Rect::from_center_size(pos2(x, y), vec2(1.5, 1.5)), 0.0, Color32::from_gray(38));
-            x += 20.0;
-        }
-        y += 20.0;
-    }
-    let line = Stroke::new(1.2, Color32::from_gray(230));
-    let fine = Stroke::new(1.0, Color32::from_gray(140));
-    let label_font = f(11.0);
-    let key_w = 170.0;
-    let draw_w = r.width() - key_w - 40.0;
-    let (w, h) = (300.0, 170.0);
-    let k = ((r.height() - 70.0) / ((w + h) * 0.5)).min(draw_w / 3.0 / ((w + h) * 0.866) * 0.92);
-    let span = (w + h) * 0.866 * k;
-    let step = (draw_w - span) / 2.0;
-    let top = r.top() + 40.0;
-    let plane = |i: usize| pos2(r.left() + 20.0 + i as f32 * step + h * 0.866 * k, top);
-    let outline_plane = |o: Pos2| {
-        let pts = vec![iso(o, k, 0.0, 0.0), iso(o, k, w, 0.0), iso(o, k, w, h), iso(o, k, 0.0, h)];
-        p.add(Shape::convex_polygon(pts.clone(), Color32::from_gray(10), Stroke::NONE));
-        p.add(Shape::closed_line(pts, line));
-    };
-    let rect_in = |o: Pos2, x: f32, y: f32, rw: f32, rh: f32, stroke: Stroke| {
-        p.add(Shape::closed_line(vec![iso(o, k, x, y), iso(o, k, x + rw, y), iso(o, k, x + rw, y + rh), iso(o, k, x, y + rh)], stroke));
-    };
-    let seg = |o: Pos2, a: (f32, f32), b: (f32, f32), stroke: Stroke| {
-        p.line_segment([iso(o, k, a.0, a.1), iso(o, k, b.0, b.1)], stroke);
-    };
-    let callout = |at: Pos2, text: &str, above: bool| {
-        let end = pos2(at.x, if above { r.top() + 26.0 } else { r.bottom() - 22.0 });
-        p.line_segment([at, end], fine);
-        p.circle_filled(at, 2.5, LIT);
-        p.text(end + vec2(0.0, if above { -6.0 } else { 6.0 }), if above { Align2::CENTER_BOTTOM } else { Align2::CENTER_TOP }, text, label_font.clone(), DIM);
-    };
-
-    let a = plane(0);
-    outline_plane(a);
-    rect_in(a, 20.0, 18.0, 260.0, 118.0, fine);
-    seg(a, (20.0, 18.0), (280.0, 136.0), fine);
-    seg(a, (280.0, 18.0), (20.0, 136.0), fine);
-    for i in 0..3 {
-        rect_in(a, 110.0 + i as f32 * 30.0, 146.0, 22.0, 14.0, fine);
-    }
-    callout(iso(a, k, 150.0, 77.0), "VIEWER: SOURCE OR PROGRAM", true);
-    let dim_a = iso(a, k, 0.0, -14.0);
-    let dim_b = iso(a, k, w, -14.0);
-    p.line_segment([dim_a, dim_b], fine);
-    p.text(dim_a.lerp(dim_b, 0.5) + vec2(-10.0, -8.0), Align2::CENTER_CENTER, "1920", label_font.clone(), FAINT);
-
-    let b = plane(1);
-    outline_plane(b);
-    rect_in(b, 10.0, 10.0, 70.0, 150.0, fine);
-    for i in 0..4 {
-        rect_in(b, 96.0 + (i % 2) as f32 * 58.0, 16.0 + (i / 2) as f32 * 44.0, 50.0, 34.0, fine);
-    }
-    for i in 0..6 {
-        let yy = 18.0 + i as f32 * 24.0;
-        seg(b, (220.0, yy), (290.0, yy), fine);
-        p.circle_stroke(iso(b, k, 240.0 + (i * 13 % 40) as f32, yy), 2.5, fine);
-    }
-    callout(iso(b, k, 45.0, 85.0), "MEDIA DRAWER", false);
-    callout(iso(b, k, 255.0, 80.0), "INSPECTOR DRAWER", true);
-
-    let c = plane(2);
-    outline_plane(c);
-    let tracks = s.suite.project().doc.video.len() + s.suite.project().doc.audio.len() + s.suite.project().doc.text.len();
-    let lanes = tracks.clamp(3, 6);
-    for i in 1..lanes {
-        let yy = i as f32 * h / lanes as f32;
-        seg(c, (0.0, yy), (w, yy), fine);
-    }
-    for i in 0..lanes {
-        let yy = i as f32 * h / lanes as f32 + 6.0;
-        let lane_h = h / lanes as f32 - 12.0;
-        let start = 20.0 + (i * 37 % 60) as f32;
-        rect_in(c, start, yy, 90.0 + (i * 23 % 70) as f32, lane_h, fine);
-    }
-    let duration = s.suite.duration().max(1);
-    let playhead = (s.suite.project().playhead as f32 / duration as f32).clamp(0.0, 1.0) * w;
-    seg(c, (playhead, -6.0), (playhead, h + 6.0), Stroke::new(2.0, LIT));
-    callout(iso(c, k, playhead, h * 0.5), &format!("PLAYHEAD AT {}", length(s.suite.project().playhead)), false);
-    callout(iso(c, k, w - 30.0, 20.0), &format!("{tracks} TRACKS"), true);
-
-    p.text(r.left_bottom() + vec2(18.0, -14.0), Align2::LEFT_BOTTOM, format!("KALEIDO SUITE {}\nEXPLODED VIEW\nNOT TO SCALE", env!("CARGO_PKG_VERSION")), label_font.clone(), FAINT);
-
-    let key = Rect::from_min_max(pos2(r.right() - key_w, r.top() + 18.0), r.max - vec2(16.0, 12.0));
-    p.text(key.left_top(), Align2::LEFT_TOP, "PAGES", label_font.clone(), FAINT);
-    let pages = [Page::Media, Page::Studio, Page::Spectrum, Page::Fx, Page::Focus];
-    let pitch = ((key.height() - 22.0) / pages.len() as f32).min(36.0);
-    for (i, (page, letter)) in pages.into_iter().zip(["A", "B", "C", "D", "E"]).enumerate() {
-        let row = Rect::from_min_size(pos2(key.left(), key.top() + 22.0 + i as f32 * pitch), vec2(key.width(), pitch));
-        let resp = ui.interact(row, ui.scope_id().with(("home-key", letter)), Sense::click());
-        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{letter} {}", page.name())));
-        let c = pos2(row.left() + 11.0, row.center().y);
-        p.circle(c, 11.0, if resp.hovered() { LIT } else { INSET }, Stroke::new(1.0, LIT));
-        p.text(c, Align2::CENTER_CENTER, letter, sb(11.0), if resp.hovered() { INK } else { TEXT });
-        p.text(pos2(row.left() + 32.0, row.center().y), Align2::LEFT_CENTER, page.name(), sb(13.0), TEXT);
-        if resp.on_hover_text(format!("Go to {}", page.name())).clicked() {
-            s.page = page;
-            s.suite.mark_dirty();
-        }
     }
 }

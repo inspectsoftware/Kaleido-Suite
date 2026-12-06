@@ -2,11 +2,10 @@
 //! Each widget paints into a rect it is given and reports the click, so a surface
 //! owns its whole layout.
 //!
-//! The look is concept 07, "Live Wall" (branch `prototype/ui`, chosen 2026-11-20):
-//! black, greys and white only. Each step of grey is one level of the surface; white
-//! is what matters or what is on. Studio draws in its own skin (`studio`), flat
-//! greys with teal for what is on. Red is the error colour on every page, and on the
-//! wall also marks a recording in progress.
+//! The look is concept 07, "Live Wall" (branch `prototype/ui`, chosen 2026-11-20),
+//! in Studio's colours: each step of grey is one level of the surface, teal is what
+//! is on. Studio draws in its own skin (`studio`), flat and full bleed. Red is the
+//! error colour on every page, and on the wall also marks a recording in progress.
 use eframe::egui::{self, *};
 use std::sync::Arc;
 
@@ -38,32 +37,34 @@ pub trait Salt: std::hash::Hash + std::fmt::Debug + Copy {}
 impl<T: std::hash::Hash + std::fmt::Debug + Copy> Salt for T {}
 
 /// The page, under every tile.
-pub const BG: Color32 = Color32::from_rgb(6, 6, 7);
+pub const BG: Color32 = studio::VIEWER;
 /// A tile.
-pub const PANEL: Color32 = Color32::from_rgb(18, 18, 19);
+pub const PANEL: Color32 = studio::PANEL;
 /// A group inside a tile.
-pub const INSET: Color32 = Color32::from_rgb(13, 13, 14);
+pub const INSET: Color32 = studio::WELL;
 /// Hover, selection, chips.
-pub const RAISED: Color32 = Color32::from_rgb(34, 34, 37);
+pub const RAISED: Color32 = studio::CONTROL;
 /// Wells: things you type or drag in.
-pub const SUNK: Color32 = Color32::from_rgb(9, 9, 10);
+pub const SUNK: Color32 = studio::TOOL_GROUP;
 /// A hovered chip or row, a step above `RAISED`.
-pub const LIFTED: Color32 = Color32::from_rgb(40, 40, 43);
+pub const LIFTED: Color32 = studio::CONTROL_HOVER;
 /// Popups, menus and tooltips: above every tile.
-pub const FLOAT: Color32 = Color32::from_rgb(30, 30, 33);
+pub const FLOAT: Color32 = studio::POPUP;
 /// Dialogs over the dimmed window.
-pub const MODAL: Color32 = Color32::from_rgb(26, 26, 28);
+pub const MODAL: Color32 = studio::PANEL;
 /// Outlines are white at a low alpha, so one reads the same on the page, a tile or a picture.
 pub const BORDER: Color32 = Color32::from_rgba_premultiplied(17, 17, 17, 17);
 pub const BORDER_HI: Color32 = Color32::from_rgba_premultiplied(36, 36, 36, 36);
 pub const BORDER_HOT: Color32 = Color32::from_rgba_premultiplied(64, 64, 64, 64);
 pub const LINE: Color32 = Color32::from_rgba_premultiplied(24, 24, 24, 24);
-pub const TEXT: Color32 = Color32::from_rgb(242, 242, 243);
-pub const DIM: Color32 = Color32::from_rgb(146, 146, 150);
-pub const FAINT: Color32 = Color32::from_rgb(88, 88, 92);
-/// On, live, chosen: white.
-pub const LIT: Color32 = Color32::from_rgb(244, 244, 245);
-/// Dark text on a white fill.
+pub const TEXT: Color32 = studio::TEXT_HI;
+pub const DIM: Color32 = studio::DIM;
+pub const FAINT: Color32 = studio::QUIET;
+/// On, live, chosen: teal.
+pub const LIT: Color32 = studio::TEAL;
+/// The one white button on a page: Export, Continue.
+pub const PRIMARY: Color32 = Color32::from_rgb(244, 244, 245);
+/// Dark text on a teal or white fill.
 pub const INK: Color32 = Color32::from_rgb(12, 12, 13);
 /// The only colour: a recording in progress, and what went wrong.
 pub const ACCENT: Color32 = Color32::from_rgb(255, 59, 70);

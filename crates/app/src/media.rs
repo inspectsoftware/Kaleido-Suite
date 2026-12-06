@@ -468,7 +468,7 @@ fn choice_bar(ui: &mut Ui, r: Rect, s: &mut State) {
         let resp = ui.interact(cell, ui.scope_id().with(("media-send", page.name())), Sense::click());
         resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Send to {}", page.name())));
         let (fill, ink) = match (page == Page::Studio, resp.hovered()) {
-            (true, false) => (LIT, INK),
+            (true, false) => (PRIMARY, INK),
             (true, true) => (Color32::from_gray(220), INK),
             (false, false) => (LIFTED, TEXT),
             (false, true) => (Color32::from_gray(58), TEXT),
