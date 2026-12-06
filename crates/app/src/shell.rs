@@ -32,10 +32,20 @@ fn glyph(page: Page) -> &'static str {
     }
 }
 
-fn logo(p: &Painter, c: Pos2, r: f32) {
-    p.circle_stroke(c, r, Stroke::new(1.5, LIT));
-    p.circle_stroke(c, r * 0.58, Stroke::new(1.5, LIT));
-    p.circle_filled(c, r * 0.22, LIT);
+fn logo(ui: &Ui, r: Rect) {
+    let ico: &[u8] = include_bytes!("../assets/icon.ico");
+    let word = |at: usize| u32::from_le_bytes([ico[at], ico[at + 1], ico[at + 2], ico[at + 3]]) as usize;
+    let sizes = (0..usize::from(u16::from_le_bytes([ico[4], ico[5]]))).map(|i| 6 + 16 * i).map(|e| (if ico[e] == 0 { 256 } else { usize::from(ico[e]) }, word(e + 12), word(e + 8)));
+    let px = r.width() * ui.pixels_per_point();
+    let Some((side, at, len)) = sizes.clone().filter(|(side, ..)| *side as f32 >= px).min_by_key(|(side, ..)| *side).or_else(|| sizes.max_by_key(|(side, ..)| *side)) else { return };
+    let id = Id::unique(("shell-logo", side));
+    let texture = ui.data(|d| d.get_temp::<TextureHandle>(id)).unwrap_or_else(|| {
+        let png = eframe::icon_data::from_png_bytes(&ico[at..at + len]).expect("the bundled icon holds valid PNGs");
+        let texture = ui.ctx().load_texture("shell-logo", ColorImage::from_rgba_unmultiplied([png.width as usize, png.height as usize], &png.rgba), TextureOptions::LINEAR);
+        ui.data_mut(|d| d.insert_temp(id, texture.clone()));
+        texture
+    });
+    ui.painter().image(texture.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
 }
 
 /// The files in Media that no clip on the timeline uses.
@@ -82,7 +92,12 @@ pub fn top_bar(ui: &mut Ui, r: Rect, s: &mut State) {
     let mark = Rect::from_center_size(pos2(r.left() + 16.0, r.center().y), vec2(30.0, 30.0));
     let mark_resp = ui.interact(mark, ui.scope_id().with("shell-mark"), Sense::click());
     mark_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Kaleido Suite, Home"));
-    logo(ui.painter(), mark.center(), 12.0);
+    logo(ui, mark.shrink(1.0));
+    let look = skin(ui);
+    let (group_fill, cell_on, cell_hover, ink_on, ink_off, title_ink) = match look {
+        Skin::Studio => (studio::WELL, studio::TEAL_ON, studio::HOVER, studio::TEXT_HI, studio::DIM, studio::TEXT_HI),
+        Skin::Wall => (PANEL, RAISED, RAISED, TEXT, DIM, TEXT),
+    };
     if mark_resp.clicked() {
         s.page = Page::Home;
     }
@@ -98,20 +113,28 @@ pub fn top_bar(ui: &mut Ui, r: Rect, s: &mut State) {
     let centred = r.center().x - group_w / 2.0;
     let left = centred.min(right_start - group_w).max(title_end);
     let group = Rect::from_min_size(pos2(left, r.center().y - 18.0), vec2(group_w, 36.0));
-    ui.painter().rect_filled(group, R + 2.0, PANEL);
+    if look == Skin::Studio {
+        ui.painter().rect(group, 4.0, group_fill, Stroke::new(1.0, studio::RULE), StrokeKind::Inside);
+    } else {
+        ui.painter().rect_filled(group, R + 2.0, group_fill);
+    }
     let mut x = group.left() + 4.0;
     for (page, w) in Page::ALL.into_iter().zip(&widths) {
         let cell = Rect::from_min_size(pos2(x, group.top() + 3.0), vec2(*w, 30.0));
         let resp = ui.interact(cell, ui.scope_id().with(("shell-page", page.name())), Sense::click());
         resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, page.name()));
         let on = s.page == page;
+        let cell_r = if look == Skin::Studio { studio::R_TOOL } else { R - 1.0 };
         if on || resp.hovered() {
-            ui.painter().rect_filled(cell, R - 1.0, RAISED);
+            ui.painter().rect_filled(cell, cell_r, if on { cell_on } else { cell_hover });
         }
         if on {
-            outline(ui.painter(), cell, R - 1.0, 1.5, LIT);
+            match look {
+                Skin::Studio => outline(ui.painter(), cell, cell_r, 1.0, studio::TEAL_EDGE),
+                Skin::Wall => outline(ui.painter(), cell, cell_r, 1.5, LIT),
+            }
         }
-        let ink = if on || resp.hovered() { TEXT } else { DIM };
+        let ink = if on || resp.hovered() { ink_on } else { ink_off };
         if labelled {
             ui.painter().text(pos2(cell.left() + 14.0, cell.center().y), Align2::LEFT_CENTER, glyph(page), icon(14.0), ink);
             ui.painter().text(pos2(cell.left() + 36.0, cell.center().y - 1.0), Align2::LEFT_CENTER, page.name(), sb(13.0), ink);
@@ -130,7 +153,8 @@ pub fn top_bar(ui: &mut Ui, r: Rect, s: &mut State) {
     let export_r = row.right(92.0).shrink2(vec2(0.0, 6.0));
     let export = ui.interact(export_r, ui.scope_id().with("shell-export"), Sense::click());
     export.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Export"));
-    ui.painter().rect_filled(export_r, export_r.height() / 2.0, if export.hovered() { Color32::from_gray(220) } else { LIT });
+    let export_round = if look == Skin::Studio { 3.0 } else { export_r.height() / 2.0 };
+    ui.painter().rect_filled(export_r, export_round, if export.hovered() { Color32::from_gray(220) } else { LIT });
     ui.painter().text(export_r.center() - vec2(0.0, 1.0), Align2::CENTER_CENTER, "Export", sb(13.5), INK);
     if export.on_hover_text("Export this project: video, a master, a still or its sound").clicked() {
         export_now(s);
@@ -176,7 +200,7 @@ pub fn top_bar(ui: &mut Ui, r: Rect, s: &mut State) {
     let title_x = mark.right() + 10.0;
     let title = s.page.name();
     let title_w = text_w(ui, title, sb(19.0));
-    ui.painter().text(pos2(title_x, r.center().y - 1.0), Align2::LEFT_CENTER, title, sb(19.0), TEXT);
+    ui.painter().text(pos2(title_x, r.center().y - 1.0), Align2::LEFT_CENTER, title, sb(19.0), title_ink);
     let room = group.left() - 20.0 - (title_x + title_w + 12.0);
     if room > 40.0 {
         let line = summary(s);

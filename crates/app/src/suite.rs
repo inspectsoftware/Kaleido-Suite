@@ -873,6 +873,11 @@ pub fn show(ui: &mut Ui, area: Rect, s: &mut State) {
     }
     let bar = Rect::from_min_size(area.min, vec2(area.width(), crate::shell::BAR_HEIGHT));
     if !s.suite.viewer_full {
+        if s.page == Page::Studio {
+            set_skin(ui.ctx(), Skin::Studio);
+            let full = ui.ctx().content_rect();
+            ui.painter().rect_filled(Rect::from_min_max(full.min, pos2(full.right(), bar.bottom() + GAP * 2.0)), 0.0, kit::studio::CHROME);
+        }
         crate::shell::top_bar(ui, bar, s);
     }
     let work = Rect::from_min_max(pos2(area.left(), bar.bottom() + GAP * 2.0), area.max);
