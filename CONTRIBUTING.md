@@ -161,9 +161,17 @@ change. If it changes how a module works, update [DESIGN.md](DESIGN.md) too.
 The version is in `[workspace.package]` in the root `Cargo.toml`; the installer and the
 updater read it from there. Do not change it by hand in a pull request.
 
-A release raises the patch number for fixes and the minor number for a feature. The
-maintainer cuts releases with `tools\release.ps1`, which checks that the engine comes
-from its pinned git source, sets the version, runs the tests (with `-Hardware`, the
-export test too), builds, compiles the installer, starts the built app once, hidden,
-and commits; with `-Publish` it pushes and creates the GitHub Release that installed
-copies update from. Ordinary changes do not need an installer.
+A release raises the patch number for fixes and the minor number for a feature.
+Installed copies update from the latest GitHub Release, so a release is what reaches
+users; a push without one reaches nobody.
+
+The usual way: raise the version in a commit on `main` and push it. The `Release`
+workflow (`.github/workflows/release.yml`) sees a version with no GitHub Release yet,
+runs the tests, builds, compiles the installer and publishes `v<version>` with the
+commit message as its notes. Pushes that keep the version do nothing; running the
+workflow by hand builds without publishing.
+
+On the maintainer's PC, `tools\release.ps1` does the same with more checks: that the
+engine comes from its pinned git source, the export test with `-Hardware`, and a
+hidden start of the built app. It sets the version, commits, and with `-Publish`
+pushes and creates the release itself.

@@ -41,7 +41,12 @@ A change is finished when `cargo test --workspace` passes and the app builds. In
 copies update themselves from GitHub Releases, so a change does not need its own
 installer.
 
-Cut a release only when the maintainer asks for one:
+Push to GitHub only when the maintainer asks. A pushed commit on `main` that raises the
+version in `Cargo.toml` is a release: the `Release` workflow builds and publishes it,
+and every installed copy is offered it. Raise the version (patch for a fix, minor for
+a feature) only when the maintainer wants the change to reach users.
+
+Cut a release locally only when the maintainer asks for one:
 `tools\release.ps1 <version> "<commit subject>" "<what changed>"`. It checks that the
 engine comes from its pinned git source, sets the version (the patch number up for a
 fix, the minor number for a feature), runs the tests, builds, compiles
