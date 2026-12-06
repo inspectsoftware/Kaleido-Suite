@@ -461,6 +461,7 @@ fn popup_list(ui: &Ui, resp: &Response, r: Rect, opts: &[&str], ticked: &dyn Fn(
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for (i, option) in opts.iter().enumerate() {
                     let (row, over) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
+                    over.widget_info(|| WidgetInfo::labeled(Role::Button, true, *option));
                     if studio {
                         if over.hovered() {
                             ui.painter().rect_filled(row, 1.0, studio::CONTROL);
@@ -487,7 +488,8 @@ fn popup_list(ui: &Ui, resp: &Response, r: Rect, opts: &[&str], ticked: &dyn Fn(
         let elsewhere = ui.input(|i| i.pointer.any_click()) && !resp.clicked() && !list.response.contains_pointer();
         open = picked.is_none() && !elsewhere && !ui.input(|i| i.key_pressed(Key::Escape));
         if open {
-            ui.data_mut(|data| data.insert_temp(Id::unique(LIST_SHOWN), ui.ctx().cumulative_frame_nr()));
+            let frame = ui.ctx().cumulative_frame_nr();
+            ui.data_mut(|data| data.insert_temp(Id::unique(LIST_SHOWN), frame));
         }
     }
     ui.data_mut(|data| data.insert_temp(id, open));

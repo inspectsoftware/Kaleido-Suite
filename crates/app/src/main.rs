@@ -1058,6 +1058,28 @@ mod shots {
     }
 
     #[test]
+    fn the_project_menu_opens_on_every_page() {
+        for page in state::Page::ALL {
+            let mut state = State::new(PathBuf::new(), PathBuf::new());
+            state.page = page;
+            state.suite.default_export_folder = PathBuf::from("Exports");
+            let mut harness = egui_kittest::Harness::builder().with_size(DESIGN).build_ui_state(
+                |ui, state: &mut State| {
+                    kit::install(ui.ctx());
+                    draw(ui, state);
+                    state.actions.clear();
+                },
+                state,
+            );
+            harness.run_steps(2);
+            let switcher = harness.get_all_by_label("Project 1").min_by(|a, b| a.rect().top().total_cmp(&b.rect().top())).expect("the project switcher");
+            switcher.click();
+            harness.run_steps(3);
+            assert!(harness.query_by_label("New project").is_some(), "the project menu opens on {}", page.name());
+        }
+    }
+
+    #[test]
     fn the_transport_steps_and_goes_to_the_ends() {
         let mut state = State::new(PathBuf::new(), PathBuf::new());
         let one = state.suite.add_media(PathBuf::from("one.mp4"), Some(4.0), (1920, 1080), 30.0, true);
