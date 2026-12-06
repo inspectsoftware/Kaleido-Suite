@@ -153,7 +153,7 @@ impl State {
                 }
             }
         }
-        state.page = setting("page=").next().and_then(|name| Page::ALL.into_iter().find(|p| p.name() == name)).unwrap_or(Page::Home);
+        state.page = Page::Home;
         let mut failed = None;
         let active = setting("active=").next().and_then(|n| n.parse().ok()).unwrap_or(0);
         let mut active_tab = 1;
@@ -228,7 +228,6 @@ impl State {
                 text += &format!("{}{}\n", page.layout_setting(), sizes.map(|v| v.map_or_else(String::new, |v| format!("{v:.0}"))).join(","));
             }
         }
-        text += &format!("page={}\n", self.page.name());
         let kept: Vec<_> = self.suite.projects.iter().enumerate().filter_map(|(i, p)| Some((i, p.file.as_ref()?))).collect();
         for project in kept.iter().map(|(_, p)| *p).chain(&self.unopened) {
             text += &format!("project={}\n", project.display());
@@ -310,7 +309,8 @@ mod tests {
         assert_eq!((missing.suite.snap_to, back.suite.snap_to), (SnapTo::default(), SnapTo { markers: false, ..SnapTo::default() }));
         assert_eq!(back.keys.chords(Command::Split)[0].text(), "Ctrl+K");
         assert_eq!(missing.page, Page::Home, "a first start opens on Home");
-        assert_eq!((back.layouts[Page::Studio.index()], back.layouts[Page::Spectrum.index()], back.page), ([Some(260.0), None, Some(300.0)], [Some(320.0), Some(400.0), None], Page::Spectrum));
+        assert_eq!(back.page, Page::Home, "every start opens on Home, whatever page was open");
+        assert_eq!((back.layouts[Page::Studio.index()], back.layouts[Page::Spectrum.index()]), ([Some(260.0), None, Some(300.0)], [Some(320.0), Some(400.0), None]));
     }
 
     #[test]
